@@ -15,9 +15,33 @@ import type {
   WsServerEvent,
 } from "../generated";
 
-const DAEMON_BASE =
-  (import.meta.env.VITE_HARBOR_DAEMON_URL as string | undefined)?.replace(/\/$/, "") ??
-  "http://127.0.0.1:4747";
+function resolveDaemonBase(): string {
+  const envUrl = import.meta.env.VITE_HARBOR_DAEMON_URL as string | undefined;
+  if (envUrl && envUrl.trim().length > 0) {
+    return envUrl.replace(/\/$/, "");
+  }
+  const isTauri =
+    typeof window !== "undefined" &&
+    (window.location.protocol === "tauri:" ||
+      window.location.hostname === "tauri.localhost" ||
+      window.location.protocol === "file:");
+  if (isTauri) {
+    return "http://127.0.0.1:4747";
+  }
+  // Same-origin relative path lets Vite's /api & /ws proxy work over localhost, SSH tunnels, and remote previews
+  return "";
+}
+
+function resolveWsUrl(): string {
+  const base = resolveDaemonBase();
+  if (base) {
+    return base.replace(/^http/, "ws") + "/ws";
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/ws`;
+}
+
+const DAEMON_BASE = resolveDaemonBase();
 
 const FRAME_PTY_OUTPUT = 0x01;
 const FRAME_PTY_INPUT = 0x02;
@@ -85,7 +109,7 @@ class HarborWsManager {
     ) {
       return;
     }
-    const wsUrl = DAEMON_BASE.replace(/^http/, "ws") + "/ws";
+    const wsUrl = resolveWsUrl();
     const ws = new WebSocket(wsUrl);
     ws.binaryType = "arraybuffer";
     this.socket = ws;
