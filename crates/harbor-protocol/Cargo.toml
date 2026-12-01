@@ -1,0 +1,13 @@
+[package]
+name = "harbor-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "export-ts"
+path = "src/bin/export_ts.rs"
+
+[dependencies]
+serde.workspace = true
+ts-rs.workspace = true

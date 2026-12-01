@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/harbor-protocol",
+    "crates/harbor-core",
+    "crates/harbor-daemon",
+    "crates/harbor-cli",
+    "apps/desktop/src-tauri",
+]
+default-members = [
+    "crates/harbor-protocol",
+    "crates/harbor-core",
+    "crates/harbor-daemon",
+    "crates/harbor-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = "12"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+harbor-protocol = { path = "crates/harbor-protocol" }
+harbor-core = { path = "crates/harbor-core" }

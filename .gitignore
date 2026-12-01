@@ -1,0 +1,25 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.local
+*.tsbuildinfo
+
+# Tauri build artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# ts-rs cargo test default output dir (official bindings live in apps/web/src/generated/)
+crates/harbor-protocol/bindings/
+
+# Runtime / Local DB / OS
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev patchelf pkg-config libssl-dev
+
+      - name: Run Rust unit tests
+        run: cargo test
+
+      - name: Check full Cargo workspace (including Tauri desktop shell)
+        run: cargo check --workspace
+
+      - name: Verify ts-rs generated bindings are up to date
+        run: |
+          cargo run -p harbor-protocol --bin export-ts
+          git diff --exit-code apps/web/src/generated
+
+      - name: Typecheck and build @harbor/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @harbor/web typecheck
+          pnpm --filter @harbor/web build
