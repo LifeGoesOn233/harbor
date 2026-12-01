@@ -3,4 +3,4 @@
 /**
  * JSON WebSocket events sent from clients to `harbor-daemon`.
  */
-export type WsClientEvent = { "type": "ping", timestamp_ms: number, };
+export type WsClientEvent = { "type": "ping", timestamp_ms: number, } | { "type": "subscribe_session", session_id: string, } | { "type": "unsubscribe_session", session_id: string, };

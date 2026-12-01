@@ -1,21 +1,28 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use harbor_core::fs::{LocalWorkspaceFs, WorkspaceFs};
+use harbor_core::git::{collect_project_git_status, get_repo_diff};
 use harbor_core::preset::builtin_presets;
 use harbor_protocol::{
-    AgentPreset, ApiError, FsListResponse, FsReadResponse, HealthResponse, PROTOCOL_VERSION,
-    Project, RegisterProjectRequest, WsClientEvent, WsServerEvent,
+    AgentPreset, ApiError, CreateSessionRequest, FRAME_PTY_INPUT, FRAME_PTY_OUTPUT,
+    FRAME_PTY_RESIZE, FsListResponse, FsReadResponse, GitDiffResponse, HealthResponse,
+    PROTOCOL_VERSION, PasteSessionRequest, Project, ProjectGitStatusResponse,
+    RegisterProjectRequest, SessionSummary, WsClientEvent, WsServerEvent,
 };
 use serde::Deserialize;
+use tokio::sync::mpsc;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
+use uuid::Uuid;
 
 use crate::state::AppState;
 
@@ -27,10 +34,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/projects/{id}", delete(delete_project))
         .route("/api/projects/{id}/fs/list", get(list_project_files))
         .route("/api/projects/{id}/fs/read", get(read_project_file))
+        .route("/api/projects/{id}/git/status", get(project_git_status))
+        .route("/api/projects/{id}/git/diff", get(project_git_diff))
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/{id}", delete(delete_session))
+        .route("/api/sessions/{id}/paste", post(paste_session))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+fn api_err(status: StatusCode, code: &str, message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
+    (
+        status,
+        Json(ApiError {
+            code: code.into(),
+            message: message.into(),
+        }),
+    )
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -51,15 +73,10 @@ async fn list_presets() -> Json<Vec<AgentPreset>> {
 async fn list_projects(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Project>>, (StatusCode, Json<ApiError>)> {
-    state.list_projects().map(Json).map_err(|msg| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                code: "db_error".into(),
-                message: msg,
-            }),
-        )
-    })
+    state
+        .list_projects()
+        .map(Json)
+        .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))
 }
 
 async fn register_project(
@@ -71,13 +88,7 @@ async fn register_project(
         .map(|p| (StatusCode::CREATED, Json(p)))
         .map_err(|(code, msg)| {
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (
-                status,
-                Json(ApiError {
-                    code: format!("http_{code}"),
-                    message: msg,
-                }),
-            )
+            api_err(status, &format!("http_{code}"), msg)
         })
 }
 
@@ -87,21 +98,29 @@ async fn delete_project(
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
     match state.delete_project(&id) {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err((
+        Ok(false) => Err(api_err(
             StatusCode::NOT_FOUND,
-            Json(ApiError {
-                code: "not_found".into(),
-                message: format!("Project '{id}' not found"),
-            }),
+            "not_found",
+            format!("Project '{id}' not found"),
         )),
-        Err(msg) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiError {
-                code: "db_error".into(),
-                message: msg,
-            }),
-        )),
+        Err(msg) => Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg)),
     }
+}
+
+fn load_project_or_404(
+    state: &AppState,
+    id: &str,
+) -> Result<Project, (StatusCode, Json<ApiError>)> {
+    state
+        .get_project(id)
+        .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Project '{id}' not found"),
+            )
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,37 +134,13 @@ async fn list_project_files(
     Path(id): Path<String>,
     Query(query): Query<FsQuery>,
 ) -> Result<Json<FsListResponse>, (StatusCode, Json<ApiError>)> {
-    let project = state
-        .get_project(&id)
-        .map_err(|msg| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    code: "db_error".into(),
-                    message: msg,
-                }),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ApiError {
-                    code: "not_found".into(),
-                    message: format!("Project '{id}' not found"),
-                }),
-            )
-        })?;
-
+    let project = load_project_or_404(&state, &id)?;
     let fs_driver = LocalWorkspaceFs::new(PathBuf::from(project.root_path));
-    fs_driver.list_dir(&query.path).await.map(Json).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                code: "fs_error".into(),
-                message: e.to_string(),
-            }),
-        )
-    })
+    fs_driver
+        .list_dir(&query.path)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))
 }
 
 async fn read_project_file(
@@ -153,41 +148,118 @@ async fn read_project_file(
     Path(id): Path<String>,
     Query(query): Query<FsQuery>,
 ) -> Result<Json<FsReadResponse>, (StatusCode, Json<ApiError>)> {
-    let project = state
-        .get_project(&id)
-        .map_err(|msg| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    code: "db_error".into(),
-                    message: msg,
-                }),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(ApiError {
-                    code: "not_found".into(),
-                    message: format!("Project '{id}' not found"),
-                }),
-            )
-        })?;
-
+    let project = load_project_or_404(&state, &id)?;
     let fs_driver = LocalWorkspaceFs::new(PathBuf::from(project.root_path));
     fs_driver
         .read_file(&query.path)
         .await
         .map(Json)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(ApiError {
-                    code: "fs_error".into(),
-                    message: e.to_string(),
-                }),
-            )
-        })
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))
+}
+
+async fn project_git_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ProjectGitStatusResponse>, (StatusCode, Json<ApiError>)> {
+    let project = load_project_or_404(&state, &id)?;
+    let root = PathBuf::from(&project.root_path);
+    let repos = collect_project_git_status(&root, &project.repos)
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "git_error", e.to_string()))?;
+    Ok(Json(ProjectGitStatusResponse {
+        project_id: project.id,
+        repos,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct GitDiffQuery {
+    #[serde(default = "default_dot")]
+    repo: String,
+    file: Option<String>,
+    #[serde(default)]
+    staged: bool,
+}
+
+fn default_dot() -> String {
+    ".".into()
+}
+
+async fn project_git_diff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<GitDiffQuery>,
+) -> Result<Json<GitDiffResponse>, (StatusCode, Json<ApiError>)> {
+    let project = load_project_or_404(&state, &id)?;
+    let root = PathBuf::from(&project.root_path);
+    get_repo_diff(&root, &query.repo, query.file.as_deref(), query.staged)
+        .await
+        .map(Json)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionListQuery {
+    project_id: Option<String>,
+}
+
+async fn list_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<SessionListQuery>,
+) -> Json<Vec<SessionSummary>> {
+    Json(state.pty.list_sessions(query.project_id.as_deref()))
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<(StatusCode, Json<SessionSummary>), (StatusCode, Json<ApiError>)> {
+    let project = load_project_or_404(&state, &req.project_id)?;
+    let root = PathBuf::from(&project.root_path);
+    state
+        .pty
+        .spawn_session(&root, req)
+        .map(|s| (StatusCode::CREATED, Json(s)))
+        .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "pty_spawn_error", msg))
+}
+
+async fn delete_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let uuid = Uuid::parse_str(&id)
+        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    match state.pty.kill_session(uuid) {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(api_err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Session '{id}' not found"),
+        )),
+        Err(msg) => Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, "pty_error", msg)),
+    }
+}
+
+async fn paste_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PasteSessionRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let uuid = Uuid::parse_str(&id)
+        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    state
+        .pty
+        .bracketed_paste(uuid, &req.text, req.submit)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "pty_write_error", msg))
+}
+
+fn encode_pty_output_frame(session_id: Uuid, chunk: &[u8]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(1 + 16 + chunk.len());
+    buf.put_u8(FRAME_PTY_OUTPUT);
+    buf.put_slice(session_id.as_bytes());
+    buf.put_slice(chunk);
+    buf.freeze()
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -195,35 +267,120 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 }
 
 async fn handle_ws(socket: WebSocket, state: AppState) {
-    let (mut sender, mut receiver) = socket.split();
-    let mut rx = state.events_tx.subscribe();
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(512);
 
+    // Send initial handshake
     let hello = WsServerEvent::Hello {
         version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
     };
     if let Ok(text) = serde_json::to_string(&hello) {
-        let _ = sender.send(Message::Text(text.into())).await;
+        let _ = out_tx.send(Message::Text(text.into())).await;
     }
 
-    let send_task = tokio::spawn(async move {
-        while let Ok(evt) = rx.recv().await {
+    // Dedicated writer task draining `out_rx` into the WebSocket sink
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Forward global daemon control events (ProjectsChanged, SessionsChanged, SessionStateChanged)
+    let mut events_rx = state.events_tx.subscribe();
+    let events_out_tx = out_tx.clone();
+    let events_task = tokio::spawn(async move {
+        while let Ok(evt) = events_rx.recv().await {
             if let Ok(text) = serde_json::to_string(&evt)
-                && sender.send(Message::Text(text.into())).await.is_err()
+                && events_out_tx.send(Message::Text(text.into())).await.is_err()
             {
                 break;
             }
         }
     });
 
-    let events_tx = state.events_tx.clone();
-    while let Some(Ok(msg)) = receiver.next().await {
+    // Per-connection PTY session stream subscriptions (aborted on disconnect; PTYs stay alive!)
+    let mut pty_subs: HashMap<Uuid, tokio::task::JoinHandle<()>> = HashMap::new();
+
+    while let Some(Ok(msg)) = ws_stream.next().await {
         match msg {
             Message::Text(text) => {
-                if let Ok(WsClientEvent::Ping { timestamp_ms }) =
-                    serde_json::from_str::<WsClientEvent>(&text)
-                {
-                    let _ = events_tx.send(WsServerEvent::Pong { timestamp_ms });
+                if let Ok(evt) = serde_json::from_str::<WsClientEvent>(&text) {
+                    match evt {
+                        WsClientEvent::Ping { timestamp_ms } => {
+                            if let Ok(pong) =
+                                serde_json::to_string(&WsServerEvent::Pong { timestamp_ms })
+                            {
+                                let _ = out_tx.send(Message::Text(pong.into())).await;
+                            }
+                        }
+                        WsClientEvent::SubscribeSession { session_id } => {
+                            if let Ok(uuid) = Uuid::parse_str(&session_id) {
+                                if let Some(prev) = pty_subs.remove(&uuid) {
+                                    prev.abort();
+                                }
+                                if let Some((snapshot, mut live_rx)) = state.pty.subscribe(uuid) {
+                                    let sub_tx = out_tx.clone();
+                                    let handle = tokio::spawn(async move {
+                                        if !snapshot.is_empty() {
+                                            let frame = encode_pty_output_frame(uuid, &snapshot);
+                                            if sub_tx.send(Message::Binary(frame)).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        loop {
+                                            match live_rx.recv().await {
+                                                Ok(chunk) => {
+                                                    let frame =
+                                                        encode_pty_output_frame(uuid, &chunk);
+                                                    if sub_tx
+                                                        .send(Message::Binary(frame))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                                    continue;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    });
+                                    pty_subs.insert(uuid, handle);
+                                }
+                            }
+                        }
+                        WsClientEvent::UnsubscribeSession { session_id } => {
+                            if let Ok(uuid) = Uuid::parse_str(&session_id)
+                                && let Some(handle) = pty_subs.remove(&uuid)
+                            {
+                                handle.abort();
+                            }
+                        }
+                    }
+                }
+            }
+            Message::Binary(data) => {
+                if data.len() >= 17 {
+                    let frame_type = data[0];
+                    if let Ok(uuid) = Uuid::from_slice(&data[1..17]) {
+                        let payload = &data[17..];
+                        match frame_type {
+                            FRAME_PTY_INPUT => {
+                                let _ = state.pty.write_input(uuid, payload);
+                            }
+                            FRAME_PTY_RESIZE if payload.len() >= 4 => {
+                                let cols = u16::from_be_bytes([payload[0], payload[1]]);
+                                let rows = u16::from_be_bytes([payload[2], payload[3]]);
+                                let _ = state.pty.resize(uuid, cols, rows);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Message::Close(_) => break,
@@ -231,5 +388,9 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
         }
     }
 
-    send_task.abort();
+    for (_, handle) in pty_subs {
+        handle.abort();
+    }
+    events_task.abort();
+    writer_task.abort();
 }

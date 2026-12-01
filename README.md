@@ -4,14 +4,16 @@
 
 It puts TUI coding agents (`claude`, `codex`, `agy`, and any CLI harness) at the center, natively supports **single-repo, multi-repo, and bare-repo-pool worktree** project layouts without rigid directory rules, and unifies **local development with zero-invasion SSH/SFTP remote inspection & deployment**.
 
-## Architecture
+## What Works Today (Phase 1 — V0.1 MVP)
 
-- **`harbor-daemon`** (Rust: `tokio` + `axum` + `rusqlite`): Independent persistent local background daemon owning POSIX PTYs, multi-repo Git discovery, unified Local/SFTP filesystem drivers, and TUI agent state tracking. Closing or crashing the UI never terminates running agents.
-- **`harbor-protocol`** (Rust + `ts-rs`): Single source of truth for RPC/WebSocket schemas, automatically exporting TypeScript bindings into `apps/web/src/generated/`.
-- **`harbor-core`** (Rust): Pure domain engine (layout-agnostic repo discovery, optional `.harbor.toml` loader, `WorkspaceFs` trait, built-in TUI presets).
-- **`harbor-cli`** (Rust): Command-line interface for controlling `harbor-daemon` (and letting agents drive Harbor).
-- **`apps/web`** (React + TypeScript + Vite): Four-pane workbench UI (`Left Sidebar` · `Agent TUI Stage` · `Toggleable Preview Stage` · `Right Sidebar`), runnable directly in a browser or inside Tauri.
-- **`apps/desktop`** (Tauri v2): Thin macOS / Linux desktop shell bundling `apps/web` and managing `harbor-daemon`.
+- **Decoupled Rust Daemon (`harbor-daemon`)**: Owns real POSIX PTYs (`portable-pty`) with a 2 MiB scrollback buffer, idle watchdog, and Binary WebSocket multiplexing — closing or reloading the UI never interrupts running TUI agents.
+- **Four-Pane Workbench (`apps/web` + Tauri v2 `apps/desktop`)**:
+  1. **Left Sidebar** (`Cmd/Ctrl+B`): Projects (auto-detecting single-repo, multi-repo, bare worktree, or plain directory), nested live PTY sessions with status dots, TUI presets, and SSH remote targets.
+  2. **Agent TUI Stage**: Live `@xterm/xterm` (WebGL + automatic Canvas/DOM fallback), multi-tab & side-by-side split view, and sub-repo `cwd` picker for multi-repo projects.
+  3. **Toggleable Preview Stage** (`Cmd/Ctrl+E`): Syntax-highlighted code viewer (`highlight.js`) with clickable line-range selection (`@file#L10-L25`) + **Bracketed Paste** straight into your active TUI session, plus unified multi-repo Git diff viewer (Unstaged / Staged toggle).
+  4. **Right Sidebar** (`Cmd/Ctrl+J`): Environment switcher (`Local` / `.harbor.toml` SSH targets), live file tree (with quick `@ref` paste), real multi-repo Git status & diff launcher, and `.harbor.toml` commands/port forwards.
+- **Zero-Drift Type Contract (`harbor-protocol`)**: Rust structs auto-export TypeScript definitions via `ts-rs`.
+- **CLI Control Client (`harbor-cli`)**: `harbor status`, `harbor projects ls/add/rm`, `harbor sessions ls/new/kill`.
 
 ## Documentation
 
@@ -19,23 +21,20 @@ It puts TUI coding agents (`claude`, `codex`, `agy`, and any CLI harness) at the
 - [Daemon RPC & Binary WebSocket Protocol](docs/protocol.md)
 - [ADR 0001: Daemon & UI Decoupling](docs/adr/0001-daemon-ui-decoupling.md)
 
-## Quick Start (Development)
+## Quick Start
 
-Prerequisites: Rust (1.88+), Node.js 22+, `pnpm`. On Linux, Tauri also requires `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `librsvg2-dev`, and `libayatana-appindicator3-dev`.
+Prerequisites: Rust (1.88+), Node.js 22+, `pnpm`. On Linux, Tauri v2 also requires `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `librsvg2-dev`, and `libayatana-appindicator3-dev`.
 
 ```bash
 # 1. Install frontend dependencies
 pnpm install
 
-# 2. Export TypeScript bindings from Rust protocol crate
-pnpm run typegen
-
-# 3. Start the Rust daemon (Terminal 1)
+# 2. Start the persistent Rust daemon (Terminal 1)
 cargo run -p harbor-daemon
 
-# 4. Start the Web workbench UI (Terminal 2)
+# 3. Launch the Web workbench UI (Terminal 2)
 pnpm --filter @harbor/web dev
 
-# Or launch the Tauri v2 desktop shell
+# Or launch the Tauri v2 desktop app
 pnpm --filter @harbor/desktop tauri dev
 ```

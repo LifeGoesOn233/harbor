@@ -1,12 +1,16 @@
-import { FolderGit2, Folder, Plus, Server, Terminal, Trash2 } from "lucide-react";
-import type { AgentPreset, Project } from "../generated";
+import { Folder, FolderGit2, Plus, Server, Terminal, Trash2, X } from "lucide-react";
+import type { AgentPreset, Project, SessionSummary } from "../generated";
 
 interface LeftSidebarProps {
   projects: Project[];
+  sessions: SessionSummary[];
   activeProjectId: string | null;
+  activeSessionId: string | null;
   presets: AgentPreset[];
   onSelectProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
+  onSelectSession: (projectId: string, sessionId: string) => void;
+  onKillSession: (sessionId: string) => void;
   onOpenAddModal: () => void;
   onLaunchPreset: (preset: AgentPreset) => void;
   onSelectRemote: (remoteId: string) => void;
@@ -22,12 +26,29 @@ function layoutBadge(project: Project): string {
   return "dir";
 }
 
+function sessionDotClass(state: SessionSummary["state"]): string {
+  switch (state) {
+    case "working":
+      return "dot-ok dot-pulse";
+    case "waiting_approval":
+      return "dot-warn";
+    case "exited":
+      return "dot-err";
+    default:
+      return "dot-idle";
+  }
+}
+
 export function LeftSidebar({
   projects,
+  sessions,
   activeProjectId,
+  activeSessionId,
   presets,
   onSelectProject,
   onDeleteProject,
+  onSelectSession,
+  onKillSession,
   onOpenAddModal,
   onLaunchPreset,
   onSelectRemote,
@@ -57,41 +78,75 @@ export function LeftSidebar({
         ) : (
           projects.map((project) => {
             const isSelected = project.id === activeProjectId;
+            const projectSessions = sessions.filter((s) => s.project_id === project.id);
             return (
-              <div
-                key={project.id}
-                className={`project-card ${isSelected ? "selected" : ""}`}
-                onClick={() => onSelectProject(project.id)}
-              >
-                <div className="project-row">
-                  <div className="project-title">
-                    {project.repos.length > 0 ? (
-                      <FolderGit2 size={14} color="var(--accent)" />
-                    ) : (
-                      <Folder size={14} color="var(--text-secondary)" />
-                    )}
-                    <span>{project.name}</span>
+              <div key={project.id} style={{ marginBottom: 6 }}>
+                <div
+                  className={`project-card ${isSelected ? "selected" : ""}`}
+                  style={{ marginBottom: 2 }}
+                  onClick={() => onSelectProject(project.id)}
+                >
+                  <div className="project-row">
+                    <div className="project-title">
+                      {project.repos.length > 0 ? (
+                        <FolderGit2 size={14} color="var(--accent)" />
+                      ) : (
+                        <Folder size={14} color="var(--text-secondary)" />
+                      )}
+                      <span>{project.name}</span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                      <span
+                        className={`tag ${project.layout_kind === "multi_repo" ? "tag-accent" : ""}`}
+                      >
+                        {layoutBadge(project)}
+                      </span>
+                      <button
+                        className="icon-btn"
+                        style={{ padding: 2 }}
+                        title="Unregister project"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteProject(project.id);
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    <span className={`tag ${project.layout_kind === "multi_repo" ? "tag-accent" : ""}`}>
-                      {layoutBadge(project)}
-                    </span>
-                    <button
-                      className="icon-btn"
-                      style={{ padding: 2 }}
-                      title="Unregister project"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteProject(project.id);
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                  <div className="project-path" title={project.root_path}>
+                    {project.root_path}
                   </div>
                 </div>
-                <div className="project-path" title={project.root_path}>
-                  {project.root_path}
-                </div>
+
+                {projectSessions.length > 0 && (
+                  <div className="sidebar-sessions">
+                    {projectSessions.map((s) => (
+                      <div
+                        key={s.id}
+                        className={`sidebar-session-row ${s.id === activeSessionId ? "active" : ""}`}
+                        onClick={() => onSelectSession(project.id, s.id)}
+                        title={`${s.title} (${s.state}) — ${s.command}`}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                          <span className={`dot ${sessionDotClass(s.state)}`} />
+                          <span className="tree-name">{s.title}</span>
+                        </span>
+                        <button
+                          className="icon-btn"
+                          style={{ padding: 2 }}
+                          title="Terminate session"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onKillSession(s.id);
+                          }}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })
@@ -101,7 +156,7 @@ export function LeftSidebar({
           <>
             <div className="section-label" style={{ marginTop: 14 }}>
               <span>Launch TUI Agent</span>
-              <span className="kbd">Phase 1 PTY</span>
+              <span className="tag">PTY</span>
             </div>
             <div className="preset-list">
               {presets.map((preset) => (

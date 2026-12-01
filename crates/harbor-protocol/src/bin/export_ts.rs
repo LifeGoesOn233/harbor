@@ -2,9 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use harbor_protocol::{
-    AgentPreset, ApiError, CommandSpec, FsEntry, FsListResponse, FsReadResponse, GitRepoRef,
-    HealthResponse, PortForwardSpec, Project, ProjectLayoutKind, RegisterProjectRequest,
-    RemoteTarget, SessionKind, SessionState, SessionSummary, WsClientEvent, WsServerEvent,
+    AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry, FsListResponse,
+    FsReadResponse, GitDiffResponse, GitFileChange, GitFileStatusKind, GitRepoRef, HealthResponse,
+    PasteSessionRequest, PortForwardSpec, Project, ProjectGitStatusResponse, ProjectLayoutKind,
+    RegisterProjectRequest, RemoteTarget, RepoGitStatus, SessionKind, SessionState, SessionSummary,
+    WsClientEvent, WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -15,7 +17,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&out_dir)?;
     let cfg = Config::default().with_out_dir(&out_dir);
 
-    // Export all protocol types into `apps/web/src/generated/`
     HealthResponse::export_all(&cfg)?;
     GitRepoRef::export_all(&cfg)?;
     PortForwardSpec::export_all(&cfg)?;
@@ -27,15 +28,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     SessionKind::export_all(&cfg)?;
     SessionState::export_all(&cfg)?;
     SessionSummary::export_all(&cfg)?;
+    CreateSessionRequest::export_all(&cfg)?;
+    PasteSessionRequest::export_all(&cfg)?;
     AgentPreset::export_all(&cfg)?;
     FsEntry::export_all(&cfg)?;
     FsListResponse::export_all(&cfg)?;
     FsReadResponse::export_all(&cfg)?;
+    GitFileStatusKind::export_all(&cfg)?;
+    GitFileChange::export_all(&cfg)?;
+    RepoGitStatus::export_all(&cfg)?;
+    ProjectGitStatusResponse::export_all(&cfg)?;
+    GitDiffResponse::export_all(&cfg)?;
     ApiError::export_all(&cfg)?;
     WsServerEvent::export_all(&cfg)?;
     WsClientEvent::export_all(&cfg)?;
 
-    // Generate a clean barrel `index.ts`
     let mut exports: Vec<String> = fs::read_dir(&out_dir)?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {

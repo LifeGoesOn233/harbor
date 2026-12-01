@@ -5,4 +5,4 @@ import type { SessionState } from "./SessionState";
 /**
  * A managed TUI Agent or Shell session owned by `harbor-daemon`.
  */
-export type SessionSummary = { id: string, project_id: string, title: string, kind: SessionKind, preset_id: string | null, remote_target_id: string | null, cwd: string, state: SessionState, created_at: string, };
+export type SessionSummary = { id: string, project_id: string, title: string, kind: SessionKind, preset_id: string | null, command: string, remote_target_id: string | null, cwd: string, state: SessionState, exit_code: number | null, created_at: string, };

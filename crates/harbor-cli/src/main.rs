@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use harbor_protocol::{
-    DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, HealthResponse, Project, RegisterProjectRequest,
+    CreateSessionRequest, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, HealthResponse, Project,
+    RegisterProjectRequest, SessionSummary,
 };
 
 #[derive(Debug, Parser)]
@@ -29,6 +30,11 @@ enum Commands {
         #[command(subcommand)]
         action: ProjectAction,
     },
+    /// Manage live TUI agent and shell sessions
+    Sessions {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -43,6 +49,27 @@ enum ProjectAction {
     },
     /// Unregister a project by ID
     Rm { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionAction {
+    /// List live PTY sessions
+    Ls {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Spawn a new TUI agent or shell session inside a project
+    New {
+        project_id: String,
+        #[arg(long, default_value = "shell")]
+        preset: String,
+        #[arg(long)]
+        cwd_rel: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Terminate a running session by ID
+    Kill { id: String },
 }
 
 #[tokio::main]
@@ -131,6 +158,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .await?
                     .error_for_status()?;
                 println!("Removed project {id}");
+            }
+        },
+        Commands::Sessions { action } => match action {
+            SessionAction::Ls { project } => {
+                let url = match project {
+                    Some(pid) => format!("{base}/api/sessions?project_id={pid}"),
+                    None => format!("{base}/api/sessions"),
+                };
+                let sessions: Vec<SessionSummary> = client
+                    .get(url)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&sessions)?);
+                } else if sessions.is_empty() {
+                    println!("No active sessions.");
+                } else {
+                    for s in sessions {
+                        println!(
+                            "{}  [{:?}]  {}  ({})  cwd={}",
+                            s.id, s.state, s.title, s.command, s.cwd
+                        );
+                    }
+                }
+            }
+            SessionAction::New {
+                project_id,
+                preset,
+                cwd_rel,
+                title,
+            } => {
+                let session: SessionSummary = client
+                    .post(format!("{base}/api/sessions"))
+                    .json(&CreateSessionRequest {
+                        project_id,
+                        preset_id: Some(preset),
+                        command: None,
+                        args: None,
+                        cwd_rel,
+                        title,
+                        cols: None,
+                        rows: None,
+                    })
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&session)?);
+                } else {
+                    println!(
+                        "Started session '{}' ({}, cmd='{}')",
+                        session.title, session.id, session.command
+                    );
+                }
+            }
+            SessionAction::Kill { id } => {
+                client
+                    .delete(format!("{base}/api/sessions/{id}"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                println!("Terminated session {id}");
             }
         },
     }

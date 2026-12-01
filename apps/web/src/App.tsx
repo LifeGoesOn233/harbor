@@ -1,17 +1,18 @@
-import { PanelLeft, PanelRight, Columns2 } from "lucide-react";
+import { Columns2, PanelLeft, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { harborApi } from "./api/client";
-import { AgentStage, type LocalDraftTab } from "./components/AgentStage";
+import { harborApi, harborWs } from "./api/client";
+import { AgentStage } from "./components/AgentStage";
 import { LeftSidebar } from "./components/LeftSidebar";
-import { PreviewStage } from "./components/PreviewStage";
+import { PreviewStage, type PreviewTarget } from "./components/PreviewStage";
 import { RightSidebar } from "./components/RightSidebar";
-import type { AgentPreset, FsReadResponse, HealthResponse, Project } from "./generated";
+import type { AgentPreset, HealthResponse, Project, SessionSummary } from "./generated";
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [presets, setPresets] = useState<AgentPreset[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [selectedEnv, setSelectedEnv] = useState<string>("local");
 
@@ -20,15 +21,17 @@ export function App() {
   const [showPreview, setShowPreview] = useState(false);
   const [showRight, setShowRight] = useState(true);
   const [leftWidth, setLeftWidth] = useState(250);
-  const [previewWidth, setPreviewWidth] = useState(460);
-  const [rightWidth, setRightWidth] = useState(270);
+  const [previewWidth, setPreviewWidth] = useState(480);
+  const [rightWidth, setRightWidth] = useState(280);
 
-  // TUI draft tabs (wired to real PTY streams in Phase 1)
-  const [tabs, setTabs] = useState<LocalDraftTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  // Active TUI sessions (primary + optional right split + focused target for @ref paste)
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [secondarySessionId, setSecondarySessionId] = useState<string | null>(null);
+  const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
+  const [spawnError, setSpawnError] = useState<string | null>(null);
 
-  // Live file preview state
-  const [previewFile, setPreviewFile] = useState<FsReadResponse | null>(null);
+  // Preview state (code file OR multi-repo Git diff)
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
@@ -41,14 +44,16 @@ export function App() {
 
   const refreshData = useCallback(async () => {
     try {
-      const [h, ps, prs] = await Promise.all([
+      const [h, ps, prs, ss] = await Promise.all([
         harborApi.health(),
         harborApi.listProjects(),
         harborApi.listPresets(),
+        harborApi.listSessions(),
       ]);
       setHealth(h);
       setProjects(ps);
       setPresets(prs);
+      setSessions(ss);
       setActiveProjectId((curr) => {
         if (curr && ps.some((p) => p.id === curr)) return curr;
         return ps[0]?.id ?? null;
@@ -58,21 +63,41 @@ export function App() {
     }
   }, []);
 
+  const refreshSessions = useCallback(async () => {
+    try {
+      const ss = await harborApi.listSessions();
+      setSessions(ss);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
   useEffect(() => {
     void refreshData();
-    const disconnect = harborApi.connectEvents(
-      (evt) => {
-        if (evt.type === "projects_changed" || evt.type === "hello") {
-          void refreshData();
-        }
-      },
-      (connected) => {
-        setWsConnected(connected);
-        if (connected) void refreshData();
-      },
-    );
-    return disconnect;
-  }, [refreshData]);
+    const unsubStatus = harborWs.onStatus((connected) => {
+      setWsConnected(connected);
+      if (connected) void refreshData();
+    });
+    const unsubControl = harborWs.onControl((evt) => {
+      if (evt.type === "projects_changed" || evt.type === "hello") {
+        void refreshData();
+      } else if (evt.type === "sessions_changed") {
+        void refreshSessions();
+      } else if (evt.type === "session_state_changed") {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === evt.session_id
+              ? { ...s, state: evt.state, exit_code: evt.exit_code }
+              : s,
+          ),
+        );
+      }
+    });
+    return () => {
+      unsubStatus();
+      unsubControl();
+    };
+  }, [refreshData, refreshSessions]);
 
   // Global keyboard shortcuts for toggling panes: Cmd/Ctrl + B / E / J
   useEffect(() => {
@@ -95,18 +120,34 @@ export function App() {
   }, []);
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
+  const activeProjectSessions = activeProject
+    ? sessions.filter((s) => s.project_id === activeProject.id)
+    : [];
+  const effectivePasteSessionId =
+    (focusedSessionId && activeProjectSessions.some((s) => s.id === focusedSessionId)
+      ? focusedSessionId
+      : null) ??
+    (activeSessionId && activeProjectSessions.some((s) => s.id === activeSessionId)
+      ? activeSessionId
+      : null) ??
+    activeProjectSessions[0]?.id ??
+    null;
 
   const handleSelectProject = (id: string) => {
     setActiveProjectId(id);
     setSelectedEnv("local");
-    setPreviewFile(null);
+    setPreviewTarget(null);
     setPreviewError(null);
+    setSpawnError(null);
+    const first = sessions.find((s) => s.project_id === id);
+    setActiveSessionId(first?.id ?? null);
+    setFocusedSessionId(first?.id ?? null);
+    setSecondarySessionId(null);
   };
 
   const handleDeleteProject = async (id: string) => {
     try {
       await harborApi.deleteProject(id);
-      setTabs((prev) => prev.filter((t) => t.projectId !== id));
       await refreshData();
     } catch {
       // handled on next refresh
@@ -136,23 +177,59 @@ export function App() {
     }
   };
 
-  const handleLaunchPreset = (preset: AgentPreset) => {
+  const handleLaunchPreset = async (preset: AgentPreset, cwdRel?: string) => {
     if (!activeProject) return;
-    const id = `${preset.id}-${Date.now()}`;
-    const next: LocalDraftTab = {
-      id,
-      projectId: activeProject.id,
-      preset,
-      createdAt: new Date().toISOString(),
-    };
-    setTabs((prev) => [...prev, next]);
-    setActiveTabId(id);
+    setSpawnError(null);
+    try {
+      const created = await harborApi.createSession({
+        project_id: activeProject.id,
+        preset_id: preset.id,
+        command: null,
+        args: null,
+        cwd_rel: cwdRel && cwdRel !== "." ? cwdRel : null,
+        title: null,
+        cols: 120,
+        rows: 36,
+      });
+      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
+      setActiveSessionId(created.id);
+      setFocusedSessionId(created.id);
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : String(err));
+    }
   };
 
-  const handleCloseTab = (id: string) => {
-    setTabs((prev) => prev.filter((t) => t.id !== id));
-    if (activeTabId === id) {
-      setActiveTabId(null);
+  const handleRestartSession = async (session: SessionSummary) => {
+    const preset = presets.find((p) => p.id === session.preset_id);
+    await handleKillSession(session.id);
+    if (preset) {
+      await handleLaunchPreset(preset);
+    } else if (activeProject) {
+      const created = await harborApi.createSession({
+        project_id: activeProject.id,
+        preset_id: null,
+        command: session.command,
+        args: [],
+        cwd_rel: null,
+        title: session.title,
+        cols: 120,
+        rows: 36,
+      });
+      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
+      setActiveSessionId(created.id);
+      setFocusedSessionId(created.id);
+    }
+  };
+
+  const handleKillSession = async (id: string) => {
+    try {
+      await harborApi.deleteSession(id);
+      setSessions((prev) => prev.filter((s) => s.id !== id));
+      if (activeSessionId === id) setActiveSessionId(null);
+      if (secondarySessionId === id) setSecondarySessionId(null);
+      if (focusedSessionId === id) setFocusedSessionId(null);
+    } catch {
+      // ignore
     }
   };
 
@@ -163,12 +240,37 @@ export function App() {
     setPreviewError(null);
     try {
       const res = await harborApi.readFile(activeProject.id, relPath);
-      setPreviewFile(res);
+      setPreviewTarget({ kind: "file", data: res });
     } catch (err) {
-      setPreviewFile(null);
+      setPreviewTarget(null);
       setPreviewError(err instanceof Error ? err.message : String(err));
     } finally {
       setPreviewLoading(false);
+    }
+  };
+
+  const handleSelectDiff = async (repoRelPath: string, filePath?: string, staged = false) => {
+    if (!activeProject) return;
+    setShowPreview(true);
+    setPreviewLoading(true);
+    setPreviewError(null);
+    try {
+      const res = await harborApi.getGitDiff(activeProject.id, repoRelPath, filePath, staged);
+      setPreviewTarget({ kind: "diff", data: res });
+    } catch (err) {
+      setPreviewTarget(null);
+      setPreviewError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleSendToTui = async (text: string) => {
+    if (!effectivePasteSessionId) return;
+    try {
+      await harborApi.pasteSession(effectivePasteSessionId, { text, submit: false });
+    } catch {
+      // ignore
     }
   };
 
@@ -225,7 +327,9 @@ export function App() {
         <div className="topbar-right">
           <div className="daemon-pill" title={`Daemon endpoint: ${harborApi.baseUrl}`}>
             <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
-            {health ? `daemon v${health.version} · pid ${health.pid}` : "daemon offline"}
+            {health
+              ? `daemon v${health.version} · ${sessions.length} pty`
+              : "daemon offline"}
           </div>
 
           <span className="divider-v" />
@@ -261,15 +365,26 @@ export function App() {
             <div style={{ width: leftWidth, flexShrink: 0, display: "flex" }}>
               <LeftSidebar
                 projects={projects}
+                sessions={sessions}
                 activeProjectId={activeProjectId}
+                activeSessionId={effectivePasteSessionId}
                 presets={presets}
                 onSelectProject={handleSelectProject}
                 onDeleteProject={handleDeleteProject}
+                onSelectSession={(projectId, sessionId) => {
+                  if (projectId !== activeProjectId) {
+                    setActiveProjectId(projectId);
+                    setSelectedEnv("local");
+                  }
+                  setActiveSessionId(sessionId);
+                  setFocusedSessionId(sessionId);
+                }}
+                onKillSession={handleKillSession}
                 onOpenAddModal={() => {
                   setAddError(null);
                   setShowAddModal(true);
                 }}
-                onLaunchPreset={handleLaunchPreset}
+                onLaunchPreset={(preset) => void handleLaunchPreset(preset)}
                 onSelectRemote={(remoteId) => {
                   setSelectedEnv(remoteId);
                   setShowRight(true);
@@ -285,26 +400,42 @@ export function App() {
 
         <AgentStage
           project={activeProject}
-          tabs={tabs}
-          activeTabId={activeTabId}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          secondarySessionId={secondarySessionId}
+          focusedSessionId={focusedSessionId}
           presets={presets}
-          wsConnected={wsConnected}
-          onSelectTab={setActiveTabId}
-          onCloseTab={handleCloseTab}
-          onLaunchPreset={handleLaunchPreset}
+          spawnError={spawnError}
+          onSelectSession={setActiveSessionId}
+          onSelectSecondary={setSecondarySessionId}
+          onFocusSession={setFocusedSessionId}
+          onKillSession={(id) => void handleKillSession(id)}
+          onLaunchPreset={(preset, cwdRel) => void handleLaunchPreset(preset, cwdRel)}
+          onRestartSession={(s) => void handleRestartSession(s)}
         />
 
         {showPreview && (
           <>
             <div
               className="resizer"
-              onMouseDown={startResize(setPreviewWidth, previewWidth, -1, 280, 900)}
+              onMouseDown={startResize(setPreviewWidth, previewWidth, -1, 280, 920)}
             />
             <div style={{ width: previewWidth, flexShrink: 0, display: "flex" }}>
               <PreviewStage
-                file={previewFile}
+                target={previewTarget}
                 loading={previewLoading}
                 error={previewError}
+                hasActiveSession={effectivePasteSessionId !== null}
+                onToggleDiffStaged={(staged) => {
+                  if (previewTarget?.kind === "diff") {
+                    void handleSelectDiff(
+                      previewTarget.data.repo_rel_path,
+                      previewTarget.data.file_path ?? undefined,
+                      staged,
+                    );
+                  }
+                }}
+                onSendToTui={(text) => void handleSendToTui(text)}
                 onClose={() => setShowPreview(false)}
               />
             </div>
@@ -315,15 +446,22 @@ export function App() {
           <>
             <div
               className="resizer"
-              onMouseDown={startResize(setRightWidth, rightWidth, -1, 210, 460)}
+              onMouseDown={startResize(setRightWidth, rightWidth, -1, 220, 480)}
             />
             <div style={{ width: rightWidth, flexShrink: 0, display: "flex" }}>
               <RightSidebar
                 project={activeProject}
                 selectedEnv={selectedEnv}
-                activeFilePath={previewFile?.rel_path ?? null}
+                activeFilePath={
+                  previewTarget?.kind === "file" ? previewTarget.data.rel_path : null
+                }
+                hasActiveSession={effectivePasteSessionId !== null}
                 onChangeEnv={setSelectedEnv}
                 onSelectFile={handleSelectFile}
+                onSelectDiff={(repo, file, staged) =>
+                  void handleSelectDiff(repo, file, staged)
+                }
+                onQuickPasteRef={(relPath) => void handleSendToTui(`@${relPath} `)}
               />
             </div>
           </>

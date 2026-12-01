@@ -6,11 +6,13 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 harbor-core.workspace = true
 harbor-protocol.workspace = true
+portable-pty.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

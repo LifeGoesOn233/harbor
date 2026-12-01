@@ -4,4 +4,4 @@ import type { SessionState } from "./SessionState";
 /**
  * JSON WebSocket events pushed from `harbor-daemon` to clients.
  */
-export type WsServerEvent = { "type": "hello", version: string, protocol_version: number, } | { "type": "pong", timestamp_ms: number, } | { "type": "projects_changed" } | { "type": "session_state_changed", session_id: string, state: SessionState, };
+export type WsServerEvent = { "type": "hello", version: string, protocol_version: number, } | { "type": "pong", timestamp_ms: number, } | { "type": "projects_changed" } | { "type": "sessions_changed", project_id: string, } | { "type": "session_state_changed", session_id: string, state: SessionState, exit_code: number | null, };

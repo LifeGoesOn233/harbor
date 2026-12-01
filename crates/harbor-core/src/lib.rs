@@ -1,6 +1,7 @@
 pub mod config;
 pub mod discovery;
 pub mod fs;
+pub mod git;
 pub mod preset;
 
 use thiserror::Error;

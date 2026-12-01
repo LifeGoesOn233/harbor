@@ -29,22 +29,30 @@ When `harbor-daemon` starts, it writes a runtime manifest to:
 | `GET` | `/api/presets` | Built-in and configured TUI agent presets (`claude-code`, `codex`, `agy`, `shell`) |
 | `GET` | `/api/projects` | List registered projects with auto-discovered Git repos & `.harbor.toml` remotes |
 | `POST` | `/api/projects` | Register a local folder as a Project (`root_path`, optional `name`) |
-| `DELETE` | `/api/projects/:id` | Unregister a Project (never deletes files on disk) |
-| `GET` | `/api/projects/:id/fs/list?path=...` | List directory entries via `WorkspaceFs` (Local or Remote Target) |
-| `GET` | `/api/projects/:id/fs/read?path=...` | Read file preview content (with size cap & binary detection) |
+| `DELETE` | `/api/projects/{id}` | Unregister a Project and stop its managed sessions (never deletes files on disk) |
+| `GET` | `/api/projects/{id}/fs/list?path=...` | List directory entries via `WorkspaceFs` |
+| `GET` | `/api/projects/{id}/fs/read?path=...` | Read file preview content (512 KiB cap & binary detection) |
+| `GET` | `/api/projects/{id}/git/status` | Multi-repo aggregated Git status across all discovered repos (`porcelain=v2`) |
+| `GET` | `/api/projects/{id}/git/diff?repo=...&file=...&staged=false` | Unified diff for a repo or single file (synthesizes unified diff for untracked files) |
+| `GET` | `/api/sessions?project_id=...` | List active daemon-owned PTY sessions |
+| `POST` | `/api/sessions` | Spawn a persistent POSIX PTY session (`claude`, `codex`, `agy`, `shell`, or custom command) |
+| `DELETE` | `/api/sessions/{id}` | Terminate a running PTY session |
+| `POST` | `/api/sessions/{id}/paste` | Inject text into a PTY via terminal Bracketed Paste (`ESC[200~ ... ESC[201~`) |
 | `POST` | `/api/hooks/agent` | *(Phase 2)* Receive native CLI lifecycle hooks (`working` / `waiting_approval` / `done`) |
 
 ## 3. WebSocket Data Plane (`/ws`)
 
-The `/ws` endpoint carries both JSON control/status events (Text frames) and high-throughput terminal PTY streams (Binary frames, Phase 1+).
+The `/ws` endpoint multiplexes JSON control/status events (Text frames) and high-throughput terminal PTY streams (Binary frames) over a single connection.
 
-### Text Frames (JSON `WsServerEvent` / `WsClientEvent`)
-- `hello`: Initial handshake with daemon version and protocol version.
-- `ping` / `pong`: Keepalive heartbeat.
-- `projects_changed`: Emitted whenever projects are added, removed, or re-scanned.
-- `session_state_changed`: Emitted whenever a TUI agent transitions between `working`, `waiting_approval`, `idle`, `done`, or `exited`.
+### Text Frames (`WsServerEvent` / `WsClientEvent`)
+- Client → Server:
+  - `ping`: Keepalive heartbeat
+  - `subscribe_session`: Replays up to 2 MiB of buffered PTY scrollback as a Binary `0x01` frame, then streams live output
+  - `unsubscribe_session`: Detaches the client view without killing the daemon-owned PTY process
+- Server → Client:
+  - `hello`, `pong`, `projects_changed`, `sessions_changed`, `session_state_changed`
 
-### Binary Frames (Phase 1 PTY Multiplexing)
+### Binary Frames (PTY Multiplexing)
 ```text
 +------------+------------------+---------------------------+
 | 1 byte     | 16 bytes         | N bytes                   |
@@ -52,5 +60,5 @@ The `/ws` endpoint carries both JSON control/status events (Text frames) and hig
 +------------+------------------+---------------------------+
 ```
 - `0x01`: `PtyOutput` (Daemon → Client, raw VT bytes)
-- `0x02`: `PtyInput` (Client → Daemon, UTF-8 / VT keystrokes / bracketed paste)
+- `0x02`: `PtyInput` (Client → Daemon, UTF-8 / VT keystrokes)
 - `0x03`: `PtyResize` (Client → Daemon, `[cols: u16 BE][rows: u16 BE]`)

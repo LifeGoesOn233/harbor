@@ -5,6 +5,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
 pub const DEFAULT_DAEMON_PORT: u16 = 4747;
 
+/// Binary WebSocket frame type markers (`[1B type][16B session UUID][payload]`).
+pub const FRAME_PTY_OUTPUT: u8 = 0x01;
+pub const FRAME_PTY_INPUT: u8 = 0x02;
+pub const FRAME_PTY_RESIZE: u8 = 0x03;
+
 /// Daemon runtime health returned by `GET /api/health`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -129,10 +134,37 @@ pub struct SessionSummary {
     pub title: String,
     pub kind: SessionKind,
     pub preset_id: Option<String>,
+    pub command: String,
     pub remote_target_id: Option<String>,
     pub cwd: String,
     pub state: SessionState,
+    pub exit_code: Option<i32>,
     pub created_at: String,
+}
+
+/// Request payload for `POST /api/sessions`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CreateSessionRequest {
+    pub project_id: String,
+    pub preset_id: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    /// Optional subpath relative to the project root (e.g., `"repo-a-worktree"`).
+    pub cwd_rel: Option<String>,
+    pub title: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+}
+
+/// Request payload for `POST /api/sessions/{id}/paste` (uses terminal Bracketed Paste).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PasteSessionRequest {
+    pub text: String,
+    /// When true, appends a carriage return after pasting.
+    #[serde(default)]
+    pub submit: bool,
 }
 
 /// Built-in or user-configured TUI agent CLI preset.
@@ -159,7 +191,7 @@ pub struct FsEntry {
     pub is_symlink: bool,
 }
 
-/// Response payload for `GET /api/projects/:id/fs/list`.
+/// Response payload for `GET /api/projects/{id}/fs/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FsListResponse {
@@ -167,7 +199,7 @@ pub struct FsListResponse {
     pub entries: Vec<FsEntry>,
 }
 
-/// Response payload for `GET /api/projects/:id/fs/read`.
+/// Response payload for `GET /api/projects/{id}/fs/read`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FsReadResponse {
@@ -177,6 +209,62 @@ pub struct FsReadResponse {
     pub size: u64,
     pub truncated: bool,
     pub is_binary: bool,
+}
+
+/// Classification of a changed file in Git status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GitFileStatusKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+/// Single changed file entry inside a Git repository.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitFileChange {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: GitFileStatusKind,
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+/// Live Git status summary for one repository inside a Project.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RepoGitStatus {
+    pub rel_path: String,
+    pub name: String,
+    pub branch: Option<String>,
+    pub is_worktree: bool,
+    pub common_git_dir: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub changes: Vec<GitFileChange>,
+}
+
+/// Aggregated multi-repo Git status for `GET /api/projects/{id}/git/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectGitStatusResponse {
+    pub project_id: String,
+    pub repos: Vec<RepoGitStatus>,
+}
+
+/// Unified diff output for `GET /api/projects/{id}/git/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitDiffResponse {
+    pub repo_rel_path: String,
+    pub file_path: Option<String>,
+    pub staged: bool,
+    pub diff: String,
 }
 
 /// Standard API error envelope.
@@ -201,9 +289,13 @@ pub enum WsServerEvent {
         timestamp_ms: u64,
     },
     ProjectsChanged,
+    SessionsChanged {
+        project_id: String,
+    },
     SessionStateChanged {
         session_id: String,
         state: SessionState,
+        exit_code: Option<i32>,
     },
 }
 
@@ -215,5 +307,11 @@ pub enum WsClientEvent {
     Ping {
         #[ts(type = "number")]
         timestamp_ms: u64,
+    },
+    SubscribeSession {
+        session_id: String,
+    },
+    UnsubscribeSession {
+        session_id: String,
     },
 }

@@ -2,6 +2,6 @@
 import type { FsEntry } from "./FsEntry";
 
 /**
- * Response payload for `GET /api/projects/:id/fs/list`.
+ * Response payload for `GET /api/projects/{id}/fs/list`.
  */
 export type FsListResponse = { rel_path: string, entries: Array<FsEntry>, };

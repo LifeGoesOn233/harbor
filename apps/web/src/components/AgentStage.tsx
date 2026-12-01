@@ -1,78 +1,168 @@
-import { Plus, Terminal, X } from "lucide-react";
-import type { AgentPreset, Project } from "../generated";
-
-export interface LocalDraftTab {
-  id: string;
-  projectId: string;
-  preset: AgentPreset;
-  createdAt: string;
-}
+import { Columns2, Plus, Square, Terminal, X } from "lucide-react";
+import { useState } from "react";
+import type { AgentPreset, Project, SessionSummary } from "../generated";
+import { TerminalPane } from "./TerminalPane";
 
 interface AgentStageProps {
   project: Project | null;
-  tabs: LocalDraftTab[];
-  activeTabId: string | null;
+  sessions: SessionSummary[];
+  activeSessionId: string | null;
+  secondarySessionId: string | null;
+  focusedSessionId: string | null;
   presets: AgentPreset[];
-  wsConnected: boolean;
-  onSelectTab: (id: string) => void;
-  onCloseTab: (id: string) => void;
-  onLaunchPreset: (preset: AgentPreset) => void;
+  spawnError: string | null;
+  onSelectSession: (id: string) => void;
+  onSelectSecondary: (id: string | null) => void;
+  onFocusSession: (id: string) => void;
+  onKillSession: (id: string) => void;
+  onLaunchPreset: (preset: AgentPreset, cwdRel?: string) => void;
+  onRestartSession: (session: SessionSummary) => void;
+}
+
+function stateDotClass(state: SessionSummary["state"]): string {
+  switch (state) {
+    case "working":
+      return "dot-ok dot-pulse";
+    case "waiting_approval":
+      return "dot-warn";
+    case "exited":
+      return "dot-err";
+    default:
+      return "dot-idle";
+  }
 }
 
 export function AgentStage({
   project,
-  tabs,
-  activeTabId,
+  sessions,
+  activeSessionId,
+  secondarySessionId,
+  focusedSessionId,
   presets,
-  wsConnected,
-  onSelectTab,
-  onCloseTab,
+  spawnError,
+  onSelectSession,
+  onSelectSecondary,
+  onFocusSession,
+  onKillSession,
   onLaunchPreset,
+  onRestartSession,
 }: AgentStageProps) {
-  const projectTabs = project ? tabs.filter((t) => t.projectId === project.id) : [];
-  const activeTab = projectTabs.find((t) => t.id === activeTabId) ?? projectTabs[0] ?? null;
+  const [splitMode, setSplitMode] = useState(false);
+  const [selectedCwdRel, setSelectedCwdRel] = useState<string>(".");
+
+  const projectSessions = project
+    ? sessions.filter((s) => s.project_id === project.id)
+    : [];
+  const primaryId =
+    projectSessions.find((s) => s.id === activeSessionId)?.id ??
+    projectSessions[0]?.id ??
+    null;
+
+  const secondaryId = splitMode
+    ? (projectSessions.find((s) => s.id === secondarySessionId && s.id !== primaryId)?.id ??
+      projectSessions.find((s) => s.id !== primaryId)?.id ??
+      null)
+    : null;
+
+  const toggleSplit = () => {
+    const next = !splitMode;
+    setSplitMode(next);
+    if (next && !secondarySessionId) {
+      const other = projectSessions.find((s) => s.id !== primaryId);
+      if (other) onSelectSecondary(other.id);
+    }
+  };
 
   return (
     <main className="pane pane-agent" aria-label="Agent TUI Stage">
       <div className="tab-strip">
-        {projectTabs.map((tab) => {
-          const active = activeTab?.id === tab.id;
-          return (
-            <div
-              key={tab.id}
-              className={`tab-btn ${active ? "active" : ""}`}
-              onClick={() => onSelectTab(tab.id)}
-              role="tab"
-              aria-selected={active}
-            >
-              <span className={`dot ${wsConnected ? "dot-ok" : "dot-idle"}`} />
-              <span>{tab.preset.name}</span>
-              <button
-                className="icon-btn"
-                style={{ padding: 1 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCloseTab(tab.id);
+        <div className="tab-strip-tabs">
+          {projectSessions.map((s) => {
+            const isPrimary = s.id === primaryId;
+            const isSecondary = s.id === secondaryId;
+            return (
+              <div
+                key={s.id}
+                className={`tab-btn ${isPrimary || isSecondary ? "active" : ""}`}
+                onClick={() => {
+                  if (splitMode && focusedSessionId === secondaryId && s.id !== primaryId) {
+                    onSelectSecondary(s.id);
+                    onFocusSession(s.id);
+                  } else {
+                    onSelectSession(s.id);
+                    onFocusSession(s.id);
+                  }
                 }}
-                aria-label={`Close ${tab.preset.name}`}
+                role="tab"
+                aria-selected={isPrimary || isSecondary}
+                title={`${s.title} — ${s.command} (${s.cwd})`}
               >
-                <X size={11} />
-              </button>
-            </div>
-          );
-        })}
+                <span className={`dot ${stateDotClass(s.state)}`} />
+                <span>{s.title}</span>
+                {isSecondary && <span className="kbd">R</span>}
+                <button
+                  className="icon-btn"
+                  style={{ padding: 1 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onKillSession(s.id);
+                  }}
+                  aria-label={`Terminate ${s.title}`}
+                  title="Terminate session"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
 
-        {project && presets[0] && (
-          <button
-            className="icon-btn"
-            style={{ marginLeft: 4 }}
-            onClick={() => onLaunchPreset(presets[0])}
-            title={`New ${presets[0].name} session`}
-          >
-            <Plus size={13} />
-          </button>
+        {project && (
+          <div className="tab-strip-actions">
+            {project.repos.length > 1 && (
+              <select
+                className="mini-select"
+                value={selectedCwdRel}
+                onChange={(e) => setSelectedCwdRel(e.target.value)}
+                title="Working directory for newly launched sessions"
+              >
+                <option value=".">cwd: project root</option>
+                {project.repos.map((r) => (
+                  <option key={r.rel_path} value={r.rel_path}>
+                    cwd: {r.rel_path}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              className="icon-btn"
+              onClick={() => {
+                const shellPreset = presets.find((p) => p.id === "shell") ?? presets[0];
+                if (shellPreset) onLaunchPreset(shellPreset, selectedCwdRel);
+              }}
+              title="New Shell session"
+            >
+              <Plus size={13} />
+              Shell
+            </button>
+
+            <button
+              className={`icon-btn ${splitMode ? "active" : ""}`}
+              onClick={toggleSplit}
+              title="Toggle Split TUI View (2 agents side by side)"
+            >
+              {splitMode ? <Columns2 size={13} /> : <Square size={13} />}
+            </button>
+          </div>
         )}
       </div>
+
+      {spawnError && (
+        <div style={{ padding: "8px 12px" }}>
+          <div className="error-banner">{spawnError}</div>
+        </div>
+      )}
 
       {!project ? (
         <div className="empty-state">
@@ -80,29 +170,36 @@ export function AgentStage({
           <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
             Agent TUI Primary Stage
           </div>
-          <div style={{ maxWidth: 380, fontSize: 12 }}>
+          <div style={{ maxWidth: 400, fontSize: 12 }}>
             Register any local folder (single repo, multi-repo bare worktree folder, or plain
-            directory) in the left sidebar to launch Claude Code, Codex CLI, Agy CLI, or Shell
+            directory) in the left sidebar to launch Claude Code, Codex CLI, Agy CLI, or POSIX Shell
             sessions.
           </div>
         </div>
-      ) : !activeTab ? (
+      ) : projectSessions.length === 0 ? (
         <div className="empty-state">
           <Terminal size={26} color="var(--accent)" />
           <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-            {project.name} — Ready for TUI Agents
+            {project.name} — Launch a Live TUI Session
           </div>
-          <div style={{ fontSize: 12, maxWidth: 420 }}>
-            Pick a TUI harness below. Sessions will be owned by <code>harbor-daemon</code> over
-            Binary WebSocket PTY streams (Phase 1) so closing the desktop window never kills running
-            agents.
+          <div style={{ fontSize: 12, maxWidth: 440 }}>
+            Every TUI runs in a real POSIX PTY owned by <code>harbor-daemon</code>. Closing or
+            reloading Harbor never interrupts running agents.
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 6 }}>
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              flexWrap: "wrap",
+              justifyContent: "center",
+              marginTop: 6,
+            }}
+          >
             {presets.map((preset) => (
               <button
                 key={preset.id}
                 className="btn-primary"
-                onClick={() => onLaunchPreset(preset)}
+                onClick={() => onLaunchPreset(preset, selectedCwdRel)}
               >
                 <Terminal size={13} />
                 {preset.name}
@@ -111,48 +208,21 @@ export function AgentStage({
           </div>
         </div>
       ) : (
-        <div className="terminal-canvas">
-          <div className="term-line">
-            <span className="term-prompt">harbor</span>{" "}
-            <span className="term-muted">session-scaffold</span>{" "}
-            <span className="term-ok">● daemon {wsConnected ? "connected" : "offline"}</span>
-          </div>
-          <div className="term-line">
-            <span className="term-muted">project :</span> {project.name} ({project.layout_kind})
-          </div>
-          <div className="term-line">
-            <span className="term-muted">cwd     :</span> {project.root_path}
-          </div>
-          <div className="term-line">
-            <span className="term-muted">command :</span> {activeTab.preset.command}{" "}
-            {activeTab.preset.args.join(" ")}
-          </div>
-          {project.repos.length > 0 && (
-            <div className="term-line">
-              <span className="term-muted">repos   :</span>{" "}
-              {project.repos
-                .map(
-                  (r) =>
-                    `${r.rel_path} [${r.branch ?? "detached"}${r.is_worktree ? ", wt" : ""}]`,
-                )
-                .join("  ·  ")}
-            </div>
-          )}
-
-          <div className="term-box">
-            <div style={{ color: "var(--text-primary)", fontWeight: 500, marginBottom: 4 }}>
-              Phase 0 Foundation Verified — Binary PTY Wiring Next (Phase 1)
-            </div>
-            <div className="term-muted">
-              • Protocol contract synced automatically via <code>ts-rs</code> (
-              <code>crates/harbor-protocol</code> → <code>apps/web/src/generated</code>)
-              <br />• Real local file tree &amp; file preview are live right now — click any file in
-              the Right Sidebar to open the toggleable Preview Stage (<code>⌘E</code> /{" "}
-              <code>Ctrl+E</code>).
-              <br />• Phase 1 will mount <code>xterm.js</code> WebGL right here, backed by{" "}
-              <code>harbor-daemon</code> POSIX PTYs &amp; Binary WebSocket frames.
-            </div>
-          </div>
+        <div className={`terminal-grid ${splitMode && secondaryId ? "split" : ""}`}>
+          {projectSessions.map((s) => {
+            const visible = s.id === primaryId || s.id === secondaryId;
+            return (
+              <TerminalPane
+                key={s.id}
+                session={s}
+                visible={visible}
+                focused={focusedSessionId === s.id || (!focusedSessionId && s.id === primaryId)}
+                onFocus={() => onFocusSession(s.id)}
+                onRestart={onRestartSession}
+                onKill={onKillSession}
+              />
+            );
+          })}
         </div>
       )}
     </main>

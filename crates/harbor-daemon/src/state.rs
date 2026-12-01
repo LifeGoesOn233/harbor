@@ -10,6 +10,8 @@ use rusqlite::{Connection, params};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::pty::PtyManager;
+
 #[derive(Debug, Clone)]
 pub struct StoredProjectRow {
     pub id: String,
@@ -25,10 +27,11 @@ pub struct AppState {
     pub started_at: Instant,
     db: Arc<Mutex<Connection>>,
     pub events_tx: broadcast::Sender<WsServerEvent>,
+    pub pty: PtyManager,
 }
 
 impl AppState {
-    pub fn open(data_dir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn open(data_dir: PathBuf, daemon_url: String) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&data_dir)?;
         let db_path = data_dir.join("state.db");
         let conn = Connection::open(db_path)?;
@@ -46,12 +49,14 @@ impl AppState {
             ",
         )?;
 
-        let (events_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(256);
+        let pty = PtyManager::new(events_tx.clone(), daemon_url);
         Ok(Self {
             data_dir,
             started_at: Instant::now(),
             db: Arc::new(Mutex::new(conn)),
             events_tx,
+            pty,
         })
     }
 
@@ -125,11 +130,17 @@ impl AppState {
         let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
             (
                 400,
-                format!("Path '{}' does not exist or cannot be accessed: {e}", raw_root_path),
+                format!(
+                    "Path '{}' does not exist or cannot be accessed: {e}",
+                    raw_root_path
+                ),
             )
         })?;
         if !canonical.is_dir() {
-            return Err((400, format!("Path '{}' is not a directory", canonical.display())));
+            return Err((
+                400,
+                format!("Path '{}' is not a directory", canonical.display()),
+            ));
         }
 
         let canonical_str = canonical.to_string_lossy().into_owned();
@@ -187,6 +198,7 @@ impl AppState {
                 .map_err(|e| e.to_string())?
         };
         if affected > 0 {
+            self.pty.kill_project_sessions(id);
             let _ = self.events_tx.send(WsServerEvent::ProjectsChanged);
         }
         Ok(affected > 0)
@@ -209,9 +221,8 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 fn hydrate_project(row: StoredProjectRow) -> Project {
     let root = Path::new(&row.root_path);
-    let (layout_kind, repos) = discover_project_repos(root).unwrap_or_else(|_| {
-        (harbor_protocol::ProjectLayoutKind::PlainDir, Vec::new())
-    });
+    let (layout_kind, repos) = discover_project_repos(root)
+        .unwrap_or_else(|_| (harbor_protocol::ProjectLayoutKind::PlainDir, Vec::new()));
 
     let config = load_project_config(root).ok().flatten();
     let has_config_file = config.is_some();

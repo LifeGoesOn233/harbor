@@ -1,4 +1,5 @@
 mod lock;
+mod pty;
 mod routes;
 mod state;
 
@@ -37,7 +38,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     let data_dir = args.data_dir.unwrap_or_else(resolve_data_dir);
-    let state = AppState::open(data_dir.clone())?;
+    let daemon_url = format!("http://{}:{}", args.host, args.port);
+    let state = AppState::open(data_dir.clone(), daemon_url)?;
     let _manifest_guard = ManifestGuard::write(&data_dir, &args.host, args.port)?;
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;

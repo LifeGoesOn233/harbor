@@ -1,17 +1,27 @@
 import type {
   AgentPreset,
   ApiError,
+  CreateSessionRequest,
   FsListResponse,
   FsReadResponse,
+  GitDiffResponse,
   HealthResponse,
+  PasteSessionRequest,
   Project,
+  ProjectGitStatusResponse,
   RegisterProjectRequest,
+  SessionSummary,
+  WsClientEvent,
   WsServerEvent,
 } from "../generated";
 
 const DAEMON_BASE =
   (import.meta.env.VITE_HARBOR_DAEMON_URL as string | undefined)?.replace(/\/$/, "") ??
   "http://127.0.0.1:4747";
+
+const FRAME_PTY_OUTPUT = 0x01;
+const FRAME_PTY_INPUT = 0x02;
+const FRAME_PTY_RESIZE = 0x03;
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${DAEMON_BASE}${path}`, {
@@ -35,6 +45,161 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return (await res.json()) as T;
 }
+
+function uuidToBytes(uuid: string): Uint8Array {
+  const hex = uuid.replace(/-/g, "");
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytesToUuid(bytes: Uint8Array): string {
+  let hex = "";
+  for (let i = 0; i < 16; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const textEncoder = new TextEncoder();
+
+type ControlListener = (evt: WsServerEvent) => void;
+type StatusListener = (connected: boolean) => void;
+type PtyOutputListener = (chunk: Uint8Array) => void;
+
+class HarborWsManager {
+  private socket: WebSocket | null = null;
+  private reconnectTimer: number | null = null;
+  private connected = false;
+  private controlListeners = new Set<ControlListener>();
+  private statusListeners = new Set<StatusListener>();
+  private ptyListeners = new Map<string, Set<PtyOutputListener>>();
+
+  ensureConnected() {
+    if (
+      this.socket &&
+      (this.socket.readyState === WebSocket.OPEN ||
+        this.socket.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    const wsUrl = DAEMON_BASE.replace(/^http/, "ws") + "/ws";
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+    this.socket = ws;
+
+    ws.onopen = () => {
+      this.connected = true;
+      for (const cb of this.statusListeners) cb(true);
+      // Re-subscribe all mounted terminals after reconnect
+      for (const sessionId of this.ptyListeners.keys()) {
+        this.sendControl({ type: "subscribe_session", session_id: sessionId });
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        try {
+          const parsed = JSON.parse(ev.data) as WsServerEvent;
+          for (const cb of this.controlListeners) cb(parsed);
+        } catch {
+          // ignore malformed control events
+        }
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer) {
+        const view = new Uint8Array(ev.data);
+        if (view.length < 17) return;
+        const frameType = view[0];
+        if (frameType === FRAME_PTY_OUTPUT) {
+          const sessionId = bytesToUuid(view.subarray(1, 17));
+          const payload = view.subarray(17);
+          const listeners = this.ptyListeners.get(sessionId);
+          if (listeners) {
+            for (const cb of listeners) cb(payload);
+          }
+        }
+      }
+    };
+
+    ws.onerror = () => ws.close();
+
+    ws.onclose = () => {
+      this.connected = false;
+      this.socket = null;
+      for (const cb of this.statusListeners) cb(false);
+      if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = window.setTimeout(() => this.ensureConnected(), 1800);
+    };
+  }
+
+  private sendControl(evt: WsClientEvent) {
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify(evt));
+    }
+  }
+
+  onControl(cb: ControlListener): () => void {
+    this.ensureConnected();
+    this.controlListeners.add(cb);
+    return () => this.controlListeners.delete(cb);
+  }
+
+  onStatus(cb: StatusListener): () => void {
+    this.ensureConnected();
+    this.statusListeners.add(cb);
+    cb(this.connected);
+    return () => this.statusListeners.delete(cb);
+  }
+
+  subscribeSession(sessionId: string, cb: PtyOutputListener): () => void {
+    this.ensureConnected();
+    let set = this.ptyListeners.get(sessionId);
+    const isFirst = !set || set.size === 0;
+    if (!set) {
+      set = new Set();
+      this.ptyListeners.set(sessionId, set);
+    }
+    set.add(cb);
+    if (isFirst) {
+      this.sendControl({ type: "subscribe_session", session_id: sessionId });
+    }
+    return () => {
+      const current = this.ptyListeners.get(sessionId);
+      if (!current) return;
+      current.delete(cb);
+      if (current.size === 0) {
+        this.ptyListeners.delete(sessionId);
+        this.sendControl({ type: "unsubscribe_session", session_id: sessionId });
+      }
+    };
+  }
+
+  sendPtyInput(sessionId: string, text: string) {
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    const payload = textEncoder.encode(text);
+    const frame = new Uint8Array(1 + 16 + payload.length);
+    frame[0] = FRAME_PTY_INPUT;
+    frame.set(uuidToBytes(sessionId), 1);
+    frame.set(payload, 17);
+    this.socket.send(frame.buffer);
+  }
+
+  sendPtyResize(sessionId: string, cols: number, rows: number) {
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    const frame = new Uint8Array(1 + 16 + 4);
+    frame[0] = FRAME_PTY_RESIZE;
+    frame.set(uuidToBytes(sessionId), 1);
+    const dv = new DataView(frame.buffer);
+    dv.setUint16(17, Math.max(10, cols), false);
+    dv.setUint16(19, Math.max(2, rows), false);
+    this.socket.send(frame.buffer);
+  }
+}
+
+export const harborWs = new HarborWsManager();
 
 export const harborApi = {
   baseUrl: DAEMON_BASE,
@@ -70,43 +235,38 @@ export const harborApi = {
     );
   },
 
-  connectEvents: (
-    onEvent: (event: WsServerEvent) => void,
-    onStatus: (connected: boolean) => void,
-  ): (() => void) => {
-    const wsUrl = DAEMON_BASE.replace(/^http/, "ws") + "/ws";
-    let socket: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let closed = false;
+  getGitStatus: (projectId: string) =>
+    requestJson<ProjectGitStatusResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/status`,
+    ),
 
-    const connect = () => {
-      if (closed) return;
-      socket = new WebSocket(wsUrl);
-
-      socket.onopen = () => onStatus(true);
-      socket.onmessage = (ev) => {
-        if (typeof ev.data !== "string") return;
-        try {
-          onEvent(JSON.parse(ev.data) as WsServerEvent);
-        } catch {
-          // ignore malformed messages
-        }
-      };
-      socket.onerror = () => socket?.close();
-      socket.onclose = () => {
-        onStatus(false);
-        if (!closed) {
-          reconnectTimer = window.setTimeout(connect, 2000);
-        }
-      };
-    };
-
-    connect();
-
-    return () => {
-      closed = true;
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      socket?.close();
-    };
+  getGitDiff: (projectId: string, repo: string, file?: string, staged = false) => {
+    const params = new URLSearchParams({ repo, staged: String(staged) });
+    if (file) params.set("file", file);
+    return requestJson<GitDiffResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/diff?${params.toString()}`,
+    );
   },
+
+  listSessions: (projectId?: string) => {
+    const qs = projectId ? `?${new URLSearchParams({ project_id: projectId }).toString()}` : "";
+    return requestJson<SessionSummary[]>(`/api/sessions${qs}`);
+  },
+
+  createSession: (payload: CreateSessionRequest) =>
+    requestJson<SessionSummary>("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSession: (id: string) =>
+    requestJson<void>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  pasteSession: (id: string, payload: PasteSessionRequest) =>
+    requestJson<void>(`/api/sessions/${encodeURIComponent(id)}/paste`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
