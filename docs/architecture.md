@@ -1,5 +1,7 @@
 # Harbor — 产品与架构设计文档
 
+> 本文档沉淀 **Harbor** 长期演进的顶层架构、核心领域模型、四段式交互规范、技术栈选型与分阶段 MVP 路线图。
+
 ---
 
 ## 1. 产品定位与设计原则
@@ -13,7 +15,7 @@
 3. **Daemon 与 UI 彻底解耦**：后台常驻独立的 Rust Daemon（`harbor-daemon`）持有所有 PTY 进程与状态；前端（Tauri v2 + React/TS）只是薄客户端。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
 4. **Remote 渐进式零侵入**：远程默认走纯标准 **SSH + SFTP**（直接复用 `~/.ssh/config` 与 SSH Agent），**远端无需安装任何 Daemon**，优先满足远端文件查看、日志排查、部署运行与端口转发；架构上为未来可选 Remote Daemon 预留平滑扩展口。
 5. **统一驱动抽象**：本地文件系统与远端 SFTP 共享同一套 `WorkspaceFs` Trait，本地文件与远端文件复用完全一致的文件树与预览窗口。
-6. **Review-to-Agent 闭环**：在代码预览、多仓 Diff 或远端日志中选定内容或写下行级批注，一键通过终端 **Bracketed Paste** 注入指定 TUI Agent，消除手工复制粘贴。
+6. **Review-to-Agent 闭环**：在代码预览、多仓 Diff 或远端日志中选定内容或写下行级批注，一键通过终端 **Bracketed Paste** 注入指定 TUI Agent，避免手工复制粘贴。
 
 ---
 
@@ -77,17 +79,17 @@ erDiagram
 | **Bare Pool 多仓 Worktree** | `~/ws/projects/proj-a/{repo-a-wt,repo-b-wt}/` | `["repo-a-wt", "repo-b-wt"]` + 解析 `.git` 指针反查 `~/ws/git-repos/*.git` | 自动关联 Repo Pool，解锁一键挂载/卸载 Worktree 与全局 Fetch |
 | **非 Git 目录** | `~/notes/` 或临时脚本目录 | `[]` | 文件预览、TUI Agent、Remote 均正常可用，仅折叠 Git 面板 |
 
-**单仓即 `repos.len() == 1` 的多仓特例**。当检测到某子目录 `.git` 是一个文本文件（内容为 `gitdir: /.../git-repos/repo-a.git/worktrees/...`）时，后端自动将其反查关联回全局 `RepoPool` 中的对应 Bare Repo。
+> **单仓即 `repos.len() == 1` 的多仓特例**。当检测到某子目录 `.git` 是一个文本文件（内容为 `gitdir: /.../git-repos/repo-a.git/worktrees/...`）时，后端自动解析 `commondir` 并将其关联回全局 `RepoPool` 中的对应 Bare Repo。
 
 ### 2.3 配置与持久化分层
-- **全局应用状态（SQLite：`~/.local/share/harbor/state.db`）**：
+- **全局应用状态（SQLite：`~/.local/share/harbor/state.db` 或 macOS `~/Library/Application Support/harbor/state.db`）**：
   - 已注册的 `Projects` 列表、排序、置顶与 UI 面板状态；
   - 全局 `RepoPool` 路径配置与缓存元数据；
   - `Agent Presets`（Claude Code / Codex / Agy CLI / 自定义 CLI 的启动命令、参数、恢复命令与 Hook 模板）；
   - Session 元数据与最近打开记录。
 - **可选项目级声明配置（`<project_root>/.harbor.toml`，非强制）**：
   - 不存在时零报错，所有功能正常；
-  - 存在时可声明该项目挂载的 `Remote Targets`、常用部署/构建命令、端口转发预设、额外链接的外部 Repo 路径（类 `.code-workspace`）。
+  - 存在时可声明该项目挂载的 `Remote Targets`、常用部署/构建命令、端口转发预设、额外链接的外部 Repo 路径（类 `.code-workspace`），便于纳入版本控制或跨机器同步。
 
 ```toml
 # 示例：<project_root>/.harbor.toml（全部字段均可选）
@@ -139,60 +141,181 @@ cmd = "cargo test"
 └──────────────┴───────────────────────────┴──────────────────────────┴──────────────────┘
 ```
 
-### 各栏职责划分
-1. **左侧边栏（全局指挥中心，`Cmd/Ctrl+B`）**：聚合所有 `Projects`、活跃 `Sessions`（带实时状态灯 `Working / Waiting / Done / Idle / Exited`）、挂载的 `Remote Targets` 与全局 `Repo Pool` 入口。
-2. **Agent TUI 主窗口（绝对核心）**：支持多 Tab 与水平/垂直 Split 分屏，同时承载本地 TUI Agent（Claude Code / Codex / Agy CLI / Shell）与远端 SSH 终端。
-3. **可选预览窗口（可折叠审阅画布，`Cmd/Ctrl+E`）**：按需展开，统一承载代码预览/轻编辑、多仓分组 Diff 审阅（含行级批注）、Markdown/图片预览、远端实时日志流与端口转发 Web 预览。
-4. **右侧边栏（当前上下文浏览器，`Cmd/Ctrl+J`）**：顶部带 **Environment Switcher**（一键切换 `Local` 与各个 `Remote Target`），统一展示文件树（本地/SFTP）、多仓 Git Changes、`ripgrep` 搜索、快捷部署命令与端口转发。
+### 3.1 各栏职责划分
+1. **左侧边栏（全局指挥中心，`Cmd/Ctrl+B`）**：
+   - 聚合所有 `Projects`，每个 Project 下平铺展示其活跃 `Sessions`（实时状态灯：`● Working`、`◐ Waiting Approval`、`✓ Done`、`○ Idle`、`✕ Exited`）以及挂载的 `Remote Targets`；
+   - 提供 `Repo Pool` 快捷入口（管理 Bare Repos、批量 `fetch`、查看所有 Worktree 引用）。
+2. **Agent TUI 主窗口（绝对核心）**：
+   - 支持多 Tab 与水平/垂直 Split 分屏；
+   - 既可以跑本地 TUI Agent（Claude Code / Codex / Agy CLI）和本地 Shell，也可以直接开某个 `Remote Target` 的 SSH 终端，方便左右对照“左边 Agent 改代码，右边 SSH 部署验证”。
+3. **可选预览窗口（按需展开的审阅画布，`Cmd/Ctrl+E`）**：
+   - 默认在纯跑 Agent 时可一键折叠（释放最大终端面积）；
+   - 点击右侧文件树、Git 变更、搜索结果、远端日志或端口转发链接时自动展开；
+   - 统一承载 5 类视图：**代码高亮/轻编辑**（`highlight.js` → 后续可升级 CodeMirror 6 / Monaco）、**多仓分组 Diff 审阅**（统一 Diff + 后续 `@pierre/diffs` 行级批注）、**Markdown / 图片 / SVG 预览**、**实时日志流（Tail）**、**端口转发 Web 预览**。
+4. **右侧边栏（当前 Project 上下文浏览器，`Cmd/Ctrl+J`）**：
+   - 顶部内置 **Environment Switcher**（一键在 `Local` 与各个 `Remote Target` 之间切换）；
+   - 切到 `Local` 时展示本地多仓文件树、多仓 Git Changes（按 Repo 分组，支持 `+ Worktree`、Stage/Commit/切换分支）、`ripgrep` 全局搜索；
+   - 切到某个 `Remote Target` 时，同一套 UI 切换为 **SFTP 远端文件树**、远端日志快捷入口、预设部署命令与 SSH 端口转发开关。
+
+### 3.2 关键联动闭环
+- **文件/选区 → TUI**：在文件树点击引用或在预览器选中代码行范围，触发后以 **Bracketed Paste** 模式将 `@rel/path.rs#L12-L40` 插入当前聚焦的 TUI 输入框（多行不会误触发回车）。
+- **Diff 批注 → TUI**：在多仓 Diff 视图对多处代码行留下 Review 批注，点击「发送到 Agent」即可汇总成带文件路径、行号与 diff 上下文的 Markdown 指令直接喂给 Claude / Codex / Agy。
+- **远端日志 → 本地 TUI**：在远端 SSH 预览窗口选中一段报错日志，一键引用发给本地 TUI Agent 定位根因。
+- **外部 IDE 逃生舱**：需要重度调试或 LSP 重构时，支持一键在 VS Code / Cursor / Zed 中打开当前 Project 或指定文件。
 
 ---
 
-## 4. 系统架构与技术栈
+## 4. 系统架构与技术栈选型
+
+### 4.1 总体架构图
 
 ```mermaid
 flowchart TB
     subgraph Client["前端展示层 (apps/web + apps/desktop)"]
         Tauri["Tauri v2 薄桌面壳 (macOS / Linux)"]
-        React["React + TypeScript + Vite SPA"]
+        React["React 19 + TypeScript + Vite SPA"]
+        TermUI["终端视图 (xterm.js WebGL / Canvas 回退)"]
+        PreviewUI["预览与审阅 (highlight.js / CodeMirror 6 + Diff)"]
         Tauri --> React
+        React --> TermUI
+        React --> PreviewUI
     end
 
     subgraph IPC["本地解耦通信层 (ts-rs 自动生成 TS 类型)"]
-        RPC["HTTP / JSON REST & RPC"]
-        WS["Binary WebSocket (高频 PTY 字节流 & 状态推送)"]
+        RPC["HTTP / JSON REST (控制面: 项目/文件/Git/SSH)"]
+        WS["Binary WebSocket (数据面: 高频 PTY 字节流 & 状态推送)"]
         HookAPI["Local Hook Callback (接收 CLI Agent 状态事件)"]
     end
 
     subgraph Daemon["独立常驻 Rust 后端 (harbor-daemon)"]
         Axum["Axum + Tokio 运行时"]
-        Core["harbor-core (Project探测 / RepoPool / WorkspaceFs / Presets)"]
-        PtyMgr["PtyManager (POSIX PTY + 环形缓冲 + 三层状态机)"]
+        ProjectMgr["harbor-core: Project 探测 & RepoPool"]
+        PtyMgr["PtyManager (POSIX PTY + 2 MiB 环形缓冲 + 状态机)"]
+        GitEng["GitEngine (并发多仓 git status / diff / worktree)"]
+        FsLocal["LocalWorkspaceFs (tokio::fs + notify + ripgrep)"]
         SshEng["SshEngine (russh + russh-sftp + PortForward)"]
         Store["SQLite (rusqlite) + .harbor.toml"]
 
-        Axum --> Core
+        Axum --> ProjectMgr
         Axum --> PtyMgr
+        Axum --> GitEng
+        Axum --> FsLocal
         Axum --> SshEng
-        Axum --> Store
+        ProjectMgr --> Store
+    end
+
+    subgraph External["外部运行时"]
+        CLIs["本地 TUI Agent CLIs (claude / codex / agy / shell)"]
+        BareRepos["~/ws/git-repos/*.git & ~/ws/projects/*"]
+        RemoteHost["远程 Linux / GPU 服务器 (标准 sshd, 零侵入)"]
     end
 
     React <--> RPC
-    React <--> WS
+    TermUI <--> WS
     RPC <--> Axum
     WS <--> Axum
+    CLIs -. "Hooks / OSC" .-> HookAPI
     HookAPI --> PtyMgr
+    PtyMgr <--> CLIs
+    GitEng <--> BareRepos
+    FsLocal <--> BareRepos
+    SshEng <-->|"SSH2 / SFTP / direct-tcpip"| RemoteHost
 ```
 
-### 技术栈选型
-- **后端**：Rust（Edition 2024）、`tokio`、`axum`、`rusqlite`、`portable-pty`、`russh` + `russh-sftp`、`grep-searcher`、`notify`、`ts-rs`。
-- **前端**：React 19 + TypeScript + Vite + Vanilla CSS 设计系统 + Tauri v2；终端采用 `xterm.js`（WebGL 优先 + Canvas 回退，后续评估 `libghostty-vt` WASM）；预览采用 `CodeMirror 6` / `Monaco` + `@pierre/diffs`。
+### 4.2 关键技术子系统设计
+
+#### A. 独立常驻 Daemon 与 PTY 保活
+- Tauri 启动时检查本地 `harbor-daemon` 是否已在运行（通过 `daemon.json` 与 `/api/health` 健康检查）；若未运行则以 detached 子进程方式拉起。
+- `PtyManager` 为每个会话维护独立的 POSIX PTY（`portable-pty`）+ 内存滚动回放缓冲（当前为 2 MiB 原始 VT 输出）。
+- 客户端关闭重连或浏览器刷新时，订阅指定 `session_id` 的 Binary WebSocket 即可瞬间回放缓冲区并无缝接管交互。
+- **二进制 WebSocket 帧约定**：详见 [protocol.md](protocol.md)（`0x01` PtyOutput、`0x02` PtyInput、`0x03` PtyResize；控制与状态事件走 Text JSON 帧）。
+
+#### B. 三层 TUI Agent 状态感知
+为了在左侧边栏精准显示每个 Agent 的状态，采用三层递进策略：
+1. **L1（最精准，原生 Hook — Phase 2）**：`harbor-daemon` 启动受管 Agent PTY 时自动注入环境变量 `HARBOR_SESSION_ID` 与 `HARBOR_HOOK_URL`。为支持的 CLI（Claude Code、Codex、Agy CLI）配置轻量 Hook 回调，精准上报 `working`、`waiting_approval`、`done`。
+2. **L2（标准终端协议 — Phase 2）**：在服务端旁路解析 PTY 输出流中的 `OSC` 序列（窗口标题变化、`OSC 9 / 777` 通知、`OSC 7501` Program Status Protocol）。
+3. **L3（通用兜底 — 已在 Phase 1 实现）**：对任意未适配的 CLI，依据输出速率窗口（活跃输出 → `working`，静默超过 3 秒阈值 → `idle`）与进程退出码（`exited`）兜底。
+
+#### C. 统一 `WorkspaceFs` Trait 与零侵入 SSH/SFTP
+后端抽象统一的异步文件操作接口，使前端完全无感 Local 与 Remote 的差异：
+- **核心 Trait**：`list_dir`、`read_file`（含 512 KiB 大小保护与二进制检测）；后续扩展 `stat`、`write_file`、`tail_stream`（日志流式跟踪）、`search`；
+- **Local 实现（已在 Phase 1 实现）**：`LocalWorkspaceFs`（路径穿越防护 + 并发异步读取；后续集成 `notify` 与 `grep-searcher`）；
+- **Remote 实现（Phase 2）**：纯 Rust 异步 `russh` + `russh-sftp`：
+  - 原生解析 `~/.ssh/config`（支持 `Host`、`HostName`、`User`、`Port`、`IdentityFile`、`ProxyJump`）并优先走系统 `SSH_AUTH_SOCK` 密钥代理；
+  - 同一条 SSH 连接上复用多路通道：SFTP 文件操作 + 多个交互式 SSH PTY 终端 + `direct-tcpip` 本地端口转发。
+- **远期 L2 扩展口**：预留 `RuntimeDriver` Trait，未来如果某台远端主机需要常驻保活或运行远端 Agent，只需新增 `RemoteDaemonDriver`（直接把同一份 `harbor-daemon` 单二进制部署到远端即可），上层逻辑零改动。
+
+#### D. 多仓 Git 与 Bare Repo Pool 引擎
+- **混合实现策略**：
+  - 写操作与复杂 Worktree 管理（`clone --bare`、`fetch --all --prune`、`worktree add/remove`、`commit`、`push`）直接调用系统 `git` CLI，确保 100% 兼容用户的 SSH 凭证、GPG 签名、Git Hooks 与 LFS；
+  - 高频只读操作（批量并发扫描多仓 `git status --porcelain=v2`、生成结构化 `diff` 并为未跟踪文件合成 unified diff、解析 `.git` 指针与 `commondir` 溯源 bare repo）由 `harbor-core` 并发调度执行。
+
+### 4.3 技术栈清单
+
+| 层级 | 选型 | 理由 |
+| :--- | :--- | :--- |
+| **后端运行时** | Rust（Edition 2024）+ `tokio` + `axum` | 高并发、低内存、强类型、Linux/macOS 单二进制分发 |
+| **PTY & 终端解析** | `portable-pty` +（Phase 2 引入 `vte`） | POSIX PTY 稳定控制 + 轻量 OSC 旁路解析 |
+| **零侵入 SSH/SFTP** | `russh` + `russh-sftp` + `ssh2-config` | 纯安全 Rust、零 C 依赖、原生支持多路复用与端口转发 |
+| **本地存储与搜索** | `rusqlite` + `toml` +（Phase 3 引入 `notify` / `grep-searcher`） | 本地优先、零外部数据库依赖、ripgrep 级搜索速度 |
+| **跨语言类型桥** | `ts-rs` | Rust `#[derive(TS)]` 自动生成 TS 类型，前后端零漂移 |
+| **桌面壳** | Tauri v2 | macOS/Linux 轻量化原生桌面壳，安装包小、低内存 |
+| **前端框架** | React 19 + TypeScript + Vite + Vanilla CSS 设计系统 | 迭代速度最快、零冗余 CSS 依赖、AI 辅助编码准确率高 |
+| **前端终端渲染** | `@xterm/xterm`（WebGL 优先 + Canvas/DOM 自动回退；远期可评估 `libghostty-vt` WASM） | 兼顾 macOS WKWebView 与 Linux WebKitGTK 兼容性 |
+| **代码与 Diff 预览** | `highlight.js` + 统一 Diff 视图（后续可升级 CodeMirror 6 / Monaco + `@pierre/diffs`） | 启动快、体积小、平滑演进到行级 Diff 批注 |
 
 ---
 
-## 5. 分阶段实施路线图
+## 5. Monorepo 仓库结构
 
-- **Phase 0（当前 — 工程底座）**：Monorepo 脚手架、`harbor-protocol` + `ts-rs` 类型流水线、`harbor-core` 零约束单/多仓探测 + `WorkspaceFs`、`harbor-daemon` HTTP/WS + SQLite 基础、`harbor-cli`、`apps/web` 四段式 UI 骨架与实时联调、`apps/desktop` Tauri v2 薄壳。
-- **Phase 1（V0.1 — 本地可自举 MVP）**：POSIX PTY 保活与 Binary WS 实时 TUI 终端分屏、多仓 Git Status/Diff 引擎、代码高亮预览与多仓 Diff 查看。
-- **Phase 2（V0.2 — 零侵入 Remote & Bare Repo Pool & 三层状态机）**：`russh` + `russh-sftp` 远端文件树/日志/SSH 终端/端口转发、Bare Repo Pool 一键挂载/卸载 worktree、Claude Code / Codex / Agy CLI Hook + OSC 状态感知与系统通知。
-- **Phase 3（V0.3 — IDE 级审阅闭环）**：Diff 行级批注一键 Bracketed Paste 注入 TUI、文件/日志拖拽引用、`ripgrep` 跨仓秒搜、Markdown/图片/Web 预览、`.harbor.toml` 快捷命令、`harbor` CLI 完善。
-- **Phase 4（远期扩展）**：可选 Remote Daemon 模式（复用 `harbor-daemon` 二进制）、ACP 协议支持、插件/主题扩展。
+单一 **GitHub Monorepo**（`Cargo Workspace` + `pnpm Workspace`），前后端原子提交与类型同步：
+
+```text
+harbor/
+├── Cargo.toml                    # Rust Workspace 根配置
+├── pnpm-workspace.yaml           # 前端 pnpm Workspace 根配置
+├── justfile                      # 统一开发命令 (dev / typegen / build / test)
+├── docs/
+│   ├── architecture.md           # 本架构设计文档
+│   ├── protocol.md               # HTTP REST + Binary WS 协议规范
+│   ├── HANDOFF.md                # 交接与本地续作指南
+│   └── adr/                      # 架构决策记录 (ADR)
+├── crates/
+│   ├── harbor-protocol/          # 共享 DTO / 事件类型 + ts-rs 导出工具
+│   ├── harbor-core/              # 纯领域逻辑: Project 探测 / Git / Fs Trait / Presets / .harbor.toml
+│   ├── harbor-daemon/            # 常驻 Rust 后端二进制 (Axum + POSIX PTY + SQLite)
+│   └── harbor-cli/               # 轻量 CLI 客户端 (供命令行与 Agent 反调 Harbor)
+└── apps/
+    ├── web/                      # React + TypeScript 前端 (可独立在浏览器运行/调试)
+    │   └── src/generated/        # ts-rs 自动生成的类型文件 (禁止手改)
+    └── desktop/                  # 极薄 Tauri v2 壳子 (打包 apps/web + 自动拉起 daemon)
+```
+
+---
+
+## 6. 分阶段实施路线图
+
+遵循 **“尽早自举（Dogfooding）”** 原则，第一阶段尽快达到每天能用它来开发它自己的状态：
+
+### Phase 0：工程底座搭建（已完成）
+- 初始化 Cargo + pnpm Monorepo、`justfile`、CI、`harbor-protocol` 与 `ts-rs` 自动生成前端类型的流水线；
+- 跑通 `harbor-daemon` 启停 + Tauri v2 窗口连接 + 健康检查。
+
+### Phase 1（V0.1）：本地自举 MVP（已完成）
+- **后端**：Project 注册与单/多仓/Bare Worktree 自动探测、POSIX PTY 托管与 2 MiB 回放保活、Binary WS 终端流、Bracketed Paste 注入接口、本地 `WorkspaceFs` 文件树与读取、并发多仓 Git Status & Diff 接口；
+- **前端**：四段式可拖拽布局（左侧导航 + 中间 `@xterm/xterm` TUI 分屏 + 可折叠预览窗 + 右侧 Files/Git/Run 面板）、一键启动 Claude Code / Codex / Agy CLI / Shell、代码高亮预览与行选 `To TUI` 引用、多仓分组 Diff 查看（Unstaged / Staged 切换）。
+
+### Phase 2（V0.2）：零侵入远程 & Bare Repo Pool & 精准状态灯（下一阶段）
+- **零侵入 Remote（SSH + SFTP）**：使用 `russh` + `russh-sftp` + `ssh2-config` 解析 `~/.ssh/config`，右侧栏一键切换 Local / Remote，在预览窗直接查看远端文件与实时日志（Tail），主窗开 SSH 部署终端，支持 `direct-tcpip` 本地端口转发与 `.harbor.toml` 快捷命令执行；
+- **Bare Repo Pool**：全局 `~/ws/git-repos/*.git` 管理面板与 API，支持 `clone --bare`、一键全局 `fetch --all --prune`、项目内 `+ Add Worktree from Pool` 与安全卸载清理；
+- **三层状态机**：接入 `/api/hooks/agent`（Claude Code / Codex / Agy CLI Hook）+ `vte` OSC 序列解析，实现精准的 `Working / Waiting Approval / Done` 侧边栏状态灯与桌面系统通知。
+
+### Phase 3（V0.3）：IDE 级审阅闭环与生产力增强
+- Diff 行级批注一键通过 Bracketed Paste 发回活跃 TUI Agent；
+- 远端日志选区快捷引用进本地 TUI；
+- 集成 `grep-searcher`（ripgrep 内核）跨仓全文搜索、Markdown/图片/端口转发 Web 预览、外部 IDE 打开逃生舱；
+- 完善 `harbor-cli`（支持让 Agent 在终端里调用 `harbor` 管理会话与打开预览）。
+
+### Phase 4（远期扩展）
+- **可选 Remote Daemon 模式**：复用 `harbor-daemon` 二进制按需部署到远端开发机，平滑支持远端持久化会话与远端 Agent；
+- **协议与生态扩展**：接入 ACP（Agent Client Protocol）支持结构化会话视图、自定义主题与插件机制。
