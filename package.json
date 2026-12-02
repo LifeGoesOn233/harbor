@@ -10,6 +10,15 @@
     "build:web": "pnpm --filter @harbor/web build",
     "check:web": "pnpm --filter @harbor/web typecheck",
     "check:rust": "cargo check",
-    "test:rust": "cargo test"
+    "test:rust": "cargo test",
+    "test:e2e": "playwright test --project=web",
+    "test:e2e:remote": "playwright test --project=remote",
+    "test:e2e:electron": "playwright test --project=electron",
+    "test:e2e:all": "playwright test --project=web --project=remote --project=electron",
+    "test:e2e:ui": "playwright test --ui",
+    "capture:ui": "playwright test --project=capture"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1"
   }
 }

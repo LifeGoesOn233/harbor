@@ -109,6 +109,8 @@ export function AgentStage({
               <div
                 key={s.id}
                 className={`tab-btn ${isPrimary || isSecondary ? "active" : ""}`}
+                data-session-id={s.id}
+                data-session-state={s.state}
                 onClick={() => {
                   if (splitMode && focusedSessionId === secondaryId && s.id !== primaryId) {
                     onSelectSecondary(s.id);

@@ -38,3 +38,30 @@ pnpm --filter @harbor/web dev
 # Or launch the Electron desktop app
 pnpm --filter @harbor/desktop dev
 ```
+
+## Testing & Fake SSH E2E
+
+```bash
+# 1. Rust unit & protocol tests
+pnpm test:rust
+
+# 2. Build daemon/CLI binaries + web dist (needed for E2E & Electron smoke)
+cargo build -p harbor-daemon -p harbor-cli && pnpm build:web
+
+# 3. Web UI rendering & interaction suite (isolated daemon + temp workspaces)
+pnpm test:e2e
+
+# 4. Docker Fake SSH end-to-end suite (SFTP + SSH PTY + port forwards; requires Docker)
+pnpm test:e2e:remote
+
+# 5. Real Electron shell smoke test
+pnpm test:e2e:electron
+
+# 6. Render & export all key UI states as PNG + HTML gallery (artifacts/ui-snapshots/)
+pnpm capture:ui
+
+# Interactive Playwright UI debugger
+pnpm test:e2e:ui
+```
+
+`capture:ui` saves numbered PNGs and `index.html` into `artifacts/ui-snapshots/` (override via `HARBOR_UI_SNAPSHOT_DIR`). Remote E2E runs automatically isolate SSH host discovery and OpenSSH client invocations via `HARBOR_SSH_CONFIG` and `HARBOR_SSH_CONTROL_DIR`, leaving `~/.ssh/config` and `~/.ssh/known_hosts` untouched.

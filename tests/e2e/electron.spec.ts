@@ -1,0 +1,155 @@
+import { _electron as electron, expect, test } from "@playwright/test";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import {
+  createTempFixtures,
+  findFreePort,
+  launchSessionAndWait,
+  repoRoot,
+  startIsolatedDaemon,
+  type RunningDaemon,
+  type TempFixtures,
+  typeInActiveTerminal,
+  waitForTerminalText,
+} from "./helpers/harborEnv";
+
+let fixtures: TempFixtures;
+let daemon: RunningDaemon;
+let userDataDir: string;
+
+test.beforeAll(async () => {
+  const distHtml = path.join(repoRoot, "apps", "web", "dist", "index.html");
+  if (!fs.existsSync(distHtml)) {
+    throw new Error(`Missing ${distHtml}. Run: pnpm build:web`);
+  }
+
+  fixtures = createTempFixtures();
+  userDataDir = path.join(fixtures.rootDir, "electron-user-data");
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  const daemonPort = await findFreePort();
+  daemon = await startIsolatedDaemon({
+    port: daemonPort,
+    dataDir: fixtures.dataDir,
+  });
+});
+
+test.afterAll(async () => {
+  await daemon?.stop();
+  fixtures?.cleanup();
+});
+
+test.describe("Harbor Electron Desktop Shell", () => {
+  test("launches packaged Electron shell, connects to isolated daemon, runs PTY, and handles notification click IPC", async () => {
+    const require = createRequire(path.join(repoRoot, "apps", "desktop", "package.json"));
+    const electronBin = require("electron") as string;
+
+    const cleanEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && k !== "HARBOR_DEV_URL") {
+        cleanEnv[k] = v;
+      }
+    }
+
+    const electronApp = await electron.launch({
+      executablePath: electronBin,
+      args: [path.join(repoRoot, "apps", "desktop", "electron", "main.mjs"), "--no-sandbox"],
+      env: {
+        ...cleanEnv,
+        HARBOR_HOST: "127.0.0.1",
+        HARBOR_PORT: String(daemon.port),
+        HARBOR_USER_DATA_DIR: userDataDir,
+        HARBOR_ALLOW_MULTI_INSTANCE: "1",
+      },
+    });
+
+    try {
+      const win = await electronApp.firstWindow();
+      await win.waitForLoadState("domcontentloaded");
+      await expect(win).toHaveTitle(/Harbor/);
+
+      const bridgeInfo = await win.evaluate(() => {
+        const b = (window as Window & {
+          __HARBOR_DESKTOP__?: {
+            runtime?: string;
+            daemonUrl?: string;
+            notify?: (p: unknown) => void;
+          };
+        }).__HARBOR_DESKTOP__;
+        return {
+          runtime: b?.runtime ?? null,
+          daemonUrl: b?.daemonUrl ?? null,
+          hasNotify: typeof b?.notify === "function",
+        };
+      });
+      expect(bridgeInfo).toEqual({
+        runtime: "electron",
+        daemonUrl: daemon.url,
+        hasNotify: true,
+      });
+
+      await expect(win.locator(".daemon-pill")).toContainText("daemon v");
+      await expect(win.locator(".daemon-pill .dot-ok")).toBeVisible();
+
+      // Register proj-alpha and create two PTY sessions so we can test focus-session IPC switching
+      await win.locator('button[title="Register Project Folder"]').click();
+      await win.fill("#project-path", fixtures.alphaPath);
+      await win.fill("#project-name", "proj-alpha");
+      await win.getByRole("button", { name: "Register Project", exact: true }).click();
+      const alphaCard = win.locator(".project-card", { hasText: "proj-alpha" });
+      await expect(alphaCard).toBeVisible();
+      const projectId = (await alphaCard.getAttribute("data-project-id"))!;
+
+      // Session 1
+      const firstSessionId = await launchSessionAndWait(win, () =>
+        win.locator('button[title="New Shell session"]').click(),
+      );
+      await typeInActiveTerminal(win, "echo ELECTRON_SMOKE_OK_77", firstSessionId);
+      await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
+
+      // Trigger preload notify bridge safely
+      await win.evaluate(
+        ({ pId, sId }) => {
+          const b = (window as Window & {
+            __HARBOR_DESKTOP__?: {
+              notify?: (p: { title: string; body: string; projectId: string; sessionId: string }) => void;
+            };
+          }).__HARBOR_DESKTOP__;
+          b?.notify?.({
+            title: "Harbor Smoke",
+            body: "Test notification",
+            projectId: pId,
+            sessionId: sId,
+          });
+        },
+        { pId: projectId, sId: firstSessionId },
+      );
+
+      // Session 2 becomes active
+      const secondSessionId = await launchSessionAndWait(win, () =>
+        win.locator('button[title="New Shell session"]').click(),
+      );
+      expect(secondSessionId).not.toBe(firstSessionId);
+      await expect(
+        win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`),
+      ).toBeHidden();
+
+      // Simulate notification click event from Electron main process -> focuses Session 1
+      await electronApp.evaluate(
+        ({ BrowserWindow }, payload) => {
+          const w = BrowserWindow.getAllWindows()[0];
+          w?.webContents.send("harbor:focus-session", payload);
+        },
+        { projectId, sessionId: firstSessionId },
+      );
+
+      await expect(
+        win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`),
+      ).toBeVisible();
+      await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
+    } finally {
+      await electronApp.close();
+    }
+  });
+});

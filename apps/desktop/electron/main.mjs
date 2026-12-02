@@ -136,7 +136,13 @@ function createWindow() {
   mainWindow = win;
 }
 
-const gotLock = app.requestSingleInstanceLock();
+const userDataDir = process.env.HARBOR_USER_DATA_DIR?.trim();
+if (userDataDir) {
+  app.setPath("userData", userDataDir);
+}
+
+const allowMultiInstance = process.env.HARBOR_ALLOW_MULTI_INSTANCE === "1";
+const gotLock = allowMultiInstance ? true : app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {

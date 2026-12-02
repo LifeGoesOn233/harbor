@@ -1,15 +1,27 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use harbor_protocol::SshHostEntry;
 
-/// Reads `~/.ssh/config` and returns concrete (non-wildcard) SSH host entries.
+/// Reads `$HARBOR_SSH_CONFIG` (if set) or `~/.ssh/config` and returns concrete SSH host entries.
 pub fn discover_ssh_hosts() -> Vec<SshHostEntry> {
+    if let Ok(explicit) = std::env::var("HARBOR_SSH_CONFIG") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return discover_ssh_hosts_from(Path::new(trimmed));
+        }
+    }
+
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
     let config_path: PathBuf = home.join(".ssh").join("config");
-    let Ok(raw) = fs::read_to_string(config_path) else {
+    discover_ssh_hosts_from(&config_path)
+}
+
+/// Reads an explicit OpenSSH config file and returns concrete (non-wildcard) SSH host entries.
+pub fn discover_ssh_hosts_from(path: &Path) -> Vec<SshHostEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
     parse_ssh_config(&raw)
@@ -110,6 +122,23 @@ fn split_kv(line: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn discovers_hosts_from_explicit_config_path() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("ssh_config");
+        fs::write(
+            &cfg_path,
+            "Host fake-gpu\n  HostName 127.0.0.1\n  User harbor\n  Port 2222\n",
+        )
+        .unwrap();
+
+        let hosts = discover_ssh_hosts_from(&cfg_path);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host, "fake-gpu");
+        assert_eq!(hosts[0].port, Some(2222));
+    }
 
     #[test]
     fn parses_concrete_hosts_and_skips_wildcards() {

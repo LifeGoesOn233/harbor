@@ -88,6 +88,7 @@ export function LeftSidebar({
                 <div
                   className={`project-card ${isSelected ? "selected" : ""}`}
                   style={{ marginBottom: 2 }}
+                  data-project-id={project.id}
                   onClick={() => onSelectProject(project.id)}
                 >
                   <div className="project-row">
@@ -129,6 +130,8 @@ export function LeftSidebar({
                       <div
                         key={s.id}
                         className={`sidebar-session-row ${s.id === activeSessionId ? "active" : ""}`}
+                        data-session-id={s.id}
+                        data-session-state={s.state}
                         onClick={() => onSelectSession(project.id, s.id)}
                         title={`${s.title} (${s.state}) — ${s.command}`}
                       >

@@ -20,22 +20,72 @@ use tokio::sync::{Mutex, broadcast};
 
 const CONTROL_DIR: &str = "/tmp/harbor-ssh";
 
-/// Returns OpenSSH `ControlMaster` arguments using a short socket directory
-/// so connections multiplex without exceeding Linux's 108-byte `SUN_LEN` limit.
-pub fn ssh_control_args() -> Vec<String> {
-    ensure_control_dir();
-    vec![
+fn build_ssh_control_args(control_dir: &str, config_path: Option<&str>) -> Vec<String> {
+    let mut args = vec![
         "-o".to_string(),
         "ControlMaster=auto".to_string(),
         "-o".to_string(),
         "ControlPersist=300".to_string(),
         "-o".to_string(),
-        format!("ControlPath={CONTROL_DIR}/cm-%C"),
-    ]
+        format!("ControlPath={control_dir}/cm-%C"),
+    ];
+    if let Some(cfg) = config_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-F".to_string());
+        args.push(cfg.to_string());
+    }
+    args
 }
 
-fn ensure_control_dir() {
-    let dir = Path::new(CONTROL_DIR);
+fn ssh_config_path() -> Option<String> {
+    std::env::var("HARBOR_SSH_CONFIG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_ssh_forward_args(
+    spec_arg: &str,
+    ssh_host: &str,
+    config_path: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-N".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=30".to_string(),
+        "-o".to_string(),
+        "ControlMaster=no".to_string(),
+        "-o".to_string(),
+        "ControlPath=none".to_string(),
+    ];
+    if let Some(cfg) = config_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-F".to_string());
+        args.push(cfg.to_string());
+    }
+    args.push("-L".to_string());
+    args.push(spec_arg.to_string());
+    args.push(ssh_host.to_string());
+    args
+}
+
+/// Returns OpenSSH `ControlMaster` arguments (plus optional `-F $HARBOR_SSH_CONFIG`)
+/// using a short socket directory so connections stay under Linux's 108-byte `SUN_LEN` limit.
+pub fn ssh_control_args() -> Vec<String> {
+    let control_dir = std::env::var("HARBOR_SSH_CONTROL_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CONTROL_DIR.to_string());
+    ensure_control_dir(Path::new(&control_dir));
+
+    let config_path = ssh_config_path();
+    build_ssh_control_args(&control_dir, config_path.as_deref())
+}
+
+fn ensure_control_dir(dir: &Path) {
     if !dir.exists() && std::fs::create_dir_all(dir).is_ok() {
         #[cfg(unix)]
         {
@@ -494,23 +544,16 @@ impl SshManager {
 
         let spec_arg = format!("127.0.0.1:{}:127.0.0.1:{}", forward.local_port, forward.remote_port);
         let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-N",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ServerAliveInterval=30",
-        ]);
-        cmd.args(ssh_control_args());
-        cmd.arg("-L")
-            .arg(&spec_arg)
-            .arg(&remote.ssh_host)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        // Disable ControlMaster multiplexing so `entry.child` owns the `-N -L` tunnel lifecycle directly.
+        cmd.args(build_ssh_forward_args(
+            &spec_arg,
+            &remote.ssh_host,
+            ssh_config_path().as_deref(),
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
@@ -616,6 +659,33 @@ impl SshManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_control_args_with_optional_ssh_config() {
+        let base = build_ssh_control_args("/tmp/hb-cm", None);
+        assert!(base.contains(&"ControlPath=/tmp/hb-cm/cm-%C".to_string()));
+        assert!(!base.contains(&"-F".to_string()));
+
+        let isolated = build_ssh_control_args("/tmp/hb-cm", Some("/tmp/test-ssh-config"));
+        let f_pos = isolated.iter().position(|a| a == "-F").unwrap();
+        assert_eq!(isolated[f_pos + 1], "/tmp/test-ssh-config");
+    }
+
+    #[test]
+    fn builds_forward_args_disabling_control_master() {
+        let args = build_ssh_forward_args(
+            "127.0.0.1:18080:127.0.0.1:8080",
+            "fake-gpu",
+            Some("/tmp/test-ssh-config"),
+        );
+        assert!(args.contains(&"ControlMaster=no".to_string()));
+        assert!(args.contains(&"ControlPath=none".to_string()));
+        let f_pos = args.iter().position(|a| a == "-F").unwrap();
+        assert_eq!(args[f_pos + 1], "/tmp/test-ssh-config");
+        let l_pos = args.iter().position(|a| a == "-L").unwrap();
+        assert_eq!(args[l_pos + 1], "127.0.0.1:18080:127.0.0.1:8080");
+        assert_eq!(args.last().unwrap(), "fake-gpu");
+    }
 
     #[test]
     fn single_quotes_remote_paths_safely() {

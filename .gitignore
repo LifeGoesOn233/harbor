@@ -23,3 +23,10 @@ crates/harbor-protocol/bindings/
 .DS_Store
 Thumbs.db
 *.log
+
+# Playwright E2E & UI snapshots
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+artifacts/

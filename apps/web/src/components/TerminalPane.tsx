@@ -109,6 +109,20 @@ export function TerminalPane({
     termRef.current = term;
     fitRef.current = fit;
 
+    const termWin = window as Window & {
+      __HARBOR_TERM_READERS__?: Map<string, () => string>;
+    };
+    const readers = (termWin.__HARBOR_TERM_READERS__ ??= new Map());
+    readers.set(session.id, () => {
+      const buf = term.buffer.active;
+      const lines: string[] = [];
+      for (let i = 0; i < buf.length; i++) {
+        const line = buf.getLine(i);
+        if (line) lines.push(line.translateToString(true));
+      }
+      return lines.join("\n");
+    });
+
     const dataDisposable = term.onData((input) => {
       harborWs.sendPtyInput(session.id, input);
     });
@@ -134,6 +148,7 @@ export function TerminalPane({
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
       }
+      readers.delete(session.id);
       releaseWebgl(session.id);
       ro.disconnect();
       unsubscribe();
@@ -172,6 +187,8 @@ export function TerminalPane({
     <div
       className={`terminal-pane-wrap ${focused ? "focused" : ""} ${splitRole ? `split-${splitRole}` : ""}`}
       style={{ display: visible ? "flex" : "none", order: order ?? 0 }}
+      data-session-id={session.id}
+      data-session-state={session.state}
       onMouseDown={onFocus}
     >
       <div className="terminal-pane-meta">
