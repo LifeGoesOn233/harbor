@@ -37,3 +37,9 @@ jobs:
           pnpm --filter @harbor/web typecheck
           pnpm --filter @harbor/web build
           node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs
+
+      - name: Build daemon & CLI binaries and run Web E2E suite
+        run: |
+          cargo build -p harbor-daemon -p harbor-cli
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:e2e

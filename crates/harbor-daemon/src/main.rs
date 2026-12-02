@@ -53,11 +53,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         data_dir.display()
     );
 
+    let shutdown_state = state.clone();
     let router = build_router(state);
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    shutdown_state.shutdown().await;
     tracing::info!("harbor-daemon stopped cleanly");
     Ok(())
 }

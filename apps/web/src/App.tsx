@@ -367,12 +367,19 @@ export function App() {
     const remote = session.remote_target_id
       ? activeProject?.remotes.find((r) => r.id === session.remote_target_id)
       : undefined;
+    const matchedRemoteCmd = remote?.commands.find(
+      (c) =>
+        session.title === `${remote.name} · ${c.name}` ||
+        session.command === `ssh ${remote.ssh_host} · ${c.cmd}`,
+    );
     const matchedCmd = !preset && !remote
       ? activeProject?.commands.find((c) => c.name === session.title)
       : undefined;
     await handleKillSession(session.id);
     if (preset) {
       await handleLaunchPreset(preset);
+    } else if (remote && matchedRemoteCmd) {
+      await handleRunRemoteCommand(remote, matchedRemoteCmd);
     } else if (remote) {
       await handleLaunchRemoteShell(remote);
     } else if (matchedCmd) {

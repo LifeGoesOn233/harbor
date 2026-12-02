@@ -4,39 +4,30 @@
 
 ---
 
-## 1. 当前进度（Phase 0 + Phase 1 已完成并验证）
+## 1. 当前进度（v0.1.0 MVP 已完成并验证）
 
 | 模块 | 路径 | 已实现能力 |
 | :--- | :--- | :--- |
-| **共享协议 & TS 生成** | `crates/harbor-protocol/` | 25 个 Rust DTO/事件类型 + `export-ts` 二进制（`ts-rs 12` 自动输出到 `apps/web/src/generated/`）+ Binary WS 帧常量（`0x01`/`0x02`/`0x03`） |
-| **核心领域引擎** | `crates/harbor-core/` | 零约束目录自动探测（0 / 单仓 / 多仓 / Bare Repo Pool Worktree，解析 `.git` 与 `commondir`）、`.harbor.toml` 可选配置解析、`WorkspaceFs` Trait + `LocalWorkspaceFs`、并发多仓 `git status --porcelain=v2` 与 `git diff`（含 untracked 合成 unified diff）、内置预设（`claude-code` / `codex` / `agy` / `shell`） |
-| **常驻 Rust 后端** | `crates/harbor-daemon/` | Axum + Tokio + SQLite (`rusqlite`) + `portable-pty` 真实 POSIX PTY 托管、2 MiB 滚动回放缓冲、多客户端广播、3s 空闲状态看门狗、Bracketed Paste 注入 (`POST /api/sessions/{id}/paste`)、多路复用 Text+Binary `/ws`、运行时清单 `daemon.json` |
-| **CLI 客户端** | `crates/harbor-cli/` | `harbor status`、`harbor projects ls/add/rm`、`harbor sessions ls/new/kill` |
-| **四段式 Web 工作台** | `apps/web/` | React 19 + TS + Vite + Vanilla CSS 石墨/海青色设计系统；左栏项目与实时会话状态灯、主舞台 `@xterm/xterm`（WebGL + Canvas/DOM 回退）单屏/左右分屏与子仓 `cwd` 选择、可折叠预览窗（`highlight.js` 高亮 + 点击/Shift 点击行选 `To TUI` Bracketed Paste + 多仓 Unified Diff 含 Unstaged/Staged 切换）、右栏 Local/Remote 环境切换 + 实时文件树 + 多仓 Git Changes + `.harbor.toml` 命令/端口面板 |
-| **Electron 桌面壳** | `apps/desktop/` | 极薄 macOS / Linux Electron 壳，启动时自动探测并 detached 拉起 `harbor-daemon` |
-| **架构与协议文档** | `docs/` | `docs/architecture.md`（完整产品与架构设计）、`docs/protocol.md`（HTTP/WS 协议规范）、`docs/adr/0001-daemon-ui-decoupling.md`、`docs/adr/0002-electron-desktop-shell.md` |
+| **共享协议 & TS 生成** | `crates/harbor-protocol/` | 28 个 Rust DTO/事件类型 + `export-ts` 二进制（`ts-rs 12` 自动输出到 `apps/web/src/generated/`）+ Binary WS 帧常量（`0x01`/`0x02`/`0x03`） |
+| **核心领域引擎** | `crates/harbor-core/` | 零约束目录自动探测（0 / 单仓 / 多仓 / Bare Repo Pool Worktree，解析 `.git` 与 `commondir`）、`.harbor.toml` 可选配置解析、OpenSSH config 主机发现（支持 `HARBOR_SSH_CONFIG` 隔离）、`WorkspaceFs` Trait + `LocalWorkspaceFs`、并发多仓 `git status --porcelain=v2` 与 `git diff`（含 untracked 合成 unified diff）、内置预设（`claude-code` / `codex` / `agy` / `shell`） |
+| **常驻 Rust 后端** | `crates/harbor-daemon/` | Axum + Tokio + SQLite (`rusqlite`) + `portable-pty` 真实 POSIX PTY 托管、2 MiB 滚动回放缓冲、4 ms 输出合并、三层 Agent 状态机（L1 `/api/hooks/agent` + L2 `vte` OSC 7501/9/777 旁路解析 + L3 3s 空闲看门狗）、零侵入 `SshWorkspaceFs`（`russh-sftp` over `ssh -T -s sftp` + `ControlMaster`）与独立可控的 `ssh -N -L` 端口转发管理、退出时统一清理 PTY 与 SSH 隧道 |
+| **CLI 客户端** | `crates/harbor-cli/` | `harbor status`、`harbor projects ls/add/rm`、`harbor sessions ls/new/kill`、`harbor hook <working\|waiting_approval\|idle\|done>` |
+| **四段式 Web 工作台** | `apps/web/` | React 19 + TS + Vite + Vanilla CSS 石墨/海青色设计系统；左栏项目与五态状态灯、主舞台 `@xterm/xterm`（WebGL LRU 上下文池 + Keep-Alive 切换保活 + 单屏/左右分屏与子仓 `cwd` 选择）、可折叠预览窗（`highlight.js` 高亮 + 点击/Shift 点击行选 `To TUI` Bracketed Paste + 多仓 Unified Diff 含 Unstaged/Staged 切换）、右栏 Local/Remote SFTP 环境切换 + 实时文件树 + 多仓 Git Changes + `.harbor.toml` 命令/端口转发开关 |
+| **Electron 桌面壳** | `apps/desktop/` | 极薄 macOS / Linux Electron 壳，启动时自动探测并 detached 拉起 `harbor-daemon`，支持原生桌面通知与点击聚焦回指定会话 |
+| **测试与视觉验证** | `tests/` | Playwright E2E 全套（Web / Docker Fake SSH / Electron）+ `pnpm capture:ui` 全状态 PNG 截图画廊 |
+| **架构与协议文档** | `docs/` | `docs/architecture.md`、`docs/protocol.md`、`docs/adr/0001-daemon-ui-decoupling.md`、`docs/adr/0002-electron-desktop-shell.md` |
 
 ### 已通过的验证
-- `cargo test`：35 / 35 通过（含 `harbor-core` 真实多仓 Git / Bare Worktree 探测与限长读取测试、`harbor-protocol` 全部 `ts-rs` 导出测试）
-- `cargo clippy --workspace --all-targets -- -D warnings`：全 4 个 crate 0 error、0 warning
-- `pnpm --filter @harbor/web typecheck && pnpm --filter @harbor/web build`：0 error
-- 端到端实测：已验证 `harbor-daemon` + `harbor-cli` + 真实 POSIX PTY + Binary WS 回放/resize/实时输入输出 + Bracketed Paste
+- `cargo test`：46 / 46 通过（含 `harbor-core` 多仓/Worktree/UTF-8 截断/SSH config 解析、`harbor-daemon` OSC/SSH 构造、`harbor-protocol` 全部 `ts-rs` 导出）
+- `cargo clippy --workspace --all-targets -- -D warnings`：全 workspace 0 warning
+- `pnpm test:e2e:all`（Web + Docker Fake SSH + Electron）：全部通过
+- `pnpm capture:ui`：导出全状态 PNG + `index.html` 画廊
 
 ---
 
-## 2. 解压后的第一步：推送到 GitHub
+## 2. 仓库远程与 Release
 
-仓库已内置完整的 Git 提交历史，且 `origin` 已配置为 `https://github.com/LifeGoesOn233/harbor.git`：
-
-```bash
-cd harbor
-git status
-git log --oneline
-
-# 首次推送到你的 GitHub 仓库（如使用 SSH 可先改 remote URL）
-# git remote set-url origin git@github.com:LifeGoesOn233/harbor.git
-git push -u origin main
-```
+仓库已推送至 `git@github.com:LifeGoesOn233/harbor.git`（可通过 `git tag -a vX.Y.Z && git push origin --follow-tags` 触发 `.github/workflows/release.yml` 自动打包 Linux/macOS Release）。
 
 ---
 
@@ -77,25 +68,17 @@ pnpm --filter @harbor/desktop dev
    ```
    切勿手改 `apps/web/src/generated/` 下的文件。
 2. **禁止破坏目录零约束**：`Project` 始终直接对应磁盘根目录，兼容 0 仓、单仓、普通多仓、Bare Repo Pool Worktree，不得强迫用户改造目录结构。
-3. **统一 `WorkspaceFs` 抽象**：Phase 2 接入 SFTP 时必须实现 `harbor_core::fs::WorkspaceFs`，让前端文件树和预览窗对 Local / Remote 无感复用。
+3. **统一 `WorkspaceFs` 抽象**：Local FS 与 Remote SFTP 统一实现 `harbor_core::fs::WorkspaceFs`，保证前端文件树和预览窗对 Local / Remote 无感复用。
 4. **保持 Daemon 与 UI 解耦**：所有长期持有状态（PTY、SSH 连接池、端口转发、SQLite）全部放在 `harbor-daemon`；`apps/desktop` 保持极薄壳子。
 
 ---
 
-## 5. Phase 2（V0.2）待实现清单
+## 5. 下一阶段（V0.2）重点方向
 
-建议按以下 3 个独立子里程碑推进：
-
-1. **零侵入 Remote（SSH + SFTP + 端口转发）**
-   - 在 `crates/harbor-daemon` 引入 `russh`、`russh-sftp`、`ssh2-config`；
-   - 解析 `~/.ssh/config` 并优先使用 `SSH_AUTH_SOCK`；
-   - 实现 `SshWorkspaceFs: WorkspaceFs`（支持 `list_dir` / `read_file` / 远端日志 `tail` 流）；
-   - 打通右侧边栏 `Environment Switcher` 切换到 Remote 后的文件树浏览、`.harbor.toml` 快捷命令在 SSH PTY 中执行、`direct-tcpip` 本地端口转发开关。
-2. **Bare Repo Pool 管理（`~/ws/git-repos/*.git`）**
+1. **前端视觉重构与性能优化**（结合 `.agents/skills/` 与 `pnpm capture:ui`）：
+   - 升级编辑器/Diff 预览组件（CodeMirror 6 / `@pierre/diffs` 行级 Diff 批注）与终端/滚动虚拟化；
+   - 按需裁剪 `highlight.js` 语言包并拆分前端组件与 chunk。
+2. **Bare Repo Pool 管理（`~/ws/git-repos/*.git`）**：
    - 在 SQLite 持久化 Repo Pool 根目录配置；
    - 新增 API：`GET /api/repo-pool`、`POST /api/repo-pool/clone`（`git clone --bare`）、`POST /api/repo-pool/fetch`（并发 `fetch --all --prune`）、`POST /api/projects/{id}/worktrees`（`git worktree add`）与安全 `worktree remove`；
    - 在左侧边栏增加 Repo Pool 抽屉与项目内 `+ Add Worktree from Pool` 交互。
-3. **三层 TUI Agent 状态机与通知**
-   - 实现 `POST /api/hooks/agent`，在 `PtyManager` 启动受管会话时自动注入 `HARBOR_SESSION_ID` 与 `HARBOR_HOOK_URL`，为 Claude Code / Codex / Agy CLI 提供 Hook 配置模板；
-   - 在 PTY 输出读线程中增加 `vte` 旁路解析（捕获窗口标题、OSC 9 / 777 通知与 OSC 7501 状态协议）；
-   - 接入 Electron 桌面系统通知（Agent 进入 `waiting_approval` 或 `done` 时提醒）。

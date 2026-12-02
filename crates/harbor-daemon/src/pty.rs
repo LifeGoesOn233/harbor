@@ -413,11 +413,7 @@ impl PtyManager {
             if m.state == SessionState::Exited {
                 return Ok(());
             }
-            let changed = m.state != state;
-            m.state = state;
-            m.last_output_at = Instant::now();
-            m.hook_pinned_until = matches!(state, SessionState::WaitingApproval | SessionState::Done)
-                .then(|| Instant::now() + HOOK_PIN_DURATION);
+            let changed = apply_pinned_state(&mut m, state);
             (m.project_id.clone(), m.title.clone(), changed)
         };
 
@@ -435,13 +431,8 @@ impl PtyManager {
                 SessionState::Done => "Agent finished current task".to_string(),
                 _ => String::new(),
             };
-            let _ = self.events_tx.send(WsServerEvent::SessionNotification {
-                session_id: id.to_string(),
-                project_id,
-                title,
-                body: message.filter(|s| !s.trim().is_empty()).unwrap_or(default_body),
-                state,
-            });
+            let body = message.filter(|s| !s.trim().is_empty()).unwrap_or(default_body);
+            emit_session_notification(&self.events_tx, id, project_id, title, body, state);
         }
 
         Ok(())
@@ -562,6 +553,45 @@ impl PtyManager {
             let _ = self.kill_session(id);
         }
     }
+
+    /// Terminates all active PTY sessions on daemon shutdown.
+    pub fn kill_all_sessions(&self) {
+        let drained: Vec<Arc<ManagedSession>> = {
+            let mut map = self.sessions.lock().expect("sessions map lock");
+            map.drain().map(|(_, session)| session).collect()
+        };
+        for session in drained {
+            if let Ok(mut killer) = session.killer.lock() {
+                let _ = killer.kill();
+            }
+        }
+    }
+}
+
+fn apply_pinned_state(m: &mut SessionMeta, state: SessionState) -> bool {
+    let changed = m.state != state;
+    m.state = state;
+    m.last_output_at = Instant::now();
+    m.hook_pinned_until = matches!(state, SessionState::WaitingApproval | SessionState::Done)
+        .then(|| Instant::now() + HOOK_PIN_DURATION);
+    changed
+}
+
+fn emit_session_notification(
+    events_tx: &broadcast::Sender<WsServerEvent>,
+    session_id: Uuid,
+    project_id: String,
+    title: String,
+    body: String,
+    state: SessionState,
+) {
+    let _ = events_tx.send(WsServerEvent::SessionNotification {
+        session_id: session_id.to_string(),
+        project_id,
+        title,
+        body,
+        state,
+    });
 }
 
 fn dispatch_osc_event(
@@ -576,12 +606,7 @@ fn dispatch_osc_event(
                 if m.state == SessionState::Exited {
                     return;
                 }
-                let changed = m.state != state;
-                m.state = state;
-                m.last_output_at = Instant::now();
-                m.hook_pinned_until =
-                    matches!(state, SessionState::WaitingApproval | SessionState::Done)
-                        .then(|| Instant::now() + HOOK_PIN_DURATION);
+                let changed = apply_pinned_state(&mut m, state);
                 (m.project_id.clone(), m.title.clone(), changed)
             };
             if changed {
@@ -597,13 +622,14 @@ fn dispatch_osc_event(
                     SessionState::Done => "Task finished".into(),
                     _ => String::new(),
                 });
-                let _ = events_tx.send(WsServerEvent::SessionNotification {
-                    session_id: session.id.to_string(),
+                emit_session_notification(
+                    events_tx,
+                    session.id,
                     project_id,
-                    title: session_title,
+                    session_title,
                     body,
                     state,
-                });
+                );
             }
         }
         OscEvent::Notify {
@@ -616,15 +642,7 @@ fn dispatch_osc_event(
                 if m.state == SessionState::Exited {
                     return;
                 }
-                let mut changed = false;
-                if let Some(st) = inferred_state {
-                    changed = m.state != st;
-                    m.state = st;
-                    m.last_output_at = Instant::now();
-                    m.hook_pinned_until =
-                        matches!(st, SessionState::WaitingApproval | SessionState::Done)
-                            .then(|| Instant::now() + HOOK_PIN_DURATION);
-                }
+                let changed = inferred_state.is_some_and(|st| apply_pinned_state(&mut m, st));
                 (m.project_id.clone(), m.title.clone(), m.state, changed)
             };
             if state_changed {
@@ -634,13 +652,14 @@ fn dispatch_osc_event(
                     exit_code: None,
                 });
             }
-            let _ = events_tx.send(WsServerEvent::SessionNotification {
-                session_id: session.id.to_string(),
+            emit_session_notification(
+                events_tx,
+                session.id,
                 project_id,
-                title: title.unwrap_or(session_title),
+                title.unwrap_or(session_title),
                 body,
-                state: effective_state,
-            });
+                effective_state,
+            );
         }
     }
 }

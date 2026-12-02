@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use harbor_core::fs::{MAX_PREVIEW_BYTES, WorkspaceFs};
+use harbor_core::fs::{MAX_PREVIEW_BYTES, WorkspaceFs, decode_preview_bytes};
 use harbor_core::{CoreError, CoreResult};
 use harbor_protocol::{
     FsEntry, FsListResponse, FsReadResponse, PortForwardSpec, PortForwardStatus, Project,
@@ -358,28 +358,7 @@ impl WorkspaceFs for SshWorkspaceFs {
             .read_to_end(&mut bytes)
             .await?;
 
-        let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-        let slice = if truncated {
-            &bytes[..MAX_PREVIEW_BYTES]
-        } else {
-            &bytes[..]
-        };
-
-        let probe_len = slice.len().min(8192);
-        let is_binary = slice[..probe_len].contains(&0);
-        let content = if is_binary {
-            String::new()
-        } else {
-            String::from_utf8_lossy(slice).into_owned()
-        };
-
-        Ok(FsReadResponse {
-            rel_path: clean_rel,
-            content,
-            size: total_size,
-            truncated,
-            is_binary,
-        })
+        Ok(decode_preview_bytes(clean_rel, total_size, &bytes))
     }
 }
 
@@ -653,6 +632,18 @@ impl SshManager {
         for mut entry in entries {
             let _ = entry.child.kill().await;
         }
+    }
+
+    /// Terminates all active SSH port-forward tunnels and clears cached SFTP drivers on daemon shutdown.
+    pub async fn shutdown_all(&self) {
+        let entries: Vec<PortForwardEntry> = {
+            let mut map = self.forwards.lock().await;
+            map.drain().map(|(_, entry)| entry).collect()
+        };
+        for mut entry in entries {
+            let _ = entry.child.kill().await;
+        }
+        self.sftp_pool.lock().await.clear();
     }
 }
 

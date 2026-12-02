@@ -208,6 +208,11 @@ impl AppState {
         }
         Ok(affected > 0)
     }
+
+    pub async fn shutdown(&self) {
+        self.pty.kill_all_sessions();
+        self.ssh.shutdown_all().await;
+    }
 }
 
 fn expand_tilde(path: &str) -> PathBuf {

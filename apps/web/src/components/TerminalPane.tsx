@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { harborWs } from "../api/client";
 import { acquireWebgl, markWebglHidden, releaseWebgl } from "../api/webglPool";
 import type { SessionSummary } from "../generated";
+import { sessionDotClass } from "../utils/sessionUi";
 
 interface TerminalPaneProps {
   session: SessionSummary;
@@ -192,27 +193,15 @@ export function TerminalPane({
       onMouseDown={onFocus}
     >
       <div className="terminal-pane-meta">
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <span
-            className={`dot ${
-              session.state === "working"
-                ? "dot-ok dot-pulse"
-                : session.state === "waiting_approval"
-                  ? "dot-warn dot-pulse"
-                  : session.state === "done"
-                    ? "dot-done"
-                    : session.state === "exited"
-                      ? "dot-err"
-                      : "dot-idle"
-            }`}
-          />
-          <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>{session.title}</span>
+        <span className="terminal-pane-meta-left">
+          <span className={`dot ${sessionDotClass(session.state)}`} />
+          <span className="terminal-pane-title">{session.title}</span>
           {session.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
-          <span className="term-muted" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+          <span className="term-muted terminal-pane-cmd" title={session.command}>
             {session.command}
           </span>
         </span>
-        <span className="term-muted" style={{ fontSize: 11, flexShrink: 0 }}>
+        <span className="term-muted terminal-pane-cwd" title={session.cwd}>
           {session.cwd}
         </span>
       </div>

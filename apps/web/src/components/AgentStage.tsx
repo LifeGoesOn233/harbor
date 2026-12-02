@@ -1,6 +1,7 @@
 import { Columns2, Plus, Square, Terminal, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AgentPreset, Project, SessionSummary } from "../generated";
+import { sessionDotClass } from "../utils/sessionUi";
 import { TerminalPane } from "./TerminalPane";
 
 interface AgentStageProps {
@@ -19,21 +20,6 @@ interface AgentStageProps {
   onKillSession: (id: string) => void;
   onLaunchPreset: (preset: AgentPreset, cwdRel?: string) => void;
   onRestartSession: (session: SessionSummary) => void;
-}
-
-function stateDotClass(state: SessionSummary["state"]): string {
-  switch (state) {
-    case "working":
-      return "dot-ok dot-pulse";
-    case "waiting_approval":
-      return "dot-warn dot-pulse";
-    case "done":
-      return "dot-done";
-    case "exited":
-      return "dot-err";
-    default:
-      return "dot-idle";
-  }
 }
 
 export function AgentStage({
@@ -124,7 +110,7 @@ export function AgentStage({
                 aria-selected={isPrimary || isSecondary}
                 title={`${s.title} — ${s.command} (${s.cwd})`}
               >
-                <span className={`dot ${stateDotClass(s.state)}`} />
+                <span className={`dot ${sessionDotClass(s.state)}`} />
                 <span>{s.title}</span>
                 {isSecondary && <span className="kbd">R</span>}
                 <button

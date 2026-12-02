@@ -146,6 +146,23 @@ fn load_project_or_404(
         })
 }
 
+fn find_remote_or_404<'a>(
+    project: &'a Project,
+    remote_id: &str,
+) -> Result<&'a harbor_protocol::RemoteTarget, (StatusCode, Json<ApiError>)> {
+    project
+        .remotes
+        .iter()
+        .find(|r| r.id == remote_id)
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "remote_not_found",
+                format!("Remote target '{remote_id}' not found"),
+            )
+        })
+}
+
 #[derive(Debug, Deserialize)]
 struct FsQuery {
     #[serde(default)]
@@ -160,17 +177,7 @@ async fn list_project_files(
 ) -> Result<Json<FsListResponse>, (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &id)?;
     if let Some(remote_id) = query.remote_id.as_deref().filter(|r| !r.is_empty() && *r != "local") {
-        let remote = project
-            .remotes
-            .iter()
-            .find(|r| r.id == remote_id)
-            .ok_or_else(|| {
-                api_err(
-                    StatusCode::NOT_FOUND,
-                    "remote_not_found",
-                    format!("Remote target '{remote_id}' not found"),
-                )
-            })?;
+        let remote = find_remote_or_404(&project, remote_id)?;
         return state
             .ssh
             .list_dir(&remote.ssh_host, &remote.remote_path, &query.path)
@@ -194,17 +201,7 @@ async fn read_project_file(
 ) -> Result<Json<FsReadResponse>, (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &id)?;
     if let Some(remote_id) = query.remote_id.as_deref().filter(|r| !r.is_empty() && *r != "local") {
-        let remote = project
-            .remotes
-            .iter()
-            .find(|r| r.id == remote_id)
-            .ok_or_else(|| {
-                api_err(
-                    StatusCode::NOT_FOUND,
-                    "remote_not_found",
-                    format!("Remote target '{remote_id}' not found"),
-                )
-            })?;
+        let remote = find_remote_or_404(&project, remote_id)?;
         return state
             .ssh
             .read_file(&remote.ssh_host, &remote.remote_path, &query.path)
@@ -267,13 +264,7 @@ async fn list_remote_forwards(
     Path((id, remote_id)): Path<(String, String)>,
 ) -> Result<Json<Vec<PortForwardStatus>>, (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &id)?;
-    if !project.remotes.iter().any(|r| r.id == remote_id) {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "remote_not_found",
-            format!("Remote target '{remote_id}' not found"),
-        ));
-    }
+    let _ = find_remote_or_404(&project, &remote_id)?;
     Ok(Json(state.ssh.list_forwards(&project, &remote_id).await))
 }
 
@@ -282,17 +273,7 @@ async fn start_remote_forward(
     Path((id, remote_id, name)): Path<(String, String, String)>,
 ) -> Result<Json<PortForwardStatus>, (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &id)?;
-    let remote = project
-        .remotes
-        .iter()
-        .find(|r| r.id == remote_id)
-        .ok_or_else(|| {
-            api_err(
-                StatusCode::NOT_FOUND,
-                "remote_not_found",
-                format!("Remote target '{remote_id}' not found"),
-            )
-        })?;
+    let remote = find_remote_or_404(&project, &remote_id)?;
     let forward = remote
         .forwards
         .iter()
@@ -344,16 +325,7 @@ async fn create_session(
 ) -> Result<(StatusCode, Json<SessionSummary>), (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &req.project_id)?;
     let remote = match req.remote_target_id.as_deref() {
-        Some(rid) => {
-            let found = project.remotes.iter().find(|r| r.id == rid).cloned().ok_or_else(|| {
-                api_err(
-                    StatusCode::NOT_FOUND,
-                    "remote_not_found",
-                    format!("Remote target '{rid}' not found"),
-                )
-            })?;
-            Some(found)
-        }
+        Some(rid) => Some(find_remote_or_404(&project, rid)?.clone()),
         None => None,
     };
     let root = PathBuf::from(&project.root_path);

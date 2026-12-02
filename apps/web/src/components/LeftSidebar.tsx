@@ -1,5 +1,6 @@
 import { Folder, FolderGit2, Plus, Server, Terminal, Trash2, X } from "lucide-react";
 import type { AgentPreset, Project, RemoteTarget, SessionSummary } from "../generated";
+import { sessionDotClass } from "../utils/sessionUi";
 
 interface LeftSidebarProps {
   projects: Project[];
@@ -25,21 +26,6 @@ function layoutBadge(project: Project): string {
     return project.repos[0]?.branch ?? "git";
   }
   return "dir";
-}
-
-function sessionDotClass(state: SessionSummary["state"]): string {
-  switch (state) {
-    case "working":
-      return "dot-ok dot-pulse";
-    case "waiting_approval":
-      return "dot-warn dot-pulse";
-    case "done":
-      return "dot-done";
-    case "exited":
-      return "dot-err";
-    default:
-      return "dot-idle";
-  }
 }
 
 export function LeftSidebar({
@@ -208,15 +194,15 @@ export function LeftSidebar({
                       }
                     }}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                      <Server size={13} color="var(--status-warn)" />
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0, flex: "1 1 auto" }}>
+                      <Server size={13} color="var(--status-warn)" style={{ flexShrink: 0 }} />
                       <span className="tree-name">{remote.name}</span>
                     </span>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                      <span className="preset-cmd">{remote.ssh_host}</span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, minWidth: 0, flexShrink: 0 }}>
+                      <span className="preset-cmd" style={{ maxWidth: 96 }}>{remote.ssh_host}</span>
                       <button
                         className="icon-btn"
-                        style={{ padding: "1px 5px", fontSize: 10.5 }}
+                        style={{ padding: "1px 5px", fontSize: 10.5, flexShrink: 0 }}
                         title={`Open SSH Shell on ${remote.ssh_host}`}
                         onClick={(e) => {
                           e.stopPropagation();

@@ -31,3 +31,24 @@ check:
 
 # Alias for full workspace verification
 check-all: check
+
+# Run Playwright E2E tests (Web workbench)
+test-e2e:
+    pnpm test:e2e
+
+# Run Docker Fake SSH E2E tests
+test-e2e-remote:
+    pnpm test:e2e:remote
+
+# Run Electron desktop shell smoke test
+test-e2e-electron:
+    pnpm test:e2e:electron
+
+# Render all key UI states as PNG screenshots + HTML gallery
+capture-ui:
+    pnpm capture:ui
+
+# Build release Rust binaries + web bundle
+release-build:
+    cargo build --release -p harbor-daemon -p harbor-cli
+    pnpm --filter @harbor/web build

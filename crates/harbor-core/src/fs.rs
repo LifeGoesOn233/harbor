@@ -9,7 +9,47 @@ use crate::{CoreError, CoreResult};
 /// Maximum bytes returned in a single preview read (512 KiB).
 pub const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 
-/// Unified filesystem interface implemented by both Local FS and (Phase 2) SFTP Remote FS.
+/// Decodes raw preview bytes (up to `MAX_PREVIEW_BYTES`) with binary detection and
+/// UTF-8 char-boundary-safe truncation when the source file exceeds the preview limit.
+pub fn decode_preview_bytes(rel_path: String, total_size: u64, bytes: &[u8]) -> FsReadResponse {
+    let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+    let raw_slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
+
+    // Simple binary heuristic: NUL byte in first 8 KiB
+    let probe_len = raw_slice.len().min(8192);
+    let is_binary = raw_slice[..probe_len].contains(&0);
+
+    let content = if is_binary {
+        String::new()
+    } else {
+        let mut safe_end = raw_slice.len();
+        if truncated {
+            // Trim trailing incomplete UTF-8 sequence (at most 3 bytes)
+            for back in 1..=3.min(safe_end) {
+                let tail = &raw_slice[safe_end - back..safe_end];
+                if let Err(err) = std::str::from_utf8(tail) {
+                    if err.valid_up_to() == 0 && err.error_len().is_none() {
+                        safe_end -= back;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw_slice[..safe_end]).into_owned()
+    };
+
+    FsReadResponse {
+        rel_path,
+        content,
+        size: total_size,
+        truncated,
+        is_binary,
+    }
+}
+
+/// Unified filesystem interface implemented by both Local FS and SFTP Remote FS.
 pub trait WorkspaceFs: Send + Sync {
     fn list_dir(&self, rel_path: &str) -> impl Future<Output = CoreResult<FsListResponse>> + Send;
     fn read_file(&self, rel_path: &str) -> impl Future<Output = CoreResult<FsReadResponse>> + Send;
@@ -110,30 +150,8 @@ impl WorkspaceFs for LocalWorkspaceFs {
         file.take((MAX_PREVIEW_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .await?;
-        let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-        let slice = if truncated {
-            &bytes[..MAX_PREVIEW_BYTES]
-        } else {
-            &bytes[..]
-        };
 
-        // Simple binary heuristic: NUL byte in first 8 KiB
-        let probe_len = slice.len().min(8192);
-        let is_binary = slice[..probe_len].contains(&0);
-
-        let content = if is_binary {
-            String::new()
-        } else {
-            String::from_utf8_lossy(slice).into_owned()
-        };
-
-        Ok(FsReadResponse {
-            rel_path: clean_rel,
-            content,
-            size: total_size,
-            truncated,
-            is_binary,
-        })
+        Ok(decode_preview_bytes(clean_rel, total_size, &bytes))
     }
 }
 
@@ -182,5 +200,23 @@ mod tests {
         assert!(!file.is_binary);
         assert_eq!(file.size as usize, payload.len());
         assert_eq!(file.content.len(), MAX_PREVIEW_BYTES);
+    }
+
+    #[tokio::test]
+    async fn trims_incomplete_utf8_on_preview_truncation() {
+        let dir = tempdir().unwrap();
+        let mut raw = vec![b'a'; MAX_PREVIEW_BYTES - 1];
+        // Push a 3-byte UTF-8 character '中' straddling MAX_PREVIEW_BYTES, plus trailing bytes
+        raw.extend_from_slice("中文".as_bytes());
+        tokio::fs::write(dir.path().join("utf8.txt"), &raw)
+            .await
+            .unwrap();
+
+        let fs_driver = LocalWorkspaceFs::new(dir.path().to_path_buf());
+        let file = fs_driver.read_file("utf8.txt").await.unwrap();
+        assert!(file.truncated);
+        assert!(!file.is_binary);
+        assert!(!file.content.contains('\u{FFFD}'));
+        assert_eq!(file.content.len(), MAX_PREVIEW_BYTES - 1);
     }
 }
