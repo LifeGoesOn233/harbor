@@ -8,14 +8,18 @@ use bytes::Bytes;
 use chrono::Utc;
 use harbor_core::preset::builtin_presets;
 use harbor_protocol::{
-    CreateSessionRequest, SessionKind, SessionState, SessionSummary, WsServerEvent,
+    CreateSessionRequest, RemoteTarget, SessionKind, SessionState, SessionSummary, WsServerEvent,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::osc::{OscEvent, OscScanner};
+use crate::ssh::{shell_single_quote, ssh_control_args};
+
 const MAX_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
 const IDLE_AFTER: Duration = Duration::from_secs(3);
+const HOOK_PIN_DURATION: Duration = Duration::from_millis(1500);
 
 struct SessionMeta {
     project_id: String,
@@ -23,11 +27,13 @@ struct SessionMeta {
     kind: SessionKind,
     preset_id: Option<String>,
     command: String,
+    remote_target_id: Option<String>,
     cwd: String,
     state: SessionState,
     exit_code: Option<i32>,
     created_at: String,
     last_output_at: Instant,
+    hook_pinned_until: Option<Instant>,
 }
 
 struct ManagedSession {
@@ -50,7 +56,7 @@ impl ManagedSession {
             kind: m.kind,
             preset_id: m.preset_id.clone(),
             command: m.command.clone(),
-            remote_target_id: None,
+            remote_target_id: m.remote_target_id.clone(),
             cwd: m.cwd.clone(),
             state: m.state,
             exit_code: m.exit_code,
@@ -126,42 +132,106 @@ impl PtyManager {
     pub fn spawn_session(
         &self,
         project_root: &Path,
+        remote_target: Option<&RemoteTarget>,
         req: CreateSessionRequest,
     ) -> Result<SessionSummary, String> {
-        let presets = builtin_presets();
-        let matched_preset = req
-            .preset_id
-            .as_deref()
-            .and_then(|id| presets.iter().find(|p| p.id == id));
+        let (command, args, default_title, kind, spawn_cwd, display_cwd, cmd_display, remote_id) =
+            if let Some(remote) = remote_target {
+                let remote_cmd = match req.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw_cmd) => {
+                        let extra = req.args.clone().unwrap_or_default();
+                        let full = if extra.is_empty() {
+                            raw_cmd.to_string()
+                        } else {
+                            format!("{raw_cmd} {}", extra.join(" "))
+                        };
+                        format!(
+                            "cd {} && {full}",
+                            shell_single_quote(&remote.remote_path)
+                        )
+                    }
+                    None => format!(
+                        "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+                        shell_single_quote(&remote.remote_path)
+                    ),
+                };
 
-        let (command, args, default_title, kind) = if let Some(cmd) = req.command {
-            let args = req.args.unwrap_or_default();
-            let title = req.title.clone().unwrap_or_else(|| cmd.clone());
-            (cmd, args, title, SessionKind::LocalAgentTui)
-        } else if let Some(preset) = matched_preset {
-            let args = req.args.unwrap_or_else(|| preset.args.clone());
-            let kind = if preset.id == "shell" {
-                SessionKind::LocalShell
+                let mut ssh_args = vec!["-tt".to_string(), "-o".to_string(), "ServerAliveInterval=30".to_string()];
+                ssh_args.extend(ssh_control_args());
+                ssh_args.push(remote.ssh_host.clone());
+                ssh_args.push(remote_cmd.clone());
+
+                let display_cmd = req
+                    .command
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|c| format!("ssh {} · {c}", remote.ssh_host))
+                    .unwrap_or_else(|| format!("ssh {}", remote.ssh_host));
+
+                (
+                    "ssh".to_string(),
+                    ssh_args,
+                    format!("SSH · {}", remote.name),
+                    SessionKind::RemoteSshShell,
+                    project_root.to_path_buf(),
+                    format!("{}:{}", remote.ssh_host, remote.remote_path),
+                    display_cmd,
+                    Some(remote.id.clone()),
+                )
             } else {
-                SessionKind::LocalAgentTui
-            };
-            (
-                preset.command.clone(),
-                args,
-                preset.name.clone(),
-                kind,
-            )
-        } else {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-            (
-                shell,
-                vec!["-l".into()],
-                "Shell".to_string(),
-                SessionKind::LocalShell,
-            )
-        };
+                let presets = builtin_presets();
+                let matched_preset = req
+                    .preset_id
+                    .as_deref()
+                    .and_then(|id| presets.iter().find(|p| p.id == id));
 
-        let cwd = resolve_cwd(project_root, req.cwd_rel.as_deref())?;
+                let (command, args, default_title, kind) = if let Some(cmd) = req.command {
+                    let args = req.args.unwrap_or_default();
+                    let title = req.title.clone().unwrap_or_else(|| cmd.clone());
+                    (cmd, args, title, SessionKind::LocalAgentTui)
+                } else if let Some(preset) = matched_preset {
+                    let args = req.args.unwrap_or_else(|| preset.args.clone());
+                    let kind = if preset.id == "shell" {
+                        SessionKind::LocalShell
+                    } else {
+                        SessionKind::LocalAgentTui
+                    };
+                    (
+                        preset.command.clone(),
+                        args,
+                        preset.name.clone(),
+                        kind,
+                    )
+                } else {
+                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+                    (
+                        shell,
+                        vec!["-l".into()],
+                        "Shell".to_string(),
+                        SessionKind::LocalShell,
+                    )
+                };
+
+                let cwd = resolve_cwd(project_root, req.cwd_rel.as_deref())?;
+                let display_cwd = cwd.to_string_lossy().into_owned();
+                let cmd_display = if args.is_empty() {
+                    command.clone()
+                } else {
+                    format!("{} {}", command, args.join(" "))
+                };
+
+                (
+                    command,
+                    args,
+                    default_title,
+                    kind,
+                    cwd,
+                    display_cwd,
+                    cmd_display,
+                    None,
+                )
+            };
+
         let cols = req.cols.unwrap_or(120).max(20);
         let rows = req.rows.unwrap_or(36).max(6);
 
@@ -180,12 +250,18 @@ impl PtyManager {
         for arg in &args {
             cmd_builder.arg(arg);
         }
-        cmd_builder.cwd(&cwd);
+        cmd_builder.cwd(&spawn_cwd);
         cmd_builder.env("TERM", "xterm-256color");
         cmd_builder.env("COLORTERM", "truecolor");
-        cmd_builder.env("HARBOR_SESSION_ID", id.to_string());
-        cmd_builder.env("HARBOR_PROJECT_ID", &req.project_id);
-        cmd_builder.env("HARBOR_DAEMON_URL", &self.daemon_url);
+        if remote_target.is_none() {
+            cmd_builder.env("HARBOR_SESSION_ID", id.to_string());
+            cmd_builder.env("HARBOR_PROJECT_ID", &req.project_id);
+            cmd_builder.env("HARBOR_DAEMON_URL", &self.daemon_url);
+            cmd_builder.env(
+                "HARBOR_HOOK_URL",
+                format!("{}/api/hooks/agent", self.daemon_url.trim_end_matches('/')),
+            );
+        }
 
         let mut child = pair
             .slave
@@ -206,11 +282,6 @@ impl PtyManager {
         let (output_tx, _) = broadcast::channel(256);
         let title = req.title.unwrap_or(default_title);
         let created_at = Utc::now().to_rfc3339();
-        let cmd_display = if args.is_empty() {
-            command.clone()
-        } else {
-            format!("{} {}", command, args.join(" "))
-        };
 
         let session = Arc::new(ManagedSession {
             id,
@@ -220,11 +291,13 @@ impl PtyManager {
                 kind,
                 preset_id: req.preset_id,
                 command: cmd_display,
-                cwd: cwd.to_string_lossy().into_owned(),
+                remote_target_id: remote_id,
+                cwd: display_cwd,
                 state: SessionState::Working,
                 exit_code: None,
                 created_at,
                 last_output_at: Instant::now(),
+                hook_pinned_until: None,
             }),
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
@@ -242,13 +315,14 @@ impl PtyManager {
             project_id: req.project_id,
         });
 
-        // Dedicated OS thread for blocking PTY reads -> non-blocking Tokio broadcast
+        // Dedicated OS thread for blocking PTY reads -> non-blocking Tokio broadcast + L2 OSC scan
         let reader_session = session.clone();
         let events_tx = self.events_tx.clone();
         std::thread::Builder::new()
             .name(format!("pty-reader-{}", &id.to_string()[..8]))
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                let mut osc_scanner = OscScanner::new();
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -266,13 +340,19 @@ impl PtyManager {
                                 }
                             }
 
+                            let osc_events = osc_scanner.advance(&buf[..n]);
+
                             let became_working = {
                                 let mut m = reader_session.meta.lock().expect("meta lock");
-                                m.last_output_at = Instant::now();
-                                if m.state != SessionState::Working
+                                let now = Instant::now();
+                                m.last_output_at = now;
+                                let pinned = m.hook_pinned_until.is_some_and(|until| now < until);
+                                if !pinned
+                                    && m.state != SessionState::Working
                                     && m.state != SessionState::Exited
                                 {
                                     m.state = SessionState::Working;
+                                    m.hook_pinned_until = None;
                                     true
                                 } else {
                                     false
@@ -286,6 +366,10 @@ impl PtyManager {
                                 });
                             }
 
+                            for osc_evt in osc_events {
+                                dispatch_osc_event(&reader_session, &events_tx, osc_evt);
+                            }
+
                             let _ = reader_session.output_tx.send(chunk);
                         }
                         Err(_) => break,
@@ -297,6 +381,7 @@ impl PtyManager {
                     let mut m = reader_session.meta.lock().expect("meta lock");
                     m.state = SessionState::Exited;
                     m.exit_code = exit_code;
+                    m.hook_pinned_until = None;
                 }
                 let _ = events_tx.send(WsServerEvent::SessionStateChanged {
                     session_id: reader_session.id.to_string(),
@@ -307,6 +392,59 @@ impl PtyManager {
             .map_err(|e| format!("failed to spawn PTY reader thread: {e}"))?;
 
         Ok(summary)
+    }
+
+    /// Applies an explicit L1 CLI hook state transition (`working`, `waiting_approval`, `done`, `idle`).
+    pub fn apply_hook_state(
+        &self,
+        id: Uuid,
+        state: SessionState,
+        message: Option<String>,
+    ) -> Result<(), String> {
+        let session = {
+            let map = self.sessions.lock().expect("sessions map lock");
+            map.get(&id)
+                .cloned()
+                .ok_or_else(|| format!("session '{id}' not found"))?
+        };
+
+        let (project_id, title, state_changed) = {
+            let mut m = session.meta.lock().expect("meta lock");
+            if m.state == SessionState::Exited {
+                return Ok(());
+            }
+            let changed = m.state != state;
+            m.state = state;
+            m.last_output_at = Instant::now();
+            m.hook_pinned_until = matches!(state, SessionState::WaitingApproval | SessionState::Done)
+                .then(|| Instant::now() + HOOK_PIN_DURATION);
+            (m.project_id.clone(), m.title.clone(), changed)
+        };
+
+        if state_changed {
+            let _ = self.events_tx.send(WsServerEvent::SessionStateChanged {
+                session_id: id.to_string(),
+                state,
+                exit_code: None,
+            });
+        }
+
+        if matches!(state, SessionState::WaitingApproval | SessionState::Done) {
+            let default_body = match state {
+                SessionState::WaitingApproval => "Agent is waiting for approval".to_string(),
+                SessionState::Done => "Agent finished current task".to_string(),
+                _ => String::new(),
+            };
+            let _ = self.events_tx.send(WsServerEvent::SessionNotification {
+                session_id: id.to_string(),
+                project_id,
+                title,
+                body: message.filter(|s| !s.trim().is_empty()).unwrap_or(default_body),
+                state,
+            });
+        }
+
+        Ok(())
     }
 
     /// Returns `(scrollback_snapshot, live_receiver)` for attaching a terminal client.
@@ -335,11 +473,35 @@ impl PtyManager {
                 .cloned()
                 .ok_or_else(|| format!("session '{id}' not found"))?
         };
-        let mut writer = session.writer.lock().expect("writer lock");
-        writer
-            .write_all(data)
-            .and_then(|_| writer.flush())
-            .map_err(|e| format!("PTY write failed: {e}"))
+        {
+            let mut writer = session.writer.lock().expect("writer lock");
+            writer
+                .write_all(data)
+                .and_then(|_| writer.flush())
+                .map_err(|e| format!("PTY write failed: {e}"))?;
+        }
+        let became_working = {
+            let mut m = session.meta.lock().expect("meta lock");
+            m.hook_pinned_until = None;
+            if matches!(
+                m.state,
+                SessionState::WaitingApproval | SessionState::Done | SessionState::Idle
+            ) {
+                m.state = SessionState::Working;
+                m.last_output_at = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if became_working {
+            let _ = self.events_tx.send(WsServerEvent::SessionStateChanged {
+                session_id: id.to_string(),
+                state: SessionState::Working,
+                exit_code: None,
+            });
+        }
+        Ok(())
     }
 
     /// Sends text wrapped in terminal Bracketed Paste markers (`ESC[200~ ... ESC[201~`).
@@ -398,6 +560,87 @@ impl PtyManager {
         };
         for id in ids {
             let _ = self.kill_session(id);
+        }
+    }
+}
+
+fn dispatch_osc_event(
+    session: &Arc<ManagedSession>,
+    events_tx: &broadcast::Sender<WsServerEvent>,
+    osc_evt: OscEvent,
+) {
+    match osc_evt {
+        OscEvent::State { state, message } => {
+            let (project_id, session_title, changed) = {
+                let mut m = session.meta.lock().expect("meta lock");
+                if m.state == SessionState::Exited {
+                    return;
+                }
+                let changed = m.state != state;
+                m.state = state;
+                m.last_output_at = Instant::now();
+                m.hook_pinned_until =
+                    matches!(state, SessionState::WaitingApproval | SessionState::Done)
+                        .then(|| Instant::now() + HOOK_PIN_DURATION);
+                (m.project_id.clone(), m.title.clone(), changed)
+            };
+            if changed {
+                let _ = events_tx.send(WsServerEvent::SessionStateChanged {
+                    session_id: session.id.to_string(),
+                    state,
+                    exit_code: None,
+                });
+            }
+            if matches!(state, SessionState::WaitingApproval | SessionState::Done) {
+                let body = message.unwrap_or_else(|| match state {
+                    SessionState::WaitingApproval => "Waiting for approval".into(),
+                    SessionState::Done => "Task finished".into(),
+                    _ => String::new(),
+                });
+                let _ = events_tx.send(WsServerEvent::SessionNotification {
+                    session_id: session.id.to_string(),
+                    project_id,
+                    title: session_title,
+                    body,
+                    state,
+                });
+            }
+        }
+        OscEvent::Notify {
+            title,
+            body,
+            inferred_state,
+        } => {
+            let (project_id, session_title, effective_state, state_changed) = {
+                let mut m = session.meta.lock().expect("meta lock");
+                if m.state == SessionState::Exited {
+                    return;
+                }
+                let mut changed = false;
+                if let Some(st) = inferred_state {
+                    changed = m.state != st;
+                    m.state = st;
+                    m.last_output_at = Instant::now();
+                    m.hook_pinned_until =
+                        matches!(st, SessionState::WaitingApproval | SessionState::Done)
+                            .then(|| Instant::now() + HOOK_PIN_DURATION);
+                }
+                (m.project_id.clone(), m.title.clone(), m.state, changed)
+            };
+            if state_changed {
+                let _ = events_tx.send(WsServerEvent::SessionStateChanged {
+                    session_id: session.id.to_string(),
+                    state: effective_state,
+                    exit_code: None,
+                });
+            }
+            let _ = events_tx.send(WsServerEvent::SessionNotification {
+                session_id: session.id.to_string(),
+                project_id,
+                title: title.unwrap_or(session_title),
+                body,
+                state: effective_state,
+            });
         }
     }
 }

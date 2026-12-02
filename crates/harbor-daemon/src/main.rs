@@ -1,6 +1,8 @@
 mod lock;
+mod osc;
 mod pty;
 mod routes;
+mod ssh;
 mod state;
 
 use std::net::SocketAddr;

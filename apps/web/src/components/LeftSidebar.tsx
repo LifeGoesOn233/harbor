@@ -1,5 +1,5 @@
 import { Folder, FolderGit2, Plus, Server, Terminal, Trash2, X } from "lucide-react";
-import type { AgentPreset, Project, SessionSummary } from "../generated";
+import type { AgentPreset, Project, RemoteTarget, SessionSummary } from "../generated";
 
 interface LeftSidebarProps {
   projects: Project[];
@@ -14,6 +14,7 @@ interface LeftSidebarProps {
   onOpenAddModal: () => void;
   onLaunchPreset: (preset: AgentPreset) => void;
   onSelectRemote: (remoteId: string) => void;
+  onLaunchRemoteShell: (remote: RemoteTarget) => void;
 }
 
 function layoutBadge(project: Project): string {
@@ -31,7 +32,9 @@ function sessionDotClass(state: SessionSummary["state"]): string {
     case "working":
       return "dot-ok dot-pulse";
     case "waiting_approval":
-      return "dot-warn";
+      return "dot-warn dot-pulse";
+    case "done":
+      return "dot-done";
     case "exited":
       return "dot-err";
     default:
@@ -52,6 +55,7 @@ export function LeftSidebar({
   onOpenAddModal,
   onLaunchPreset,
   onSelectRemote,
+  onLaunchRemoteShell,
 }: LeftSidebarProps) {
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
@@ -131,6 +135,7 @@ export function LeftSidebar({
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                           <span className={`dot ${sessionDotClass(s.state)}`} />
                           <span className="tree-name">{s.title}</span>
+                          {s.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
                         </span>
                         <button
                           className="icon-btn"
@@ -186,18 +191,39 @@ export function LeftSidebar({
             ) : (
               <div className="preset-list">
                 {activeProject.remotes.map((remote) => (
-                  <button
+                  <div
                     key={remote.id}
                     className="preset-item"
                     onClick={() => onSelectRemote(remote.id)}
-                    title={`${remote.ssh_host}:${remote.remote_path}`}
+                    title={`Inspect SFTP files at ${remote.ssh_host}:${remote.remote_path}`}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectRemote(remote.id);
+                      }
+                    }}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
                       <Server size={13} color="var(--status-warn)" />
-                      <span>{remote.name}</span>
+                      <span className="tree-name">{remote.name}</span>
                     </span>
-                    <span className="preset-cmd">{remote.ssh_host}</span>
-                  </button>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span className="preset-cmd">{remote.ssh_host}</span>
+                      <button
+                        className="icon-btn"
+                        style={{ padding: "1px 5px", fontSize: 10.5 }}
+                        title={`Open SSH Shell on ${remote.ssh_host}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onLaunchRemoteShell(remote);
+                        }}
+                      >
+                        SSH
+                      </button>
+                    </span>
+                  </div>
                 ))}
               </div>
             )}

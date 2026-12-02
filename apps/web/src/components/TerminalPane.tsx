@@ -181,13 +181,16 @@ export function TerminalPane({
               session.state === "working"
                 ? "dot-ok dot-pulse"
                 : session.state === "waiting_approval"
-                  ? "dot-warn"
-                  : session.state === "exited"
-                    ? "dot-err"
-                    : "dot-idle"
+                  ? "dot-warn dot-pulse"
+                  : session.state === "done"
+                    ? "dot-done"
+                    : session.state === "exited"
+                      ? "dot-err"
+                      : "dot-idle"
             }`}
           />
           <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>{session.title}</span>
+          {session.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
           <span className="term-muted" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
             {session.command}
           </span>

@@ -152,6 +152,9 @@ pub struct CreateSessionRequest {
     pub args: Option<Vec<String>>,
     /// Optional subpath relative to the project root (e.g., `"repo-a-worktree"`).
     pub cwd_rel: Option<String>,
+    /// Optional Remote Target ID from `.harbor.toml` to launch an SSH session on.
+    #[serde(default)]
+    pub remote_target_id: Option<String>,
     pub title: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
@@ -275,6 +278,39 @@ pub struct ApiError {
     pub message: String,
 }
 
+/// Discovered host entry from `~/.ssh/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SshHostEntry {
+    pub host: String,
+    pub host_name: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// Runtime status for a managed SSH local port forward (`ssh -N -L`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PortForwardStatus {
+    pub project_id: String,
+    pub remote_id: String,
+    pub name: String,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub active: bool,
+    pub error: Option<String>,
+}
+
+/// Payload for `POST /api/hooks/agent` (L1 CLI lifecycle hook callback).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentHookRequest {
+    pub session_id: String,
+    pub state: SessionState,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 /// JSON WebSocket events pushed from `harbor-daemon` to clients.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -296,6 +332,16 @@ pub enum WsServerEvent {
         session_id: String,
         state: SessionState,
         exit_code: Option<i32>,
+    },
+    PortForwardsChanged {
+        project_id: String,
+    },
+    SessionNotification {
+        session_id: String,
+        project_id: String,
+        title: String,
+        body: String,
+        state: SessionState,
     },
 }
 

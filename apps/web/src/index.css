@@ -201,6 +201,11 @@ select {
   background: var(--status-idle);
 }
 
+.dot-done {
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
 /* Buttons */
 .icon-btn {
   display: inline-flex;

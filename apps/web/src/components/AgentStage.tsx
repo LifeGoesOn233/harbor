@@ -26,7 +26,9 @@ function stateDotClass(state: SessionSummary["state"]): string {
     case "working":
       return "dot-ok dot-pulse";
     case "waiting_approval":
-      return "dot-warn";
+      return "dot-warn dot-pulse";
+    case "done":
+      return "dot-done";
     case "exited":
       return "dot-err";
     default:

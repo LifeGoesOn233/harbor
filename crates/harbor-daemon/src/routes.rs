@@ -12,11 +12,13 @@ use futures_util::{SinkExt, StreamExt};
 use harbor_core::fs::{LocalWorkspaceFs, WorkspaceFs};
 use harbor_core::git::{collect_project_git_status, get_repo_diff};
 use harbor_core::preset::builtin_presets;
+use harbor_core::ssh_config::discover_ssh_hosts;
 use harbor_protocol::{
-    AgentPreset, ApiError, CreateSessionRequest, FRAME_PTY_INPUT, FRAME_PTY_OUTPUT,
-    FRAME_PTY_RESIZE, FsListResponse, FsReadResponse, GitDiffResponse, HealthResponse,
-    PROTOCOL_VERSION, PasteSessionRequest, Project, ProjectGitStatusResponse,
-    RegisterProjectRequest, SessionSummary, WsClientEvent, WsServerEvent,
+    AgentHookRequest, AgentPreset, ApiError, CreateSessionRequest, FRAME_PTY_INPUT,
+    FRAME_PTY_OUTPUT, FRAME_PTY_RESIZE, FsListResponse, FsReadResponse, GitDiffResponse,
+    HealthResponse, PROTOCOL_VERSION, PasteSessionRequest, PortForwardStatus, Project,
+    ProjectGitStatusResponse, RegisterProjectRequest, SessionSummary, SshHostEntry, WsClientEvent,
+    WsServerEvent,
 };
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -33,15 +35,29 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/presets", get(list_presets))
+        .route("/api/ssh/hosts", get(list_ssh_hosts))
         .route("/api/projects", get(list_projects).post(register_project))
         .route("/api/projects/{id}", delete(delete_project))
         .route("/api/projects/{id}/fs/list", get(list_project_files))
         .route("/api/projects/{id}/fs/read", get(read_project_file))
         .route("/api/projects/{id}/git/status", get(project_git_status))
         .route("/api/projects/{id}/git/diff", get(project_git_diff))
+        .route(
+            "/api/projects/{id}/remotes/{remote_id}/forwards",
+            get(list_remote_forwards),
+        )
+        .route(
+            "/api/projects/{id}/remotes/{remote_id}/forwards/{name}/start",
+            post(start_remote_forward),
+        )
+        .route(
+            "/api/projects/{id}/remotes/{remote_id}/forwards/{name}/stop",
+            post(stop_remote_forward),
+        )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/sessions/{id}/paste", post(paste_session))
+        .route("/api/hooks/agent", post(agent_hook))
         .route("/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -73,6 +89,10 @@ async fn list_presets() -> Json<Vec<AgentPreset>> {
     Json(builtin_presets())
 }
 
+async fn list_ssh_hosts() -> Json<Vec<SshHostEntry>> {
+    Json(discover_ssh_hosts())
+}
+
 async fn list_projects(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Project>>, (StatusCode, Json<ApiError>)> {
@@ -99,7 +119,7 @@ async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    match state.delete_project(&id) {
+    match state.delete_project(&id).await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(api_err(
             StatusCode::NOT_FOUND,
@@ -130,6 +150,7 @@ fn load_project_or_404(
 struct FsQuery {
     #[serde(default)]
     path: String,
+    remote_id: Option<String>,
 }
 
 async fn list_project_files(
@@ -138,6 +159,26 @@ async fn list_project_files(
     Query(query): Query<FsQuery>,
 ) -> Result<Json<FsListResponse>, (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &id)?;
+    if let Some(remote_id) = query.remote_id.as_deref().filter(|r| !r.is_empty() && *r != "local") {
+        let remote = project
+            .remotes
+            .iter()
+            .find(|r| r.id == remote_id)
+            .ok_or_else(|| {
+                api_err(
+                    StatusCode::NOT_FOUND,
+                    "remote_not_found",
+                    format!("Remote target '{remote_id}' not found"),
+                )
+            })?;
+        return state
+            .ssh
+            .list_dir(&remote.ssh_host, &remote.remote_path, &query.path)
+            .await
+            .map(Json)
+            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, "sftp_error", e.to_string()));
+    }
+
     let fs_driver = LocalWorkspaceFs::new(PathBuf::from(project.root_path));
     fs_driver
         .list_dir(&query.path)
@@ -152,6 +193,26 @@ async fn read_project_file(
     Query(query): Query<FsQuery>,
 ) -> Result<Json<FsReadResponse>, (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &id)?;
+    if let Some(remote_id) = query.remote_id.as_deref().filter(|r| !r.is_empty() && *r != "local") {
+        let remote = project
+            .remotes
+            .iter()
+            .find(|r| r.id == remote_id)
+            .ok_or_else(|| {
+                api_err(
+                    StatusCode::NOT_FOUND,
+                    "remote_not_found",
+                    format!("Remote target '{remote_id}' not found"),
+                )
+            })?;
+        return state
+            .ssh
+            .read_file(&remote.ssh_host, &remote.remote_path, &query.path)
+            .await
+            .map(Json)
+            .map_err(|e| api_err(StatusCode::BAD_GATEWAY, "sftp_error", e.to_string()));
+    }
+
     let fs_driver = LocalWorkspaceFs::new(PathBuf::from(project.root_path));
     fs_driver
         .read_file(&query.path)
@@ -201,6 +262,70 @@ async fn project_git_diff(
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
 }
 
+async fn list_remote_forwards(
+    State(state): State<AppState>,
+    Path((id, remote_id)): Path<(String, String)>,
+) -> Result<Json<Vec<PortForwardStatus>>, (StatusCode, Json<ApiError>)> {
+    let project = load_project_or_404(&state, &id)?;
+    if !project.remotes.iter().any(|r| r.id == remote_id) {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "remote_not_found",
+            format!("Remote target '{remote_id}' not found"),
+        ));
+    }
+    Ok(Json(state.ssh.list_forwards(&project, &remote_id).await))
+}
+
+async fn start_remote_forward(
+    State(state): State<AppState>,
+    Path((id, remote_id, name)): Path<(String, String, String)>,
+) -> Result<Json<PortForwardStatus>, (StatusCode, Json<ApiError>)> {
+    let project = load_project_or_404(&state, &id)?;
+    let remote = project
+        .remotes
+        .iter()
+        .find(|r| r.id == remote_id)
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "remote_not_found",
+                format!("Remote target '{remote_id}' not found"),
+            )
+        })?;
+    let forward = remote
+        .forwards
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| {
+            api_err(
+                StatusCode::NOT_FOUND,
+                "forward_not_found",
+                format!("Port forward '{name}' not found"),
+            )
+        })?;
+
+    state
+        .ssh
+        .start_forward(&project.id, remote, forward)
+        .await
+        .map(Json)
+        .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "ssh_forward_error", msg))
+}
+
+async fn stop_remote_forward(
+    State(state): State<AppState>,
+    Path((id, remote_id, name)): Path<(String, String, String)>,
+) -> Result<Json<PortForwardStatus>, (StatusCode, Json<ApiError>)> {
+    let project = load_project_or_404(&state, &id)?;
+    state
+        .ssh
+        .stop_forward(&project.id, &remote_id, &name)
+        .await
+        .map(Json)
+        .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "ssh_forward_error", msg))
+}
+
 #[derive(Debug, Deserialize)]
 struct SessionListQuery {
     project_id: Option<String>,
@@ -218,10 +343,23 @@ async fn create_session(
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionSummary>), (StatusCode, Json<ApiError>)> {
     let project = load_project_or_404(&state, &req.project_id)?;
+    let remote = match req.remote_target_id.as_deref() {
+        Some(rid) => {
+            let found = project.remotes.iter().find(|r| r.id == rid).cloned().ok_or_else(|| {
+                api_err(
+                    StatusCode::NOT_FOUND,
+                    "remote_not_found",
+                    format!("Remote target '{rid}' not found"),
+                )
+            })?;
+            Some(found)
+        }
+        None => None,
+    };
     let root = PathBuf::from(&project.root_path);
     state
         .pty
-        .spawn_session(&root, req)
+        .spawn_session(&root, remote.as_ref(), req)
         .map(|s| (StatusCode::CREATED, Json(s)))
         .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "pty_spawn_error", msg))
 }
@@ -255,6 +393,19 @@ async fn paste_session(
         .bracketed_paste(uuid, &req.text, req.submit)
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "pty_write_error", msg))
+}
+
+async fn agent_hook(
+    State(state): State<AppState>,
+    Json(req): Json<AgentHookRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let uuid = Uuid::parse_str(req.session_id.trim())
+        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    state
+        .pty
+        .apply_hook_state(uuid, req.state, req.message)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|msg| api_err(StatusCode::NOT_FOUND, "not_found", msg))
 }
 
 fn encode_pty_output_frame(session_id: Uuid, chunk: &[u8]) -> Bytes {
@@ -291,7 +442,7 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
         }
     });
 
-    // Forward global daemon control events (ProjectsChanged, SessionsChanged, SessionStateChanged)
+    // Forward global daemon control events
     let mut events_rx = state.events_tx.subscribe();
     let events_out_tx = out_tx.clone();
     let events_task = tokio::spawn(async move {

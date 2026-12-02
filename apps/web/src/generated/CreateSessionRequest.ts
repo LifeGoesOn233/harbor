@@ -7,4 +7,8 @@ export type CreateSessionRequest = { project_id: string, preset_id: string | nul
 /**
  * Optional subpath relative to the project root (e.g., `"repo-a-worktree"`).
  */
-cwd_rel: string | null, title: string | null, cols: number | null, rows: number | null, };
+cwd_rel: string | null, 
+/**
+ * Optional Remote Target ID from `.harbor.toml` to launch an SSH session on.
+ */
+remote_target_id: string | null, title: string | null, cols: number | null, rows: number | null, };

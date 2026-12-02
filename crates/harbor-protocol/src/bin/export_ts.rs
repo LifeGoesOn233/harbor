@@ -2,11 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use harbor_protocol::{
-    AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry, FsListResponse,
-    FsReadResponse, GitDiffResponse, GitFileChange, GitFileStatusKind, GitRepoRef, HealthResponse,
-    PasteSessionRequest, PortForwardSpec, Project, ProjectGitStatusResponse, ProjectLayoutKind,
-    RegisterProjectRequest, RemoteTarget, RepoGitStatus, SessionKind, SessionState, SessionSummary,
-    WsClientEvent, WsServerEvent,
+    AgentHookRequest, AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry,
+    FsListResponse, FsReadResponse, GitDiffResponse, GitFileChange, GitFileStatusKind, GitRepoRef,
+    HealthResponse, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
+    ProjectGitStatusResponse, ProjectLayoutKind, RegisterProjectRequest, RemoteTarget,
+    RepoGitStatus, SessionKind, SessionState, SessionSummary, SshHostEntry, WsClientEvent,
+    WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -20,8 +21,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     HealthResponse::export_all(&cfg)?;
     GitRepoRef::export_all(&cfg)?;
     PortForwardSpec::export_all(&cfg)?;
+    PortForwardStatus::export_all(&cfg)?;
     CommandSpec::export_all(&cfg)?;
     RemoteTarget::export_all(&cfg)?;
+    SshHostEntry::export_all(&cfg)?;
     ProjectLayoutKind::export_all(&cfg)?;
     Project::export_all(&cfg)?;
     RegisterProjectRequest::export_all(&cfg)?;
@@ -30,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     SessionSummary::export_all(&cfg)?;
     CreateSessionRequest::export_all(&cfg)?;
     PasteSessionRequest::export_all(&cfg)?;
+    AgentHookRequest::export_all(&cfg)?;
     AgentPreset::export_all(&cfg)?;
     FsEntry::export_all(&cfg)?;
     FsListResponse::export_all(&cfg)?;

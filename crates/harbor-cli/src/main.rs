@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use harbor_protocol::{
-    CreateSessionRequest, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, HealthResponse, Project,
-    RegisterProjectRequest, SessionSummary,
+    AgentHookRequest, CreateSessionRequest, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT,
+    HealthResponse, Project, RegisterProjectRequest, SessionState, SessionSummary,
 };
 
 #[derive(Debug, Parser)]
@@ -34,6 +34,15 @@ enum Commands {
     Sessions {
         #[command(subcommand)]
         action: SessionAction,
+    },
+    /// Report L1 lifecycle state hook for a managed Harbor session
+    Hook {
+        /// State: working | waiting_approval | idle | done
+        state: String,
+        #[arg(long, env = "HARBOR_SESSION_ID")]
+        session: String,
+        #[arg(long)]
+        message: Option<String>,
     },
 }
 
@@ -200,6 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         command: None,
                         args: None,
                         cwd_rel,
+                        remote_target_id: None,
                         title,
                         cols: None,
                         rows: None,
@@ -227,6 +237,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Terminated session {id}");
             }
         },
+        Commands::Hook {
+            state,
+            session,
+            message,
+        } => {
+            let parsed_state = match state.to_ascii_lowercase().as_str() {
+                "working" => SessionState::Working,
+                "waiting_approval" | "waiting-approval" | "approval" => {
+                    SessionState::WaitingApproval
+                }
+                "idle" => SessionState::Idle,
+                "done" | "completed" => SessionState::Done,
+                other => {
+                    return Err(format!(
+                        "unsupported state '{other}' (expected working|waiting_approval|idle|done)"
+                    )
+                    .into());
+                }
+            };
+            client
+                .post(format!("{base}/api/hooks/agent"))
+                .json(&AgentHookRequest {
+                    session_id: session,
+                    state: parsed_state,
+                    message,
+                })
+                .send()
+                .await?
+                .error_for_status()?;
+        }
     }
 
     Ok(())

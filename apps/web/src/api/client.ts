@@ -7,17 +7,64 @@ import type {
   GitDiffResponse,
   HealthResponse,
   PasteSessionRequest,
+  PortForwardStatus,
   Project,
   ProjectGitStatusResponse,
   RegisterProjectRequest,
   SessionSummary,
+  SshHostEntry,
   WsClientEvent,
   WsServerEvent,
 } from "../generated";
 
+export interface DesktopNotificationPayload {
+  title: string;
+  body: string;
+  projectId: string;
+  sessionId: string;
+}
+
 interface HarborDesktopBridge {
   runtime?: string;
   daemonUrl?: string;
+  notify?: (payload: DesktopNotificationPayload) => void;
+  onNotificationClick?: (
+    cb: (payload: { projectId?: string; sessionId?: string }) => void,
+  ) => () => void;
+}
+
+function getDesktopBridge(): HarborDesktopBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as Window & { __HARBOR_DESKTOP__?: HarborDesktopBridge }).__HARBOR_DESKTOP__;
+}
+
+export function sendDesktopNotification(payload: DesktopNotificationPayload): void {
+  const bridge = getDesktopBridge();
+  if (bridge?.notify) {
+    bridge.notify(payload);
+    return;
+  }
+  if (typeof window !== "undefined" && "Notification" in window) {
+    if (Notification.permission === "granted") {
+      new Notification(payload.title, { body: payload.body });
+    } else if (Notification.permission === "default") {
+      void Notification.requestPermission().then((perm) => {
+        if (perm === "granted") {
+          new Notification(payload.title, { body: payload.body });
+        }
+      });
+    }
+  }
+}
+
+export function onDesktopNotificationClick(
+  cb: (payload: { projectId?: string; sessionId?: string }) => void,
+): () => void {
+  const bridge = getDesktopBridge();
+  if (bridge?.onNotificationClick) {
+    return bridge.onNotificationClick(cb);
+  }
+  return () => {};
 }
 
 function resolveDaemonBase(): string {
@@ -25,12 +72,9 @@ function resolveDaemonBase(): string {
   if (envUrl && envUrl.trim().length > 0) {
     return envUrl.replace(/\/$/, "");
   }
-  if (typeof window !== "undefined") {
-    const bridge = (window as Window & { __HARBOR_DESKTOP__?: HarborDesktopBridge })
-      .__HARBOR_DESKTOP__;
-    if (window.location.protocol === "file:") {
-      return (bridge?.daemonUrl || "http://127.0.0.1:4747").replace(/\/$/, "");
-    }
+  const bridge = getDesktopBridge();
+  if (typeof window !== "undefined" && window.location.protocol === "file:") {
+    return (bridge?.daemonUrl || "http://127.0.0.1:4747").replace(/\/$/, "");
   }
   // Same-origin relative path lets Vite's /api & /ws proxy work over localhost, SSH tunnels, and remote previews
   return "";
@@ -249,19 +293,40 @@ export const harborApi = {
       method: "DELETE",
     }),
 
-  listFiles: (projectId: string, relPath = "") => {
-    const qs = new URLSearchParams({ path: relPath }).toString();
+  listFiles: (projectId: string, relPath = "", remoteId?: string) => {
+    const params = new URLSearchParams({ path: relPath });
+    if (remoteId && remoteId !== "local") params.set("remote_id", remoteId);
     return requestJson<FsListResponse>(
-      `/api/projects/${encodeURIComponent(projectId)}/fs/list?${qs}`,
+      `/api/projects/${encodeURIComponent(projectId)}/fs/list?${params.toString()}`,
     );
   },
 
-  readFile: (projectId: string, relPath: string) => {
-    const qs = new URLSearchParams({ path: relPath }).toString();
+  readFile: (projectId: string, relPath: string, remoteId?: string) => {
+    const params = new URLSearchParams({ path: relPath });
+    if (remoteId && remoteId !== "local") params.set("remote_id", remoteId);
     return requestJson<FsReadResponse>(
-      `/api/projects/${encodeURIComponent(projectId)}/fs/read?${qs}`,
+      `/api/projects/${encodeURIComponent(projectId)}/fs/read?${params.toString()}`,
     );
   },
+
+  listSshHosts: () => requestJson<SshHostEntry[]>("/api/ssh/hosts"),
+
+  listRemoteForwards: (projectId: string, remoteId: string) =>
+    requestJson<PortForwardStatus[]>(
+      `/api/projects/${encodeURIComponent(projectId)}/remotes/${encodeURIComponent(remoteId)}/forwards`,
+    ),
+
+  startRemoteForward: (projectId: string, remoteId: string, name: string) =>
+    requestJson<PortForwardStatus>(
+      `/api/projects/${encodeURIComponent(projectId)}/remotes/${encodeURIComponent(remoteId)}/forwards/${encodeURIComponent(name)}/start`,
+      { method: "POST" },
+    ),
+
+  stopRemoteForward: (projectId: string, remoteId: string, name: string) =>
+    requestJson<PortForwardStatus>(
+      `/api/projects/${encodeURIComponent(projectId)}/remotes/${encodeURIComponent(remoteId)}/forwards/${encodeURIComponent(name)}/stop`,
+      { method: "POST" },
+    ),
 
   getGitStatus: (projectId: string) =>
     requestJson<ProjectGitStatusResponse>(

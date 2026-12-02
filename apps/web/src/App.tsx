@@ -1,6 +1,11 @@
 import { Columns2, PanelLeft, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { harborApi, harborWs } from "./api/client";
+import {
+  harborApi,
+  harborWs,
+  onDesktopNotificationClick,
+  sendDesktopNotification,
+} from "./api/client";
 import { AgentStage } from "./components/AgentStage";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { PreviewStage, type PreviewTarget } from "./components/PreviewStage";
@@ -10,6 +15,7 @@ import type {
   CommandSpec,
   HealthResponse,
   Project,
+  RemoteTarget,
   SessionSummary,
 } from "./generated";
 
@@ -54,6 +60,8 @@ export function App() {
   // Per-project TUI session view memory (active tab, split mode, focused target)
   const [projectViews, setProjectViews] = useState<Record<string, ProjectViewState>>({});
   const [spawnError, setSpawnError] = useState<string | null>(null);
+  const [forwardsRevision, setForwardsRevision] = useState(0);
+  const effectivePasteRef = useRef<string | null>(null);
 
   // Preview state (code file OR multi-repo Git diff)
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
@@ -127,13 +135,38 @@ export function App() {
               : s,
           ),
         );
+      } else if (evt.type === "port_forwards_changed") {
+        setForwardsRevision((r) => r + 1);
+      } else if (evt.type === "session_notification") {
+        if (!document.hasFocus() || evt.session_id !== effectivePasteRef.current) {
+          sendDesktopNotification({
+            title: evt.title,
+            body: evt.body,
+            projectId: evt.project_id,
+            sessionId: evt.session_id,
+          });
+        }
+      }
+    });
+    const unsubNotifyClick = onDesktopNotificationClick(({ projectId, sessionId }) => {
+      if (projectId) {
+        setActiveProjectId(projectId);
+        setSelectedEnv("local");
+        if (sessionId) {
+          updateProjectView(projectId, (prev) => ({
+            ...prev,
+            activeSessionId: sessionId,
+            focusedSessionId: sessionId,
+          }));
+        }
       }
     });
     return () => {
       unsubStatus();
       unsubControl();
+      unsubNotifyClick();
     };
-  }, [refreshData, refreshSessions]);
+  }, [refreshData, refreshSessions, updateProjectView]);
 
   useEffect(() => {
     const onWindowResize = () => setViewportWidth(window.innerWidth);
@@ -183,6 +216,7 @@ export function App() {
       : null) ??
     activeProjectSessions[0]?.id ??
     null;
+  effectivePasteRef.current = effectivePasteSessionId;
 
   const handleSelectProject = (id: string) => {
     setActiveProjectId(id);
@@ -234,6 +268,7 @@ export function App() {
         command: null,
         args: null,
         cwd_rel: cwdRel && cwdRel !== "." ? cwdRel : null,
+        remote_target_id: null,
         title: null,
         cols: 120,
         rows: 36,
@@ -259,7 +294,60 @@ export function App() {
         command: "/bin/bash",
         args: ["-lc", cmd.cmd],
         cwd_rel: null,
+        remote_target_id: null,
         title: cmd.name,
+        cols: 120,
+        rows: 36,
+      });
+      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
+      updateProjectView(activeProject.id, (prev) => ({
+        ...prev,
+        activeSessionId: created.id,
+        focusedSessionId: created.id,
+      }));
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleLaunchRemoteShell = async (remote: RemoteTarget) => {
+    if (!activeProject) return;
+    setSpawnError(null);
+    try {
+      const created = await harborApi.createSession({
+        project_id: activeProject.id,
+        preset_id: null,
+        command: null,
+        args: null,
+        cwd_rel: null,
+        remote_target_id: remote.id,
+        title: `SSH · ${remote.name}`,
+        cols: 120,
+        rows: 36,
+      });
+      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
+      updateProjectView(activeProject.id, (prev) => ({
+        ...prev,
+        activeSessionId: created.id,
+        focusedSessionId: created.id,
+      }));
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRunRemoteCommand = async (remote: RemoteTarget, cmd: CommandSpec) => {
+    if (!activeProject) return;
+    setSpawnError(null);
+    try {
+      const created = await harborApi.createSession({
+        project_id: activeProject.id,
+        preset_id: null,
+        command: cmd.cmd,
+        args: null,
+        cwd_rel: null,
+        remote_target_id: remote.id,
+        title: `${remote.name} · ${cmd.name}`,
         cols: 120,
         rows: 36,
       });
@@ -276,12 +364,17 @@ export function App() {
 
   const handleRestartSession = async (session: SessionSummary) => {
     const preset = presets.find((p) => p.id === session.preset_id);
-    const matchedCmd = !preset
+    const remote = session.remote_target_id
+      ? activeProject?.remotes.find((r) => r.id === session.remote_target_id)
+      : undefined;
+    const matchedCmd = !preset && !remote
       ? activeProject?.commands.find((c) => c.name === session.title)
       : undefined;
     await handleKillSession(session.id);
     if (preset) {
       await handleLaunchPreset(preset);
+    } else if (remote) {
+      await handleLaunchRemoteShell(remote);
     } else if (matchedCmd) {
       await handleRunLocalCommand(matchedCmd);
     } else if (activeProject) {
@@ -291,6 +384,7 @@ export function App() {
         command: session.command,
         args: [],
         cwd_rel: null,
+        remote_target_id: null,
         title: session.title,
         cols: 120,
         rows: 36,
@@ -351,7 +445,8 @@ export function App() {
     setPreviewLoading(true);
     setPreviewError(null);
     try {
-      const res = await harborApi.readFile(activeProject.id, relPath);
+      const remoteId = selectedEnv !== "local" ? selectedEnv : undefined;
+      const res = await harborApi.readFile(activeProject.id, relPath, remoteId);
       setPreviewTarget({ kind: "file", data: res });
     } catch (err) {
       setPreviewTarget(null);
@@ -567,6 +662,7 @@ export function App() {
                   setSelectedEnv(remoteId);
                   setShowRight(true);
                 }}
+                onLaunchRemoteShell={(remote) => void handleLaunchRemoteShell(remote)}
               />
             </div>
             <div
@@ -682,6 +778,7 @@ export function App() {
                   previewTarget?.kind === "file" ? previewTarget.data.rel_path : null
                 }
                 hasActiveSession={effectivePasteSessionId !== null}
+                forwardsRevision={forwardsRevision}
                 onChangeEnv={setSelectedEnv}
                 onSelectFile={handleSelectFile}
                 onSelectDiff={(repo, file, staged) =>
@@ -689,6 +786,8 @@ export function App() {
                 }
                 onQuickPasteRef={(relPath) => void handleSendToTui(`@${relPath} `)}
                 onRunLocalCommand={(cmd) => void handleRunLocalCommand(cmd)}
+                onLaunchRemoteShell={(remote) => void handleLaunchRemoteShell(remote)}
+                onRunRemoteCommand={(remote, cmd) => void handleRunRemoteCommand(remote, cmd)}
               />
             </div>
           </>

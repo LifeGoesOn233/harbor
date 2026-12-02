@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, Menu, shell } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, Notification, shell } from "electron";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -148,6 +148,26 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    ipcMain.on("harbor:notify", (_event, payload) => {
+      if (!payload || !Notification.isSupported()) return;
+      const notification = new Notification({
+        title: String(payload.title || "Harbor"),
+        body: String(payload.body || ""),
+      });
+      notification.on("click", () => {
+        if (mainWindow) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+          mainWindow.webContents.send("harbor:focus-session", {
+            projectId: payload.projectId,
+            sessionId: payload.sessionId,
+          });
+        }
+      });
+      notification.show();
+    });
+
     configureMenu();
     await ensureDaemonRunning();
     createWindow();

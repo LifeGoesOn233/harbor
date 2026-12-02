@@ -11,6 +11,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::pty::PtyManager;
+use crate::ssh::SshManager;
 
 #[derive(Debug, Clone)]
 pub struct StoredProjectRow {
@@ -28,6 +29,7 @@ pub struct AppState {
     db: Arc<Mutex<Connection>>,
     pub events_tx: broadcast::Sender<WsServerEvent>,
     pub pty: PtyManager,
+    pub ssh: SshManager,
 }
 
 impl AppState {
@@ -51,12 +53,14 @@ impl AppState {
 
         let (events_tx, _) = broadcast::channel(256);
         let pty = PtyManager::new(events_tx.clone(), daemon_url);
+        let ssh = SshManager::new(events_tx.clone());
         Ok(Self {
             data_dir,
             started_at: Instant::now(),
             db: Arc::new(Mutex::new(conn)),
             events_tx,
             pty,
+            ssh,
         })
     }
 
@@ -191,7 +195,7 @@ impl AppState {
         Ok(hydrate_project(row))
     }
 
-    pub fn delete_project(&self, id: &str) -> Result<bool, String> {
+    pub async fn delete_project(&self, id: &str) -> Result<bool, String> {
         let affected = {
             let conn = self.db.lock().map_err(|e| e.to_string())?;
             conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
@@ -199,6 +203,7 @@ impl AppState {
         };
         if affected > 0 {
             self.pty.kill_project_sessions(id);
+            self.ssh.stop_project_forwards(id).await;
             let _ = self.events_tx.send(WsServerEvent::ProjectsChanged);
         }
         Ok(affected > 0)

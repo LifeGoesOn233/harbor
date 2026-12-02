@@ -3,6 +3,7 @@ pub mod discovery;
 pub mod fs;
 pub mod git;
 pub mod preset;
+pub mod ssh_config;
 
 use thiserror::Error;
 
