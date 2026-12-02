@@ -1,11 +1,31 @@
 import { Columns2, PanelLeft, PanelRight } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { harborApi, harborWs } from "./api/client";
 import { AgentStage } from "./components/AgentStage";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { PreviewStage, type PreviewTarget } from "./components/PreviewStage";
 import { RightSidebar } from "./components/RightSidebar";
-import type { AgentPreset, HealthResponse, Project, SessionSummary } from "./generated";
+import type {
+  AgentPreset,
+  CommandSpec,
+  HealthResponse,
+  Project,
+  SessionSummary,
+} from "./generated";
+
+interface ProjectViewState {
+  activeSessionId: string | null;
+  secondarySessionId: string | null;
+  focusedSessionId: string | null;
+  splitMode: boolean;
+}
+
+const EMPTY_PROJECT_VIEW: ProjectViewState = {
+  activeSessionId: null,
+  secondarySessionId: null,
+  focusedSessionId: null,
+  splitMode: false,
+};
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -23,11 +43,16 @@ export function App() {
   const [leftWidth, setLeftWidth] = useState(250);
   const [previewWidth, setPreviewWidth] = useState(480);
   const [rightWidth, setRightWidth] = useState(280);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
 
-  // Active TUI sessions (primary + optional right split + focused target for @ref paste)
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [secondarySessionId, setSecondarySessionId] = useState<string | null>(null);
-  const [focusedSessionId, setFocusedSessionId] = useState<string | null>(null);
+  const leftWrapRef = useRef<HTMLDivElement | null>(null);
+  const previewWrapRef = useRef<HTMLDivElement | null>(null);
+  const rightWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Per-project TUI session view memory (active tab, split mode, focused target)
+  const [projectViews, setProjectViews] = useState<Record<string, ProjectViewState>>({});
   const [spawnError, setSpawnError] = useState<string | null>(null);
 
   // Preview state (code file OR multi-repo Git diff)
@@ -41,6 +66,17 @@ export function App() {
   const [newName, setNewName] = useState("");
   const [addError, setAddError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const updateProjectView = useCallback(
+    (projectId: string, updater: (prev: ProjectViewState) => ProjectViewState) => {
+      setProjectViews((prev) => {
+        const current = prev[projectId] ?? EMPTY_PROJECT_VIEW;
+        const next = updater(current);
+        return { ...prev, [projectId]: next };
+      });
+    },
+    [],
+  );
 
   const refreshData = useCallback(async () => {
     try {
@@ -99,6 +135,12 @@ export function App() {
     };
   }, [refreshData, refreshSessions]);
 
+  useEffect(() => {
+    const onWindowResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, []);
+
   // Global keyboard shortcuts for toggling panes: Cmd/Ctrl + B / E / J
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -123,6 +165,15 @@ export function App() {
   const activeProjectSessions = activeProject
     ? sessions.filter((s) => s.project_id === activeProject.id)
     : [];
+  const currentView = activeProject
+    ? (projectViews[activeProject.id] ?? EMPTY_PROJECT_VIEW)
+    : EMPTY_PROJECT_VIEW;
+
+  const activeSessionId = currentView.activeSessionId;
+  const secondarySessionId = currentView.secondarySessionId;
+  const focusedSessionId = currentView.focusedSessionId;
+  const splitMode = currentView.splitMode;
+
   const effectivePasteSessionId =
     (focusedSessionId && activeProjectSessions.some((s) => s.id === focusedSessionId)
       ? focusedSessionId
@@ -139,10 +190,6 @@ export function App() {
     setPreviewTarget(null);
     setPreviewError(null);
     setSpawnError(null);
-    const first = sessions.find((s) => s.project_id === id);
-    setActiveSessionId(first?.id ?? null);
-    setFocusedSessionId(first?.id ?? null);
-    setSecondarySessionId(null);
   };
 
   const handleDeleteProject = async (id: string) => {
@@ -192,8 +239,36 @@ export function App() {
         rows: 36,
       });
       setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-      setActiveSessionId(created.id);
-      setFocusedSessionId(created.id);
+      updateProjectView(activeProject.id, (prev) => ({
+        ...prev,
+        activeSessionId: created.id,
+        focusedSessionId: created.id,
+      }));
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRunLocalCommand = async (cmd: CommandSpec) => {
+    if (!activeProject) return;
+    setSpawnError(null);
+    try {
+      const created = await harborApi.createSession({
+        project_id: activeProject.id,
+        preset_id: null,
+        command: "/bin/bash",
+        args: ["-lc", cmd.cmd],
+        cwd_rel: null,
+        title: cmd.name,
+        cols: 120,
+        rows: 36,
+      });
+      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
+      updateProjectView(activeProject.id, (prev) => ({
+        ...prev,
+        activeSessionId: created.id,
+        focusedSessionId: created.id,
+      }));
     } catch (err) {
       setSpawnError(err instanceof Error ? err.message : String(err));
     }
@@ -201,9 +276,14 @@ export function App() {
 
   const handleRestartSession = async (session: SessionSummary) => {
     const preset = presets.find((p) => p.id === session.preset_id);
+    const matchedCmd = !preset
+      ? activeProject?.commands.find((c) => c.name === session.title)
+      : undefined;
     await handleKillSession(session.id);
     if (preset) {
       await handleLaunchPreset(preset);
+    } else if (matchedCmd) {
+      await handleRunLocalCommand(matchedCmd);
     } else if (activeProject) {
       const created = await harborApi.createSession({
         project_id: activeProject.id,
@@ -216,8 +296,11 @@ export function App() {
         rows: 36,
       });
       setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-      setActiveSessionId(created.id);
-      setFocusedSessionId(created.id);
+      updateProjectView(activeProject.id, (prev) => ({
+        ...prev,
+        activeSessionId: created.id,
+        focusedSessionId: created.id,
+      }));
     }
   };
 
@@ -225,12 +308,41 @@ export function App() {
     try {
       await harborApi.deleteSession(id);
       setSessions((prev) => prev.filter((s) => s.id !== id));
-      if (activeSessionId === id) setActiveSessionId(null);
-      if (secondarySessionId === id) setSecondarySessionId(null);
-      if (focusedSessionId === id) setFocusedSessionId(null);
+      setProjectViews((prev) => {
+        const next: Record<string, ProjectViewState> = {};
+        for (const [pid, view] of Object.entries(prev)) {
+          next[pid] = {
+            ...view,
+            activeSessionId: view.activeSessionId === id ? null : view.activeSessionId,
+            secondarySessionId: view.secondarySessionId === id ? null : view.secondarySessionId,
+            focusedSessionId: view.focusedSessionId === id ? null : view.focusedSessionId,
+          };
+        }
+        return next;
+      });
     } catch {
       // ignore
     }
+  };
+
+  const handleToggleSplit = () => {
+    if (!activeProject) return;
+    updateProjectView(activeProject.id, (prev) => {
+      const nextSplit = !prev.splitMode;
+      let nextSecondary = prev.secondarySessionId;
+      if (nextSplit && !nextSecondary) {
+        const primary =
+          activeProjectSessions.find((s) => s.id === prev.activeSessionId)?.id ??
+          activeProjectSessions[0]?.id ??
+          null;
+        nextSecondary = activeProjectSessions.find((s) => s.id !== primary)?.id ?? null;
+      }
+      return {
+        ...prev,
+        splitMode: nextSplit,
+        secondarySessionId: nextSecondary,
+      };
+    });
   };
 
   const handleSelectFile = async (relPath: string) => {
@@ -275,27 +387,78 @@ export function App() {
   };
 
   const startResize = (
+    wrapRef: React.RefObject<HTMLDivElement | null>,
     setter: React.Dispatch<React.SetStateAction<number>>,
     initial: number,
     sign: 1 | -1,
     min: number,
     max: number,
   ) => {
-    return (e: React.MouseEvent) => {
+    return (e: React.MouseEvent<HTMLDivElement>) => {
       e.preventDefault();
+      const resizerEl = e.currentTarget;
       const startX = e.clientX;
+      const startWidth = wrapRef.current?.offsetWidth ?? initial;
+      let latestWidth = startWidth;
+
+      const otherSideWidths =
+        (wrapRef !== leftWrapRef && showLeft
+          ? (leftWrapRef.current?.offsetWidth ?? leftWidth)
+          : 0) +
+        (wrapRef !== previewWrapRef && showPreview
+          ? (previewWrapRef.current?.offsetWidth ?? previewWidth)
+          : 0) +
+        (wrapRef !== rightWrapRef && showRight
+          ? (rightWrapRef.current?.offsetWidth ?? rightWidth)
+          : 0);
+      const resizerCount = (showLeft ? 1 : 0) + (showPreview ? 1 : 0) + (showRight ? 1 : 0);
+      const viewportLimit = Math.max(
+        min,
+        window.innerWidth - 260 - otherSideWidths - resizerCount * 4,
+      );
+      const effectiveMax = Math.min(max, viewportLimit);
+
+      resizerEl.classList.add("dragging");
+      const prevSelect = document.body.style.userSelect;
+      const prevCursor = document.body.style.cursor;
+      document.body.style.userSelect = "none";
+      document.body.style.cursor = "col-resize";
+
       const onMove = (ev: MouseEvent) => {
         const delta = (ev.clientX - startX) * sign;
-        setter(Math.max(min, Math.min(max, initial + delta)));
+        latestWidth = Math.max(min, Math.min(effectiveMax, startWidth + delta));
+        if (wrapRef.current) {
+          wrapRef.current.style.width = `${latestWidth}px`;
+        }
       };
+
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        resizerEl.classList.remove("dragging");
+        document.body.style.userSelect = prevSelect;
+        document.body.style.cursor = prevCursor;
+        setter(latestWidth);
       };
+
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     };
   };
+
+  // Clamp side pane widths so the central Agent stage always retains at least 260px
+  const rawLeft = showLeft ? leftWidth : 0;
+  const rawPreview = showPreview ? previewWidth : 0;
+  const rawRight = showRight ? rightWidth : 0;
+  const resizerAllowance =
+    ((showLeft ? 1 : 0) + (showPreview ? 1 : 0) + (showRight ? 1 : 0)) * 4;
+  const maxSideBudget = Math.max(240, viewportWidth - 260 - resizerAllowance);
+  const totalSide = rawLeft + rawPreview + rawRight;
+  const scale = totalSide > maxSideBudget ? maxSideBudget / totalSide : 1;
+
+  const displayLeftWidth = Math.round(rawLeft * scale);
+  const displayPreviewWidth = Math.round(rawPreview * scale);
+  const displayRightWidth = Math.round(rawRight * scale);
 
   return (
     <div className="harbor-shell">
@@ -325,7 +488,10 @@ export function App() {
         </div>
 
         <div className="topbar-right">
-          <div className="daemon-pill" title={`Daemon endpoint: ${harborApi.baseUrl}`}>
+          <div
+            className="daemon-pill"
+            title={`Daemon endpoint: ${harborApi.baseUrl || window.location.origin}`}
+          >
             <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
             {health
               ? `daemon v${health.version} · ${sessions.length} pty`
@@ -362,7 +528,16 @@ export function App() {
       <div className="panes">
         {showLeft && (
           <>
-            <div style={{ width: leftWidth, flexShrink: 0, display: "flex" }}>
+            <div
+              ref={leftWrapRef}
+              style={{
+                width: displayLeftWidth,
+                maxWidth: "30vw",
+                flexShrink: 0,
+                display: "flex",
+                overflow: "hidden",
+              }}
+            >
               <LeftSidebar
                 projects={projects}
                 sessions={sessions}
@@ -376,8 +551,11 @@ export function App() {
                     setActiveProjectId(projectId);
                     setSelectedEnv("local");
                   }
-                  setActiveSessionId(sessionId);
-                  setFocusedSessionId(sessionId);
+                  updateProjectView(projectId, (prev) => ({
+                    ...prev,
+                    activeSessionId: sessionId,
+                    focusedSessionId: sessionId,
+                  }));
                 }}
                 onKillSession={handleKillSession}
                 onOpenAddModal={() => {
@@ -393,7 +571,7 @@ export function App() {
             </div>
             <div
               className="resizer"
-              onMouseDown={startResize(setLeftWidth, leftWidth, 1, 190, 420)}
+              onMouseDown={startResize(leftWrapRef, setLeftWidth, leftWidth, 1, 190, 420)}
             />
           </>
         )}
@@ -404,11 +582,34 @@ export function App() {
           activeSessionId={activeSessionId}
           secondarySessionId={secondarySessionId}
           focusedSessionId={focusedSessionId}
+          splitMode={splitMode}
           presets={presets}
           spawnError={spawnError}
-          onSelectSession={setActiveSessionId}
-          onSelectSecondary={setSecondarySessionId}
-          onFocusSession={setFocusedSessionId}
+          onSelectSession={(id) => {
+            if (activeProject) {
+              updateProjectView(activeProject.id, (prev) => ({
+                ...prev,
+                activeSessionId: id,
+              }));
+            }
+          }}
+          onSelectSecondary={(id) => {
+            if (activeProject) {
+              updateProjectView(activeProject.id, (prev) => ({
+                ...prev,
+                secondarySessionId: id,
+              }));
+            }
+          }}
+          onFocusSession={(id) => {
+            if (activeProject) {
+              updateProjectView(activeProject.id, (prev) => ({
+                ...prev,
+                focusedSessionId: id,
+              }));
+            }
+          }}
+          onToggleSplit={handleToggleSplit}
           onKillSession={(id) => void handleKillSession(id)}
           onLaunchPreset={(preset, cwdRel) => void handleLaunchPreset(preset, cwdRel)}
           onRestartSession={(s) => void handleRestartSession(s)}
@@ -418,9 +619,25 @@ export function App() {
           <>
             <div
               className="resizer"
-              onMouseDown={startResize(setPreviewWidth, previewWidth, -1, 280, 920)}
+              onMouseDown={startResize(
+                previewWrapRef,
+                setPreviewWidth,
+                previewWidth,
+                -1,
+                280,
+                920,
+              )}
             />
-            <div style={{ width: previewWidth, flexShrink: 0, display: "flex" }}>
+            <div
+              ref={previewWrapRef}
+              style={{
+                width: displayPreviewWidth,
+                maxWidth: "45vw",
+                flexShrink: 0,
+                display: "flex",
+                overflow: "hidden",
+              }}
+            >
               <PreviewStage
                 target={previewTarget}
                 loading={previewLoading}
@@ -446,9 +663,18 @@ export function App() {
           <>
             <div
               className="resizer"
-              onMouseDown={startResize(setRightWidth, rightWidth, -1, 220, 480)}
+              onMouseDown={startResize(rightWrapRef, setRightWidth, rightWidth, -1, 220, 480)}
             />
-            <div style={{ width: rightWidth, flexShrink: 0, display: "flex" }}>
+            <div
+              ref={rightWrapRef}
+              style={{
+                width: displayRightWidth,
+                maxWidth: "30vw",
+                flexShrink: 0,
+                display: "flex",
+                overflow: "hidden",
+              }}
+            >
               <RightSidebar
                 project={activeProject}
                 selectedEnv={selectedEnv}
@@ -462,6 +688,7 @@ export function App() {
                   void handleSelectDiff(repo, file, staged)
                 }
                 onQuickPasteRef={(relPath) => void handleSendToTui(`@${relPath} `)}
+                onRunLocalCommand={(cmd) => void handleRunLocalCommand(cmd)}
               />
             </div>
           </>
@@ -485,7 +712,7 @@ export function App() {
               <input
                 id="project-path"
                 autoFocus
-                placeholder="/home/antigravity/harbor"
+                placeholder="~/ws/harbor"
                 value={newPath}
                 onChange={(e) => setNewPath(e.target.value)}
                 required

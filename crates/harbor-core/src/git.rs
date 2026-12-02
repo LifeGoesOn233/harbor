@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use harbor_protocol::{
     GitDiffResponse, GitFileChange, GitFileStatusKind, GitRepoRef, RepoGitStatus,
 };
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::{CoreError, CoreResult};
@@ -214,12 +215,17 @@ pub async fn get_repo_diff(
     if diff.is_empty() && !staged && let Some(file) = file_path {
         let abs = repo_dir.join(file);
         if abs.is_file() {
-            let bytes = tokio::fs::read(&abs).await?;
+            let total_len = tokio::fs::metadata(&abs).await?.len();
+            let f = tokio::fs::File::open(&abs).await?;
+            let mut bytes = Vec::new();
+            f.take((MAX_DIFF_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await?;
             let probe = &bytes[..bytes.len().min(8192)];
             if probe.contains(&0) {
-                diff = format!("diff --git a/{file} b/{file}\nnew file\nBinary file ({} bytes)\n", bytes.len());
+                diff = format!("diff --git a/{file} b/{file}\nnew file\nBinary file ({total_len} bytes)\n");
             } else {
-                let text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_DIFF_BYTES)]);
+                let text = String::from_utf8_lossy(&bytes);
                 let lines: Vec<&str> = text.lines().collect();
                 let mut synthetic = format!(
                     "diff --git a/{file} b/{file}\nnew file mode 100644\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,{} @@\n",
@@ -235,10 +241,7 @@ pub async fn get_repo_diff(
         }
     }
 
-    if diff.len() > MAX_DIFF_BYTES {
-        diff.truncate(MAX_DIFF_BYTES);
-        diff.push_str("\n... [diff truncated at 512 KiB]\n");
-    }
+    truncate_diff(&mut diff, MAX_DIFF_BYTES);
 
     Ok(GitDiffResponse {
         repo_rel_path: repo_rel_path.to_string(),
@@ -246,6 +249,17 @@ pub async fn get_repo_diff(
         staged,
         diff,
     })
+}
+
+fn truncate_diff(diff: &mut String, max_bytes: usize) {
+    if diff.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff.truncate(end);
+        diff.push_str("\n... [diff truncated at 512 KiB]\n");
+    }
 }
 
 fn resolve_repo_dir(project_root: &Path, repo_rel_path: &str) -> CoreResult<PathBuf> {
@@ -352,5 +366,13 @@ mod tests {
             .await
             .unwrap();
         assert!(untracked_diff.diff.contains("+brand new"));
+    }
+
+    #[test]
+    fn truncates_multibyte_diff_on_char_boundary() {
+        let mut s = "abc中文测试".to_string();
+        // '中' starts at byte 3 (3 bytes), so limit 4 lands inside '中'
+        truncate_diff(&mut s, 4);
+        assert!(s.starts_with("abc\n... [diff truncated"));
     }
 }

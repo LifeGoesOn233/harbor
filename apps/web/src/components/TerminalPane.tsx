@@ -1,17 +1,19 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { RotateCcw, Trash2 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { harborWs } from "../api/client";
+import { acquireWebgl, markWebglHidden, releaseWebgl } from "../api/webglPool";
 import type { SessionSummary } from "../generated";
 
 interface TerminalPaneProps {
   session: SessionSummary;
   visible: boolean;
   focused: boolean;
+  order?: number;
+  splitRole?: "left" | "right" | null;
   onFocus: () => void;
   onRestart: (session: SessionSummary) => void;
   onKill: (sessionId: string) => void;
@@ -21,6 +23,8 @@ export function TerminalPane({
   session,
   visible,
   focused,
+  order,
+  splitRole,
   onFocus,
   onRestart,
   onKill,
@@ -28,6 +32,36 @@ export function TerminalPane({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+
+  const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
+  const resizeTimerRef = useRef<number | null>(null);
+
+  const fitAndResize = useCallback(
+    (forceRefresh = false) => {
+      const el = containerRef.current;
+      const fit = fitRef.current;
+      const term = termRef.current;
+      if (!visibleRef.current || !el || !fit || !term) return;
+      if (el.offsetWidth === 0 || el.offsetHeight === 0) return;
+
+      try {
+        fit.fit();
+        const last = lastSentSizeRef.current;
+        if (!last || last.cols !== term.cols || last.rows !== term.rows) {
+          lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
+          harborWs.sendPtyResize(session.id, term.cols, term.rows);
+        }
+        if (forceRefresh) {
+          term.refresh(0, Math.max(0, term.rows - 1));
+        }
+      } catch {
+        // ignore transient fit errors while container is hidden
+      }
+    },
+    [session.id],
+  );
 
   useEffect(() => {
     const el = containerRef.current;
@@ -72,29 +106,8 @@ export function TerminalPane({
     term.loadAddon(new WebLinksAddon());
     term.open(el);
 
-    // WebGL acceleration with graceful Canvas/DOM fallback for Linux WebKitGTK
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        webgl.dispose();
-      });
-      term.loadAddon(webgl);
-    } catch {
-      // fallback to default renderer
-    }
-
     termRef.current = term;
     fitRef.current = fit;
-
-    const sendSize = () => {
-      if (!el.offsetWidth || !el.offsetHeight) return;
-      try {
-        fit.fit();
-        harborWs.sendPtyResize(session.id, term.cols, term.rows);
-      } catch {
-        // ignore transient fit errors while container is hidden
-      }
-    };
 
     const dataDisposable = term.onData((input) => {
       harborWs.sendPtyInput(session.id, input);
@@ -105,50 +118,60 @@ export function TerminalPane({
     });
 
     const ro = new ResizeObserver(() => {
-      requestAnimationFrame(sendSize);
+      if (!visibleRef.current) return;
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current);
+      }
+      resizeTimerRef.current = window.setTimeout(() => {
+        resizeTimerRef.current = null;
+        fitAndResize(false);
+      }, 100);
     });
     ro.observe(el);
 
-    // Trigger initial fit shortly after mount
-    const initTimer = window.setTimeout(sendSize, 40);
-
     return () => {
-      window.clearTimeout(initTimer);
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current);
+        resizeTimerRef.current = null;
+      }
+      releaseWebgl(session.id);
       ro.disconnect();
       unsubscribe();
       dataDisposable.dispose();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
+      lastSentSizeRef.current = null;
     };
-  }, [session.id]);
+  }, [session.id, fitAndResize]);
 
-  // Refit and focus whenever tab becomes visible or focused
+  // Manage WebGL lease, fit/refresh, and focus when visibility or focus changes
   useEffect(() => {
-    if (!visible) return;
-    const timer = window.setTimeout(() => {
-      const el = containerRef.current;
-      const fit = fitRef.current;
-      const term = termRef.current;
-      if (el && fit && term && el.offsetWidth > 0 && el.offsetHeight > 0) {
-        try {
-          fit.fit();
-          harborWs.sendPtyResize(session.id, term.cols, term.rows);
-        } catch {
-          // ignore
-        }
-        if (focused) {
-          term.focus();
-        }
+    if (!visible) {
+      markWebglHidden(session.id);
+      return;
+    }
+
+    if (termRef.current) {
+      acquireWebgl(session.id, termRef.current);
+    }
+
+    const rafId = window.requestAnimationFrame(() => {
+      fitAndResize(true);
+      if (focused) {
+        termRef.current?.focus();
       }
-    }, 20);
-    return () => window.clearTimeout(timer);
-  }, [visible, focused, session.id]);
+    });
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [visible, focused, session.id, fitAndResize]);
 
   return (
     <div
-      className={`terminal-pane-wrap ${focused ? "focused" : ""}`}
-      style={{ display: visible ? "flex" : "none" }}
+      className={`terminal-pane-wrap ${focused ? "focused" : ""} ${splitRole ? `split-${splitRole}` : ""}`}
+      style={{ display: visible ? "flex" : "none", order: order ?? 0 }}
       onMouseDown={onFocus}
     >
       <div className="terminal-pane-meta">
@@ -182,11 +205,19 @@ export function TerminalPane({
             Process exited{session.exit_code !== null ? ` (code ${session.exit_code})` : ""}.
           </span>
           <div style={{ display: "flex", gap: 6 }}>
-            <button className="btn-primary" style={{ padding: "3px 8px", fontSize: 11.5 }} onClick={() => onRestart(session)}>
+            <button
+              className="btn-primary"
+              style={{ padding: "3px 8px", fontSize: 11.5 }}
+              onClick={() => onRestart(session)}
+            >
               <RotateCcw size={12} />
               Restart
             </button>
-            <button className="btn-ghost" style={{ padding: "3px 8px", fontSize: 11.5 }} onClick={() => onKill(session.id)}>
+            <button
+              className="btn-ghost"
+              style={{ padding: "3px 8px", fontSize: 11.5 }}
+              onClick={() => onKill(session.id)}
+            >
               <Trash2 size={12} />
               Dismiss
             </button>

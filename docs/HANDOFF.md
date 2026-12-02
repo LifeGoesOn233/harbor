@@ -13,12 +13,12 @@
 | **常驻 Rust 后端** | `crates/harbor-daemon/` | Axum + Tokio + SQLite (`rusqlite`) + `portable-pty` 真实 POSIX PTY 托管、2 MiB 滚动回放缓冲、多客户端广播、3s 空闲状态看门狗、Bracketed Paste 注入 (`POST /api/sessions/{id}/paste`)、多路复用 Text+Binary `/ws`、运行时清单 `daemon.json` |
 | **CLI 客户端** | `crates/harbor-cli/` | `harbor status`、`harbor projects ls/add/rm`、`harbor sessions ls/new/kill` |
 | **四段式 Web 工作台** | `apps/web/` | React 19 + TS + Vite + Vanilla CSS 石墨/海青色设计系统；左栏项目与实时会话状态灯、主舞台 `@xterm/xterm`（WebGL + Canvas/DOM 回退）单屏/左右分屏与子仓 `cwd` 选择、可折叠预览窗（`highlight.js` 高亮 + 点击/Shift 点击行选 `To TUI` Bracketed Paste + 多仓 Unified Diff 含 Unstaged/Staged 切换）、右栏 Local/Remote 环境切换 + 实时文件树 + 多仓 Git Changes + `.harbor.toml` 命令/端口面板 |
-| **Tauri v2 桌面壳** | `apps/desktop/` | 极薄 macOS / Linux 桌面壳，启动时自动探测并 detached 拉起 `harbor-daemon` |
-| **架构与协议文档** | `docs/` | `docs/architecture.md`（完整产品与架构设计）、`docs/protocol.md`（HTTP/WS 协议规范）、`docs/adr/0001-daemon-ui-decoupling.md` |
+| **Electron 桌面壳** | `apps/desktop/` | 极薄 macOS / Linux Electron 壳，启动时自动探测并 detached 拉起 `harbor-daemon` |
+| **架构与协议文档** | `docs/` | `docs/architecture.md`（完整产品与架构设计）、`docs/protocol.md`（HTTP/WS 协议规范）、`docs/adr/0001-daemon-ui-decoupling.md`、`docs/adr/0002-electron-desktop-shell.md` |
 
 ### 已通过的验证
-- `cargo test`：33 / 33 通过（含 `harbor-core` 真实多仓 Git / Bare Worktree 探测测试与 `harbor-protocol` 全部 `ts-rs` 导出测试）
-- `cargo check --workspace`：全 5 个 crate（含 `harbor-desktop`）0 error、0 warning
+- `cargo test`：35 / 35 通过（含 `harbor-core` 真实多仓 Git / Bare Worktree 探测与限长读取测试、`harbor-protocol` 全部 `ts-rs` 导出测试）
+- `cargo clippy --workspace --all-targets -- -D warnings`：全 4 个 crate 0 error、0 warning
 - `pnpm --filter @harbor/web typecheck && pnpm --filter @harbor/web build`：0 error
 - 端到端实测：已验证 `harbor-daemon` + `harbor-cli` + 真实 POSIX PTY + Binary WS 回放/resize/实时输入输出 + Bracketed Paste
 
@@ -45,8 +45,6 @@ git push -u origin main
 ### 环境前置要求
 - **Rust**：1.88+（使用 Rust Edition 2024）
 - **Node.js**：22+ 与 **pnpm**（`corepack enable` 或 `npm i -g pnpm`）
-- **Linux 跑 Tauri 桌面端额外依赖**（macOS 只需 Xcode Command Line Tools）：
-  `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf pkg-config libssl-dev`
 
 ### 启动方式
 
@@ -61,8 +59,8 @@ cargo run -p harbor-daemon
 pnpm --filter @harbor/web dev
 # 打开终端输出的地址（默认 http://localhost:5173）
 
-# 3. 终端 2（方式 B）：原生 Tauri v2 桌面端
-pnpm --filter @harbor/desktop tauri dev
+# 3. 终端 2（方式 B）：原生 Electron 桌面端
+pnpm --filter @harbor/desktop dev
 ```
 
 也可用 `just`（见根目录 `justfile`）：
@@ -100,4 +98,4 @@ pnpm --filter @harbor/desktop tauri dev
 3. **三层 TUI Agent 状态机与通知**
    - 实现 `POST /api/hooks/agent`，在 `PtyManager` 启动受管会话时自动注入 `HARBOR_SESSION_ID` 与 `HARBOR_HOOK_URL`，为 Claude Code / Codex / Agy CLI 提供 Hook 配置模板；
    - 在 PTY 输出读线程中增加 `vte` 旁路解析（捕获窗口标题、OSC 9 / 777 通知与 OSC 7501 状态协议）；
-   - 接入 Tauri 桌面系统通知（Agent 进入 `waiting_approval` 或 `done` 时提醒）。
+   - 接入 Electron 桌面系统通知（Agent 进入 `waiting_approval` 或 `done` 时提醒）。

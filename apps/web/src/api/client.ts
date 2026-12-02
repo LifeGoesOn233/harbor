@@ -15,18 +15,22 @@ import type {
   WsServerEvent,
 } from "../generated";
 
+interface HarborDesktopBridge {
+  runtime?: string;
+  daemonUrl?: string;
+}
+
 function resolveDaemonBase(): string {
   const envUrl = import.meta.env.VITE_HARBOR_DAEMON_URL as string | undefined;
   if (envUrl && envUrl.trim().length > 0) {
     return envUrl.replace(/\/$/, "");
   }
-  const isTauri =
-    typeof window !== "undefined" &&
-    (window.location.protocol === "tauri:" ||
-      window.location.hostname === "tauri.localhost" ||
-      window.location.protocol === "file:");
-  if (isTauri) {
-    return "http://127.0.0.1:4747";
+  if (typeof window !== "undefined") {
+    const bridge = (window as Window & { __HARBOR_DESKTOP__?: HarborDesktopBridge })
+      .__HARBOR_DESKTOP__;
+    if (window.location.protocol === "file:") {
+      return (bridge?.daemonUrl || "http://127.0.0.1:4747").replace(/\/$/, "");
+    }
   }
   // Same-origin relative path lets Vite's /api & /ws proxy work over localhost, SSH tunnels, and remote previews
   return "";

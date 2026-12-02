@@ -33,7 +33,7 @@ impl ManifestGuard {
             started_at: Utc::now().to_rfc3339(),
         };
         let content = serde_json::to_string_pretty(&manifest)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            .map_err(std::io::Error::other)?;
         fs::write(&path, content)?;
         Ok(Self { path })
     }

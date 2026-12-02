@@ -12,7 +12,7 @@
 ### 1.2 六条核心原则
 1. **Agent-First（主角反转）**：TUI Agent 终端永远占据中心主舞台；文件树、代码预览、多仓 Diff 审阅围绕 Agent 形成反馈闭环，而非把 Agent 塞进编辑器的角落。
 2. **Layout-Agnostic（零约束项目目录）**：一个 Project 本质上就是磁盘上的任意根目录，不强制目录结构——普通单仓、多仓目录、Bare Repo Pool Worktree 组合目录、甚至非 Git 目录全部开箱即用。
-3. **Daemon 与 UI 彻底解耦**：后台常驻独立的 Rust Daemon（`harbor-daemon`）持有所有 PTY 进程与状态；前端（Tauri v2 + React/TS）只是薄客户端。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
+3. **Daemon 与 UI 彻底解耦**：后台常驻独立的 Rust Daemon（`harbor-daemon`）持有所有 PTY 进程与状态；前端（Electron + React/TS）只是薄客户端。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
 4. **Remote 渐进式零侵入**：远程默认走纯标准 **SSH + SFTP**（直接复用 `~/.ssh/config` 与 SSH Agent），**远端无需安装任何 Daemon**，优先满足远端文件查看、日志排查、部署运行与端口转发；架构上为未来可选 Remote Daemon 预留平滑扩展口。
 5. **统一驱动抽象**：本地文件系统与远端 SFTP 共享同一套 `WorkspaceFs` Trait，本地文件与远端文件复用完全一致的文件树与预览窗口。
 6. **Review-to-Agent 闭环**：在代码预览、多仓 Diff 或远端日志中选定内容或写下行级批注，一键通过终端 **Bracketed Paste** 注入指定 TUI Agent，避免手工复制粘贴。
@@ -172,11 +172,11 @@ cmd = "cargo test"
 ```mermaid
 flowchart TB
     subgraph Client["前端展示层 (apps/web + apps/desktop)"]
-        Tauri["Tauri v2 薄桌面壳 (macOS / Linux)"]
+        Desktop["Electron 薄桌面壳 (macOS / Linux, 零 Node 原生插件)"]
         React["React 19 + TypeScript + Vite SPA"]
-        TermUI["终端视图 (xterm.js WebGL / Canvas 回退)"]
+        TermUI["终端视图 (xterm.js WebGL / 后续可评估 ghostty-web)"]
         PreviewUI["预览与审阅 (highlight.js / CodeMirror 6 + Diff)"]
-        Tauri --> React
+        Desktop --> React
         React --> TermUI
         React --> PreviewUI
     end
@@ -225,7 +225,7 @@ flowchart TB
 ### 4.2 关键技术子系统设计
 
 #### A. 独立常驻 Daemon 与 PTY 保活
-- Tauri 启动时检查本地 `harbor-daemon` 是否已在运行（通过 `daemon.json` 与 `/api/health` 健康检查）；若未运行则以 detached 子进程方式拉起。
+- 桌面端启动时检查本地 `harbor-daemon` 是否已在运行（通过 `daemon.json` 与 `/api/health` 健康检查）；若未运行则以 detached 子进程方式拉起。
 - `PtyManager` 为每个会话维护独立的 POSIX PTY（`portable-pty`）+ 内存滚动回放缓冲（当前为 2 MiB 原始 VT 输出）。
 - 客户端关闭重连或浏览器刷新时，订阅指定 `session_id` 的 Binary WebSocket 即可瞬间回放缓冲区并无缝接管交互。
 - **二进制 WebSocket 帧约定**：详见 [protocol.md](protocol.md)（`0x01` PtyOutput、`0x02` PtyInput、`0x03` PtyResize；控制与状态事件走 Text JSON 帧）。
@@ -259,9 +259,9 @@ flowchart TB
 | **零侵入 SSH/SFTP** | `russh` + `russh-sftp` + `ssh2-config` | 纯安全 Rust、零 C 依赖、原生支持多路复用与端口转发 |
 | **本地存储与搜索** | `rusqlite` + `toml` +（Phase 3 引入 `notify` / `grep-searcher`） | 本地优先、零外部数据库依赖、ripgrep 级搜索速度 |
 | **跨语言类型桥** | `ts-rs` | Rust `#[derive(TS)]` 自动生成 TS 类型，前后端零漂移 |
-| **桌面壳** | Tauri v2 | macOS/Linux 轻量化原生桌面壳，安装包小、低内存 |
+| **桌面壳** | 极薄 Electron（Chromium + V8） | 跨 Linux/macOS 一致 GPU 渲染，零 `node-pty` 原生插件，规避 Linux WebKitGTK 渲染短板 |
 | **前端框架** | React 19 + TypeScript + Vite + Vanilla CSS 设计系统 | 迭代速度最快、零冗余 CSS 依赖、AI 辅助编码准确率高 |
-| **前端终端渲染** | `@xterm/xterm`（WebGL 优先 + Canvas/DOM 自动回退；远期可评估 `libghostty-vt` WASM） | 兼顾 macOS WKWebView 与 Linux WebKitGTK 兼容性 |
+| **前端终端渲染** | `@xterm/xterm`（WebGL 优先 + LRU 上下文池；后续可评估 `ghostty-web` WASM） | Chromium 下满血 GPU 加速，兼顾平滑迁移路径 |
 | **代码与 Diff 预览** | `highlight.js` + 统一 Diff 视图（后续可升级 CodeMirror 6 / Monaco + `@pierre/diffs`） | 启动快、体积小、平滑演进到行级 Diff 批注 |
 
 ---
@@ -288,7 +288,7 @@ harbor/
 └── apps/
     ├── web/                      # React + TypeScript 前端 (可独立在浏览器运行/调试)
     │   └── src/generated/        # ts-rs 自动生成的类型文件 (禁止手改)
-    └── desktop/                  # 极薄 Tauri v2 壳子 (打包 apps/web + 自动拉起 daemon)
+    └── desktop/                  # 极薄 Electron 壳子 (加载 apps/web + 自动拉起 daemon)
 ```
 
 ---
@@ -299,7 +299,7 @@ harbor/
 
 ### Phase 0：工程底座搭建（已完成）
 - 初始化 Cargo + pnpm Monorepo、`justfile`、CI、`harbor-protocol` 与 `ts-rs` 自动生成前端类型的流水线；
-- 跑通 `harbor-daemon` 启停 + Tauri v2 窗口连接 + 健康检查。
+- 跑通 `harbor-daemon` 启停 + 桌面窗口连接 + 健康检查（Phase 1.5 起桌面壳收敛为极薄 Electron，见 [ADR 0002](adr/0002-electron-desktop-shell.md)）。
 
 ### Phase 1（V0.1）：本地自举 MVP（已完成）
 - **后端**：Project 注册与单/多仓/Bare Worktree 自动探测、POSIX PTY 托管与 2 MiB 回放保活、Binary WS 终端流、Bracketed Paste 注入接口、本地 `WorkspaceFs` 文件树与读取、并发多仓 Git Status & Diff 接口；

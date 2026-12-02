@@ -5,13 +5,6 @@ members = [
     "crates/harbor-core",
     "crates/harbor-daemon",
     "crates/harbor-cli",
-    "apps/desktop/src-tauri",
-]
-default-members = [
-    "crates/harbor-protocol",
-    "crates/harbor-core",
-    "crates/harbor-daemon",
-    "crates/harbor-cli",
 ]
 
 [workspace.package]

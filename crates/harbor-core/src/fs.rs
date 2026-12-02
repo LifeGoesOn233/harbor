@@ -2,6 +2,7 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 
 use harbor_protocol::{FsEntry, FsListResponse, FsReadResponse};
+use tokio::io::AsyncReadExt;
 
 use crate::{CoreError, CoreResult};
 
@@ -104,7 +105,11 @@ impl WorkspaceFs for LocalWorkspaceFs {
         }
 
         let total_size = meta.len();
-        let bytes = tokio::fs::read(&target).await?;
+        let file = tokio::fs::File::open(&target).await?;
+        let mut bytes = Vec::new();
+        file.take((MAX_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
         let truncated = bytes.len() > MAX_PREVIEW_BYTES;
         let slice = if truncated {
             &bytes[..MAX_PREVIEW_BYTES]
@@ -161,5 +166,21 @@ mod tests {
 
         // Path traversal must be rejected
         assert!(fs_driver.read_file("../etc/passwd").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn truncates_large_files_at_preview_limit() {
+        let dir = tempdir().unwrap();
+        let payload = "a".repeat(MAX_PREVIEW_BYTES + 128);
+        tokio::fs::write(dir.path().join("big.txt"), &payload)
+            .await
+            .unwrap();
+
+        let fs_driver = LocalWorkspaceFs::new(dir.path().to_path_buf());
+        let file = fs_driver.read_file("big.txt").await.unwrap();
+        assert!(file.truncated);
+        assert!(!file.is_binary);
+        assert_eq!(file.size as usize, payload.len());
+        assert_eq!(file.content.len(), MAX_PREVIEW_BYTES);
     }
 }

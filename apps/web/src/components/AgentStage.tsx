@@ -1,5 +1,5 @@
 import { Columns2, Plus, Square, Terminal, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AgentPreset, Project, SessionSummary } from "../generated";
 import { TerminalPane } from "./TerminalPane";
 
@@ -9,11 +9,13 @@ interface AgentStageProps {
   activeSessionId: string | null;
   secondarySessionId: string | null;
   focusedSessionId: string | null;
+  splitMode: boolean;
   presets: AgentPreset[];
   spawnError: string | null;
   onSelectSession: (id: string) => void;
   onSelectSecondary: (id: string | null) => void;
   onFocusSession: (id: string) => void;
+  onToggleSplit: () => void;
   onKillSession: (id: string) => void;
   onLaunchPreset: (preset: AgentPreset, cwdRel?: string) => void;
   onRestartSession: (session: SessionSummary) => void;
@@ -38,17 +40,23 @@ export function AgentStage({
   activeSessionId,
   secondarySessionId,
   focusedSessionId,
+  splitMode,
   presets,
   spawnError,
   onSelectSession,
   onSelectSecondary,
   onFocusSession,
+  onToggleSplit,
   onKillSession,
   onLaunchPreset,
   onRestartSession,
 }: AgentStageProps) {
-  const [splitMode, setSplitMode] = useState(false);
   const [selectedCwdRel, setSelectedCwdRel] = useState<string>(".");
+  const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setSelectedCwdRel(".");
+  }, [project?.id]);
 
   const projectSessions = project
     ? sessions.filter((s) => s.project_id === project.id)
@@ -64,14 +72,29 @@ export function AgentStage({
       null)
     : null;
 
-  const toggleSplit = () => {
-    const next = !splitMode;
-    setSplitMode(next);
-    if (next && !secondarySessionId) {
-      const other = projectSessions.find((s) => s.id !== primaryId);
-      if (other) onSelectSecondary(other.id);
-    }
-  };
+  useEffect(() => {
+    setMountedSessionIds((prev) => {
+      const aliveIds = new Set(sessions.map((s) => s.id));
+      const next = prev.filter((id) => aliveIds.has(id));
+      let changed = next.length !== prev.length;
+
+      if (primaryId && aliveIds.has(primaryId) && !next.includes(primaryId)) {
+        next.push(primaryId);
+        changed = true;
+      }
+      if (secondaryId && aliveIds.has(secondaryId) && !next.includes(secondaryId)) {
+        next.push(secondaryId);
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [primaryId, secondaryId, sessions]);
+
+  const pooledSessions = sessions.filter(
+    (s) => s.id === primaryId || s.id === secondaryId || mountedSessionIds.includes(s.id),
+  );
+
+  const showTerminals = Boolean(project && projectSessions.length > 0);
 
   return (
     <main className="pane pane-agent" aria-label="Agent TUI Stage">
@@ -149,7 +172,7 @@ export function AgentStage({
 
             <button
               className={`icon-btn ${splitMode ? "active" : ""}`}
-              onClick={toggleSplit}
+              onClick={onToggleSplit}
               title="Toggle Split TUI View (2 agents side by side)"
             >
               {splitMode ? <Columns2 size={13} /> : <Square size={13} />}
@@ -164,59 +187,73 @@ export function AgentStage({
         </div>
       )}
 
-      {!project ? (
-        <div className="empty-state">
-          <Terminal size={28} />
-          <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-            Agent TUI Primary Stage
+      <div className="agent-stage-body">
+        {!project ? (
+          <div className="empty-state">
+            <Terminal size={28} />
+            <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
+              Agent TUI Primary Stage
+            </div>
+            <div style={{ maxWidth: 400, fontSize: 12 }}>
+              Register any local folder (single repo, multi-repo bare worktree folder, or plain
+              directory) in the left sidebar to launch Claude Code, Codex CLI, Agy CLI, or POSIX
+              Shell sessions.
+            </div>
           </div>
-          <div style={{ maxWidth: 400, fontSize: 12 }}>
-            Register any local folder (single repo, multi-repo bare worktree folder, or plain
-            directory) in the left sidebar to launch Claude Code, Codex CLI, Agy CLI, or POSIX Shell
-            sessions.
+        ) : projectSessions.length === 0 ? (
+          <div className="empty-state">
+            <Terminal size={26} color="var(--accent)" />
+            <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
+              {project.name} — Launch a Live TUI Session
+            </div>
+            <div style={{ fontSize: 12, maxWidth: 440 }}>
+              Every TUI runs in a real POSIX PTY owned by <code>harbor-daemon</code>. Closing or
+              reloading Harbor never interrupts running agents.
+            </div>
+            <div
+              style={{
+                display: "flex",
+                gap: 8,
+                flexWrap: "wrap",
+                justifyContent: "center",
+                marginTop: 6,
+              }}
+            >
+              {presets.map((preset) => (
+                <button
+                  key={preset.id}
+                  className="btn-primary"
+                  onClick={() => onLaunchPreset(preset, selectedCwdRel)}
+                >
+                  <Terminal size={13} />
+                  {preset.name}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
-      ) : projectSessions.length === 0 ? (
-        <div className="empty-state">
-          <Terminal size={26} color="var(--accent)" />
-          <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-            {project.name} — Launch a Live TUI Session
-          </div>
-          <div style={{ fontSize: 12, maxWidth: 440 }}>
-            Every TUI runs in a real POSIX PTY owned by <code>harbor-daemon</code>. Closing or
-            reloading Harbor never interrupts running agents.
-          </div>
-          <div
-            style={{
-              display: "flex",
-              gap: 8,
-              flexWrap: "wrap",
-              justifyContent: "center",
-              marginTop: 6,
-            }}
-          >
-            {presets.map((preset) => (
-              <button
-                key={preset.id}
-                className="btn-primary"
-                onClick={() => onLaunchPreset(preset, selectedCwdRel)}
-              >
-                <Terminal size={13} />
-                {preset.name}
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div className={`terminal-grid ${splitMode && secondaryId ? "split" : ""}`}>
-          {projectSessions.map((s) => {
-            const visible = s.id === primaryId || s.id === secondaryId;
+        ) : null}
+
+        <div
+          className={`terminal-grid ${splitMode && secondaryId ? "split" : ""}`}
+          style={{ display: showTerminals ? "flex" : "none" }}
+        >
+          {pooledSessions.map((s) => {
+            const isPrimary = Boolean(project) && s.id === primaryId;
+            const isSecondary = Boolean(project) && s.id === secondaryId;
+            const visible = isPrimary || isSecondary;
+            const order = isPrimary ? 0 : isSecondary ? 1 : 2;
+            const splitRole =
+              splitMode && secondaryId ? (isPrimary ? "left" : isSecondary ? "right" : null) : null;
             return (
               <TerminalPane
                 key={s.id}
                 session={s}
                 visible={visible}
-                focused={focusedSessionId === s.id || (!focusedSessionId && s.id === primaryId)}
+                order={order}
+                splitRole={splitRole}
+                focused={
+                  visible && (focusedSessionId === s.id || (!focusedSessionId && isPrimary))
+                }
                 onFocus={() => onFocusSession(s.id)}
                 onRestart={onRestartSession}
                 onKill={onKillSession}
@@ -224,7 +261,7 @@ export function AgentStage({
             );
           })}
         </div>
-      )}
+      </div>
     </main>
   );
 }

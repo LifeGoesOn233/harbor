@@ -16,17 +16,18 @@ daemon:
 web:
     pnpm --filter @harbor/web dev
 
-# Run the Tauri v2 desktop app in dev mode
+# Run the Electron desktop app in dev mode
 desktop:
-    pnpm --filter @harbor/desktop tauri dev
+    pnpm --filter @harbor/desktop dev
 
 # Run all Rust checks, tests, typegen, and frontend typecheck + build
 check:
     cargo test
+    cargo clippy --workspace --all-targets -- -D warnings
     just typegen
     pnpm --filter @harbor/web typecheck
     pnpm --filter @harbor/web build
+    node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs
 
-# Check the full workspace including the Tauri desktop crate
+# Alias for full workspace verification
 check-all: check
-    cargo check --workspace

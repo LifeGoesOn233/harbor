@@ -11,11 +11,24 @@ import {
   Send,
   Server,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { harborApi } from "../api/client";
-import type { FsEntry, GitFileStatusKind, Project, RepoGitStatus } from "../generated";
+import type {
+  CommandSpec,
+  FsEntry,
+  GitFileStatusKind,
+  Project,
+  RepoGitStatus,
+} from "../generated";
 
 type RightTab = "files" | "git" | "run";
+
+interface ExplorerCacheEntry {
+  dirMap: Record<string, FsEntry[]>;
+  expanded: Record<string, boolean>;
+  gitRepos: RepoGitStatus[];
+  hasLoadedGit: boolean;
+}
 
 interface RightSidebarProps {
   project: Project | null;
@@ -26,6 +39,7 @@ interface RightSidebarProps {
   onSelectFile: (relPath: string) => void;
   onSelectDiff: (repoRelPath: string, filePath?: string, staged?: boolean) => void;
   onQuickPasteRef: (relPath: string) => void;
+  onRunLocalCommand: (cmd: CommandSpec) => void;
 }
 
 function statusLetter(kind: GitFileStatusKind): { char: string; cls: string } {
@@ -54,6 +68,7 @@ export function RightSidebar({
   onSelectFile,
   onSelectDiff,
   onQuickPasteRef,
+  onRunLocalCommand,
 }: RightSidebarProps) {
   const [tab, setTab] = useState<RightTab>("files");
   const [dirMap, setDirMap] = useState<Record<string, FsEntry[]>>({});
@@ -65,52 +80,131 @@ export function RightSidebar({
   const [gitLoading, setGitLoading] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
 
+  const cacheRef = useRef<Record<string, ExplorerCacheEntry>>({});
+  const projectId = project?.id ?? null;
+
+  const activeProjectIdRef = useRef<string | null>(projectId);
+  activeProjectIdRef.current = projectId;
+
+  const ensureCacheEntry = useCallback((pid: string): ExplorerCacheEntry => {
+    let entry = cacheRef.current[pid];
+    if (!entry) {
+      entry = {
+        dirMap: {},
+        expanded: {},
+        gitRepos: [],
+        hasLoadedGit: false,
+      };
+      cacheRef.current[pid] = entry;
+    }
+    return entry;
+  }, []);
+
   const loadDir = useCallback(
-    async (relPath: string) => {
-      if (!project || selectedEnv !== "local") return;
+    async (relPath: string, options?: { silent?: boolean }) => {
+      if (!projectId || selectedEnv !== "local") return;
+      const targetProjectId = projectId;
       try {
-        if (relPath === "") setLoadingRoot(true);
+        if (relPath === "" && !options?.silent) setLoadingRoot(true);
         setFsError(null);
-        const res = await harborApi.listFiles(project.id, relPath);
-        setDirMap((prev) => ({ ...prev, [relPath]: res.entries }));
+        const res = await harborApi.listFiles(targetProjectId, relPath);
+        const cached = ensureCacheEntry(targetProjectId);
+        cached.dirMap = { ...cached.dirMap, [relPath]: res.entries };
+        if (activeProjectIdRef.current === targetProjectId) {
+          setDirMap((prev) => ({ ...prev, [relPath]: res.entries }));
+        }
       } catch (err) {
-        setFsError(err instanceof Error ? err.message : String(err));
+        if (activeProjectIdRef.current === targetProjectId) {
+          setFsError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        if (relPath === "") setLoadingRoot(false);
+        if (relPath === "" && activeProjectIdRef.current === targetProjectId) {
+          setLoadingRoot(false);
+        }
       }
     },
-    [project, selectedEnv],
+    [projectId, selectedEnv, ensureCacheEntry],
   );
 
-  const loadGitStatus = useCallback(async () => {
-    if (!project || selectedEnv !== "local") return;
-    try {
-      setGitLoading(true);
-      setGitError(null);
-      const res = await harborApi.getGitStatus(project.id);
-      setGitRepos(res.repos);
-    } catch (err) {
-      setGitError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setGitLoading(false);
-    }
-  }, [project, selectedEnv]);
+  const loadGitStatus = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (!projectId || selectedEnv !== "local") return;
+      const targetProjectId = projectId;
+      try {
+        if (!options?.silent) setGitLoading(true);
+        setGitError(null);
+        const res = await harborApi.getGitStatus(targetProjectId);
+        const cached = ensureCacheEntry(targetProjectId);
+        cached.gitRepos = res.repos;
+        cached.hasLoadedGit = true;
+        if (activeProjectIdRef.current === targetProjectId) {
+          setGitRepos(res.repos);
+        }
+      } catch (err) {
+        if (activeProjectIdRef.current === targetProjectId) {
+          setGitError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (activeProjectIdRef.current === targetProjectId) {
+          setGitLoading(false);
+        }
+      }
+    },
+    [projectId, selectedEnv, ensureCacheEntry],
+  );
 
   useEffect(() => {
-    setDirMap({});
-    setExpanded({});
-    setGitRepos([]);
-    if (project && selectedEnv === "local") {
-      void loadDir("");
-      void loadGitStatus();
+    setFsError(null);
+    setGitError(null);
+    setLoadingRoot(false);
+
+    if (projectId && selectedEnv === "local") {
+      const cached = cacheRef.current[projectId];
+      if (cached) {
+        setDirMap(cached.dirMap);
+        setExpanded(cached.expanded);
+        setGitRepos(cached.gitRepos);
+        const hasRoot = Array.isArray(cached.dirMap[""]);
+        void loadDir("", { silent: hasRoot });
+        if (tab === "git" || !cached.hasLoadedGit) {
+          void loadGitStatus({ silent: cached.hasLoadedGit });
+        }
+      } else {
+        setDirMap({});
+        setExpanded({});
+        setGitRepos([]);
+        void loadDir("");
+        void loadGitStatus();
+      }
+    } else {
+      setDirMap({});
+      setExpanded({});
+      setGitRepos([]);
     }
-  }, [project, selectedEnv, loadDir, loadGitStatus]);
+    // Intentionally omit `tab` so switching tabs doesn't reset tree state; git tab triggers loadGitStatus directly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, selectedEnv, loadDir, loadGitStatus]);
 
   const toggleDir = (relPath: string) => {
     const next = !expanded[relPath];
-    setExpanded((prev) => ({ ...prev, [relPath]: next }));
+    setExpanded((prev) => {
+      const updated = { ...prev, [relPath]: next };
+      if (projectId) {
+        const cached = ensureCacheEntry(projectId);
+        cached.expanded = updated;
+      }
+      return updated;
+    });
     if (next && !dirMap[relPath]) {
       void loadDir(relPath);
+    }
+  };
+
+  const refreshFiles = () => {
+    const expandedDirs = Object.keys(expanded).filter((k) => expanded[k]);
+    void loadDir("", { silent: Array.isArray(dirMap[""]) });
+    for (const dir of expandedDirs) {
+      void loadDir(dir, { silent: true });
     }
   };
 
@@ -175,8 +269,8 @@ export function RightSidebar({
           <button
             className="icon-btn"
             onClick={() => {
-              if (tab === "git") void loadGitStatus();
-              else void loadDir("");
+              if (tab === "git") void loadGitStatus({ silent: gitRepos.length > 0 });
+              else refreshFiles();
             }}
             title="Refresh"
           >
@@ -216,7 +310,7 @@ export function RightSidebar({
               className={`seg-tab ${tab === "git" ? "active" : ""}`}
               onClick={() => {
                 setTab("git");
-                void loadGitStatus();
+                void loadGitStatus({ silent: gitRepos.length > 0 });
               }}
             >
               Git {totalGitChanges > 0 ? `(${totalGitChanges})` : `(${project.repos.length})`}
@@ -248,7 +342,7 @@ export function RightSidebar({
                   </div>
                 ) : fsError ? (
                   <div className="error-banner">{fsError}</div>
-                ) : loadingRoot ? (
+                ) : loadingRoot && !dirMap[""] ? (
                   <div style={{ padding: 10, color: "var(--text-muted)" }}>Scanning directory…</div>
                 ) : (
                   renderTree("", 0)
@@ -400,13 +494,20 @@ export function RightSidebar({
                       </div>
                     ) : (
                       project.commands.map((c) => (
-                        <div key={c.name} className="repo-card">
+                        <button
+                          type="button"
+                          key={c.name}
+                          className="repo-card"
+                          style={{ width: "100%", textAlign: "left", cursor: "pointer" }}
+                          onClick={() => onRunLocalCommand(c)}
+                          title={`Run "${c.cmd}" in a new PTY session`}
+                        >
                           <div className="project-row">
                             <span style={{ fontWeight: 500 }}>{c.name}</span>
                             <Play size={12} color="var(--accent)" />
                           </div>
                           <div className="project-path">{c.cmd}</div>
-                        </div>
+                        </button>
                       ))
                     )}
                   </>

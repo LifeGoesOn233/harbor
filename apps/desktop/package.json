@@ -3,9 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "tauri": "tauri"
+    "dev": "node electron/dev.mjs",
+    "start": "electron electron/main.mjs"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.10.0"
+    "electron": "^45.5.0"
   }
 }

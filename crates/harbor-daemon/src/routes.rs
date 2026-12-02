@@ -26,6 +26,9 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+const PTY_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(4);
+const PTY_MAX_FRAME_BYTES: usize = 64 * 1024;
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -324,29 +327,57 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                                 if let Some((snapshot, mut live_rx)) = state.pty.subscribe(uuid) {
                                     let sub_tx = out_tx.clone();
                                     let handle = tokio::spawn(async move {
-                                        if !snapshot.is_empty() {
-                                            let frame = encode_pty_output_frame(uuid, &snapshot);
+                                        for slice in snapshot.chunks(PTY_MAX_FRAME_BYTES) {
+                                            let frame = encode_pty_output_frame(uuid, slice);
                                             if sub_tx.send(Message::Binary(frame)).await.is_err() {
                                                 return;
                                             }
                                         }
+                                        let mut pending = BytesMut::with_capacity(8192);
                                         loop {
-                                            match live_rx.recv().await {
-                                                Ok(chunk) => {
-                                                    let frame =
-                                                        encode_pty_output_frame(uuid, &chunk);
-                                                    if sub_tx
-                                                        .send(Message::Binary(frame))
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        break;
-                                                    }
-                                                }
+                                            let first = match live_rx.recv().await {
+                                                Ok(chunk) => chunk,
                                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                                     continue;
                                                 }
                                                 Err(_) => break,
+                                            };
+                                            pending.clear();
+                                            pending.extend_from_slice(&first);
+
+                                            if pending.len() < PTY_MAX_FRAME_BYTES {
+                                                let timer = tokio::time::sleep(PTY_COALESCE_WINDOW);
+                                                tokio::pin!(timer);
+                                                loop {
+                                                    tokio::select! {
+                                                        _ = &mut timer => break,
+                                                        res = live_rx.recv() => {
+                                                            match res {
+                                                                Ok(chunk) => {
+                                                                    pending.extend_from_slice(&chunk);
+                                                                    if pending.len() >= PTY_MAX_FRAME_BYTES {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                                                    continue;
+                                                                }
+                                                                Err(_) => break,
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            for slice in pending.chunks(PTY_MAX_FRAME_BYTES) {
+                                                let frame = encode_pty_output_frame(uuid, slice);
+                                                if sub_tx
+                                                    .send(Message::Binary(frame))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
                                             }
                                         }
                                     });

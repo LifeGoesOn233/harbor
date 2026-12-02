@@ -1,6 +1,6 @@
-# ADR 0001: Decouple `harbor-daemon` (Rust) from `harbor-ui` (Tauri v2 + React/TS)
+# ADR 0001: Decouple `harbor-daemon` (Rust) from `harbor-ui` (Desktop Shell + React/TS)
 
-- **Status**: Accepted
+- **Status**: Accepted (desktop shell updated from Tauri v2 to Electron in [ADR 0002](0002-electron-desktop-shell.md))
 - **Date**: 2026-12-01
 
 ## Context

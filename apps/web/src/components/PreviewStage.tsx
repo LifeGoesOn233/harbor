@@ -1,6 +1,6 @@
 import hljs from "highlight.js";
 import { Check, Copy, FileCode2, GitCompareArrows, Send, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FsReadResponse, GitDiffResponse } from "../generated";
 
 export type PreviewTarget =
@@ -120,6 +120,11 @@ export function PreviewStage({
   const [sent, setSent] = useState(false);
   const [selStart, setSelStart] = useState<number | null>(null);
   const [selEnd, setSelEnd] = useState<number | null>(null);
+
+  useEffect(() => {
+    setSelStart(null);
+    setSelEnd(null);
+  }, [target]);
 
   const highlightedFileLines = useMemo(() => {
     if (!target || target.kind !== "file" || target.data.is_binary) return [];
