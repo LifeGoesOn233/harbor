@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
+import { startFakeSsh, type FakeSshInstance } from "./helpers/fakeSsh";
 import {
   createTempFixtures,
+  ensureProjectRegistered,
   findFreePort,
   gotoHarbor,
   launchSessionAndWait,
@@ -12,7 +14,6 @@ import {
   typeInActiveTerminal,
   waitForTerminalText,
 } from "./helpers/harborEnv";
-import { startFakeSsh, type FakeSshInstance } from "./helpers/fakeSsh";
 
 let fakeSsh: FakeSshInstance;
 let fixtures: TempFixtures;
@@ -21,8 +22,8 @@ let vite: RunningVite;
 let localForwardPort: number;
 
 test.beforeAll(async () => {
-  localForwardPort = await findFreePort();
   fakeSsh = await startFakeSsh();
+  localForwardPort = await findFreePort();
   fixtures = createTempFixtures({
     remote: {
       sshHost: fakeSsh.hostAlias,
@@ -46,42 +47,39 @@ test.beforeAll(async () => {
     daemonUrl: daemon.url,
   });
 
-  const regRes = await fetch(`${daemon.url}/api/projects`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ root_path: fixtures.alphaPath, name: "proj-alpha" }),
-  });
-  if (!regRes.ok) {
-    throw new Error(`Failed to register test project: ${regRes.status} ${await regRes.text()}`);
-  }
+  await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
 });
 
 test.afterAll(async () => {
   await vite?.stop();
   await daemon?.stop();
-  fixtures?.cleanup();
   fakeSsh?.cleanup();
+  fixtures?.cleanup();
 });
 
-test.describe("Harbor Docker Fake SSH End-to-End", () => {
+test.describe("Harbor Docker fake-ssh remote workbench", () => {
   test("discovers isolated SSH hosts and browses remote SFTP files, binary, and truncation", async ({
     page,
   }) => {
     const hostsRes = await fetch(`${daemon.url}/api/ssh/hosts`);
     expect(hostsRes.ok).toBe(true);
-    const hosts = (await hostsRes.json()) as Array<{ host: string; port?: number | null }>;
+    const hosts = (await hostsRes.json()) as Array<{ host: string; port?: number }>;
     const matched = hosts.find((h) => h.host === fakeSsh.hostAlias);
-    expect(matched).toBeTruthy();
+    expect(matched).toBeDefined();
     expect(matched?.port).toBe(fakeSsh.mappedPort);
 
     await gotoHarbor(page, vite.url);
 
-    // Switch RightSidebar into Fake GPU remote SFTP mode via LeftSidebar
-    const remoteItem = page.locator(".preset-item", { hasText: "Fake GPU" });
-    await expect(remoteItem).toBeVisible();
-    await remoteItem.click();
+    // Launch an SSH session on Fake GPU from New Session modal
+    await page.locator('button[title="New Session"]').click();
+    await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
+    await launchSessionAndWait(page, () =>
+      page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
+    );
 
-    await expect(page.locator(".pane-body .repo-card", { hasText: "fake-gpu:/home/harbor/workspace" })).toBeVisible();
+    await expect(
+      page.locator(".session-context-pill", { hasText: "fake-gpu:/home/harbor/workspace" }),
+    ).toBeVisible();
 
     // Root SFTP entries should render
     await expect(page.locator(".tree-row", { hasText: "README.md" })).toBeVisible();
@@ -116,20 +114,20 @@ test.describe("Harbor Docker Fake SSH End-to-End", () => {
   }) => {
     await gotoHarbor(page, vite.url);
 
-    // Launch interactive SSH PTY from LeftSidebar
-    const sshBtn = page.locator('button[title="Open SSH Shell on fake-gpu"]');
-    await expect(sshBtn).toBeVisible();
-    const sshSessionId = await launchSessionAndWait(page, () => sshBtn.click());
+    // Launch a fresh SSH PTY via New Session modal using remembered Fake GPU location
+    await page.locator('button[title="New Session"]').click();
+    await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
+    const sshSessionId = await launchSessionAndWait(page, () =>
+      page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
+    );
 
     await typeInActiveTerminal(page, "echo REMOTE_SSH_PTY_OK && pwd", sshSessionId);
     await waitForTerminalText(page, sshSessionId, "REMOTE_SSH_PTY_OK");
     await waitForTerminalText(page, sshSessionId, "/home/harbor/workspace");
 
-    // Switch to Fake GPU remote in RightSidebar -> Run tab
-    await page.locator(".preset-item", { hasText: "Fake GPU" }).click();
+    // Run tab displays remote commands & port forwards for the focused SSH session
     await page.locator(".seg-tabs button", { hasText: /^Run$/ }).click();
 
-    // Execute remote command defined in .harbor.toml
     const cmdSessionId = await launchSessionAndWait(page, () =>
       page.locator(".repo-card", { hasText: "Remote Whoami" }).click(),
     );

@@ -13,8 +13,10 @@
     "test:rust": "cargo test",
     "test:e2e": "playwright test --project=web",
     "test:e2e:remote": "playwright test --project=remote",
+    "test:e2e:node": "playwright test --project=node",
     "test:e2e:electron": "playwright test --project=electron",
-    "test:e2e:all": "playwright test --project=web --project=remote --project=electron",
+    "test:e2e:all": "playwright test --project=web --project=remote --project=node --project=electron",
+    "test:e2e:real-agents": "playwright test --project=real-agents",
     "test:e2e:ui": "playwright test --ui",
     "capture:ui": "playwright test --project=capture"
   },

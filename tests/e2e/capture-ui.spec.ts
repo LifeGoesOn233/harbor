@@ -251,18 +251,21 @@ test.describe("Harbor UI Snapshot Gallery", () => {
       "Initial empty layout with daemon online pill and zero docked projects.",
     );
 
-    // 02: Add Project modal
-    await page.locator('button[title="Register Project Folder"]').click();
+    // 02: Create Project modal
+    await page.locator('button[title="Create Project"]').click();
     await page.fill("#project-path", fixtures.alphaPath);
     await page.fill("#project-name", "proj-alpha");
     await snap(
       page,
       "02-add-project-modal.png",
-      "02 · Register Project Modal",
-      "Add project dialog populated with a multi-repo project folder.",
+      "02 · Create Project Modal",
+      "Create project dialog populated with a multi-repo project folder.",
     );
 
-    await page.getByRole("button", { name: "Register Project", exact: true }).click();
+    await page
+      .locator(".modal")
+      .getByRole("button", { name: "Create Project", exact: true })
+      .click();
     await expect(page.locator(".project-card", { hasText: "proj-alpha" })).toBeVisible();
     await ensureProjectRegistered(daemon.url, fixtures.betaPath, "proj-beta");
     await page.locator(".project-card", { hasText: "proj-beta" }).waitFor({ state: "visible" });
@@ -270,7 +273,7 @@ test.describe("Harbor UI Snapshot Gallery", () => {
 
     // 03: Four-pane workbench with active PTY + code preview line selection
     const shell1 = await launchSessionAndWait(page, () =>
-      page.locator('button[title="New Shell session"]').click(),
+      page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
     );
     await typeInActiveTerminal(page, 'echo "Harbor Agent Ready — Multi-Repo Workspace"', shell1);
     await waitForTerminalText(page, shell1, "Harbor Agent Ready");
@@ -307,7 +310,7 @@ test.describe("Harbor UI Snapshot Gallery", () => {
     await expect(preview).toBeHidden();
 
     const shell2 = await launchSessionAndWait(page, () =>
-      page.locator('button[title="New Shell session"]').click(),
+      page.locator('button[title="New Shell in current directory"]').click(),
     );
     await typeInActiveTerminal(page, 'echo "Secondary Agent Pane Ready"', shell2);
     await waitForTerminalText(page, shell2, "Secondary Agent Pane Ready");
@@ -353,20 +356,21 @@ test.describe("Harbor UI Snapshot Gallery", () => {
     // 06: Docker Fake SSH + SFTP browsing + active Port Forward
     if (fakeSsh) {
       await page.locator('button[title="Toggle Split TUI View (2 agents side by side)"]').click();
-      await page.locator(".preset-item", { hasText: "Fake GPU" }).click();
+      await page.locator('button[title="New Session"]').click();
+      await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
+      const sshSessionId = await launchSessionAndWait(page, () =>
+        page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
+      );
+      await typeInActiveTerminal(page, 'echo "Remote GPU Shell Connected"', sshSessionId);
+      await waitForTerminalText(page, sshSessionId, "Remote GPU Shell Connected");
+
       await page.locator(".seg-tabs button", { hasText: /^Files$/ }).click();
       await expect(
-        page.locator(".pane-body .repo-card", { hasText: "fake-gpu:/home/harbor/workspace" }),
+        page.locator(".session-context-pill", { hasText: "fake-gpu:/home/harbor/workspace" }),
       ).toBeVisible();
 
       await page.locator(".tree-row", { hasText: "README.md" }).first().click();
       await expect(preview).toContainText("Harbor Remote Workspace Fixture");
-
-      const sshSessionId = await launchSessionAndWait(page, () =>
-        page.locator('button[title="Open SSH Shell on fake-gpu"]').click(),
-      );
-      await typeInActiveTerminal(page, 'echo "Remote GPU Shell Connected"', sshSessionId);
-      await waitForTerminalText(page, sshSessionId, "Remote GPU Shell Connected");
 
       await page.locator(".seg-tabs button", { hasText: /^Run$/ }).click();
       const fwdCard = page.locator(".repo-card", { hasText: "Test API" });
@@ -386,7 +390,7 @@ test.describe("Harbor UI Snapshot Gallery", () => {
     }
 
     // 07: Compact minimum viewport (1024×640) with 4 panes open
-    await page.locator("select.env-select").selectOption("local");
+    await page.locator(`.sidebar-session-row[data-session-id="${shell1}"]`).click();
     await page.locator(".seg-tabs button", { hasText: /^Files$/ }).click();
     await page.locator(".tree-row", { hasText: "README.md" }).first().click();
     await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
@@ -438,6 +442,12 @@ test.describe("Harbor UI Snapshot Gallery", () => {
       const alphaCard = win.locator(".project-card", { hasText: "proj-alpha" });
       await expect(alphaCard).toBeVisible();
       await alphaCard.click();
+      const emptyShell = win
+        .locator(".agent-stage-body")
+        .getByRole("button", { name: "Shell", exact: true });
+      if (await emptyShell.isVisible().catch(() => false)) {
+        await launchSessionAndWait(win, () => emptyShell.click());
+      }
       await win.locator(".tree-row", { hasText: "README.md" }).first().click();
       await expect(win.locator(".pane-preview")).toContainText("Line 1: Harbor E2E Alpha");
 

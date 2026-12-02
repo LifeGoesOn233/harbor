@@ -36,12 +36,29 @@ export default defineConfig({
       },
     },
     {
+      name: "node",
+      testMatch: /remote-node\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+        launchOptions: chromeExec ? { executablePath: chromeExec } : undefined,
+      },
+    },
+    {
       name: "electron",
       testMatch: /electron\.spec\.ts/,
     },
     {
       name: "capture",
       testMatch: /capture-ui\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+        launchOptions: chromeExec ? { executablePath: chromeExec } : undefined,
+      },
+    },
+    {
+      name: "real-agents",
+      testMatch: /real-agents\.spec\.ts/,
+      timeout: 180_000,
       use: {
         browserName: "chromium",
         launchOptions: chromeExec ? { executablePath: chromeExec } : undefined,

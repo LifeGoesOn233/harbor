@@ -93,17 +93,20 @@ test.describe("Harbor Electron Desktop Shell", () => {
       await expect(win.locator(".daemon-pill .dot-ok")).toBeVisible();
 
       // Register proj-alpha and create two PTY sessions so we can test focus-session IPC switching
-      await win.locator('button[title="Register Project Folder"]').click();
+      await win.locator('button[title="Create Project"]').click();
       await win.fill("#project-path", fixtures.alphaPath);
       await win.fill("#project-name", "proj-alpha");
-      await win.getByRole("button", { name: "Register Project", exact: true }).click();
+      await win
+        .locator(".modal")
+        .getByRole("button", { name: "Create Project", exact: true })
+        .click();
       const alphaCard = win.locator(".project-card", { hasText: "proj-alpha" });
       await expect(alphaCard).toBeVisible();
       const projectId = (await alphaCard.getAttribute("data-project-id"))!;
 
       // Session 1
       const firstSessionId = await launchSessionAndWait(win, () =>
-        win.locator('button[title="New Shell session"]').click(),
+        win.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
       );
       await typeInActiveTerminal(win, "echo ELECTRON_SMOKE_OK_77", firstSessionId);
       await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
@@ -128,7 +131,7 @@ test.describe("Harbor Electron Desktop Shell", () => {
 
       // Session 2 becomes active
       const secondSessionId = await launchSessionAndWait(win, () =>
-        win.locator('button[title="New Shell session"]').click(),
+        win.locator('button[title="New Shell in current directory"]').click(),
       );
       expect(secondSessionId).not.toBe(firstSessionId);
       await expect(

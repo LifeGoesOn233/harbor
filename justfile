@@ -40,6 +40,10 @@ test-e2e:
 test-e2e-remote:
     pnpm test:e2e:remote
 
+# Run Docker fake-node E2E suite (Hub <-> remote harbor-daemon --mode node)
+test-e2e-node:
+    pnpm test:e2e:node
+
 # Run Electron desktop shell smoke test
 test-e2e-electron:
     pnpm test:e2e:electron

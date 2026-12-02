@@ -340,8 +340,15 @@ export async function ensureProjectRegistered(
 ): Promise<void> {
   const listRes = await fetch(`${daemonUrl}/api/projects`);
   if (listRes.ok) {
-    const existing = (await listRes.json()) as Array<{ name: string; root_path: string }>;
-    if (existing.some((p) => p.name === name || p.root_path === rootPath)) {
+    const existing = (await listRes.json()) as Array<{
+      name: string;
+      locations?: Array<{ root_path: string }>;
+    }>;
+    if (
+      existing.some(
+        (p) => p.name === name || p.locations?.some((l) => l.root_path === rootPath),
+      )
+    ) {
       return;
     }
   }
