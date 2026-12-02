@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { RotateCcw, Trash2 } from "lucide-react";
+import { Play, RotateCcw, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
 import { harborWs } from "../api/client";
 import { acquireWebgl, markWebglHidden, releaseWebgl } from "../api/webglPool";
@@ -13,28 +13,34 @@ interface TerminalPaneProps {
   session: SessionSummary;
   visible: boolean;
   focused: boolean;
+  canResume?: boolean;
   order?: number;
   splitRole?: "left" | "right" | null;
   onFocus: () => void;
-  onRestart: (session: SessionSummary) => void;
-  onKill: (sessionId: string) => void;
+  onStop: (sessionId: string) => void;
+  onRestart: (session: SessionSummary, resume?: boolean) => void;
+  onDelete: (sessionId: string) => void;
 }
 
 export function TerminalPane({
   session,
   visible,
   focused,
+  canResume,
   order,
   splitRole,
   onFocus,
+  onStop,
   onRestart,
-  onKill,
+  onDelete,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const isStopped = session.state === "stopped";
+  const isLive = !isStopped && session.state !== "exited";
 
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
@@ -125,12 +131,16 @@ export function TerminalPane({
     });
 
     const dataDisposable = term.onData((input) => {
-      harborWs.sendPtyInput(session.id, input);
+      if (!isStopped) {
+        harborWs.sendPtyInput(session.id, input);
+      }
     });
 
-    const unsubscribe = harborWs.subscribeSession(session.id, (chunk) => {
-      term.write(chunk);
-    });
+    const unsubscribe = isStopped
+      ? () => {}
+      : harborWs.subscribeSession(session.id, (chunk) => {
+          term.write(chunk);
+        });
 
     const ro = new ResizeObserver(() => {
       if (!visibleRef.current) return;
@@ -159,7 +169,7 @@ export function TerminalPane({
       fitRef.current = null;
       lastSentSizeRef.current = null;
     };
-  }, [session.id, fitAndResize]);
+  }, [session.id, isStopped, fitAndResize]);
 
   // Manage WebGL lease, fit/refresh, and focus when visibility or focus changes
   useEffect(() => {
@@ -197,38 +207,67 @@ export function TerminalPane({
           <span className={`dot ${sessionDotClass(session.state)}`} />
           <span className="terminal-pane-title">{session.title}</span>
           {session.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
+          {session.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
           <span className="term-muted terminal-pane-cmd" title={session.command}>
             {session.command}
           </span>
         </span>
-        <span className="term-muted terminal-pane-cwd" title={session.cwd}>
-          {session.cwd}
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <span className="term-muted terminal-pane-cwd" title={session.cwd}>
+            {session.cwd}
+          </span>
+          {isLive && (
+            <button
+              className="icon-btn"
+              style={{ padding: "1px 5px", fontSize: 10.5 }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onStop(session.id);
+              }}
+              title="Stop process (keep session)"
+            >
+              <Square size={10} />
+              Stop
+            </button>
+          )}
         </span>
       </div>
 
       <div ref={containerRef} className="xterm-host" />
 
-      {session.state === "exited" && (
+      {(session.state === "exited" || session.state === "stopped") && (
         <div className="exited-banner">
           <span>
-            Process exited{session.exit_code !== null ? ` (code ${session.exit_code})` : ""}.
+            {session.state === "stopped"
+              ? "Session stopped — directory & Git remain browsable in Explorer."
+              : `Process exited${session.exit_code !== null ? ` (code ${session.exit_code})` : ""}.`}
           </span>
           <div style={{ display: "flex", gap: 6 }}>
             <button
               className="btn-primary"
               style={{ padding: "3px 8px", fontSize: 11.5 }}
-              onClick={() => onRestart(session)}
+              onClick={() => onRestart(session, false)}
             >
               <RotateCcw size={12} />
               Restart
             </button>
+            {canResume && (
+              <button
+                className="btn-ghost"
+                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                onClick={() => onRestart(session, true)}
+              >
+                <Play size={12} />
+                Resume
+              </button>
+            )}
             <button
               className="btn-ghost"
               style={{ padding: "3px 8px", fontSize: 11.5 }}
-              onClick={() => onKill(session.id)}
+              onClick={() => onDelete(session.id)}
             >
               <Trash2 size={12} />
-              Dismiss
+              Delete
             </button>
           </div>
         </div>

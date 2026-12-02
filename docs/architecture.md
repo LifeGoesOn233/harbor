@@ -69,8 +69,8 @@ erDiagram
     }
 ```
 
-### 2.2 扁平化的项目与多仓抽象（不套娃）
-每个 `Project` 本身就是一个本地工作区根目录 `root_path`，不再额外嵌套一层 `Workspace`。系统通过对 `root_path` 做轻量级自动探测（检查自身 `.git` 与一级子目录 `*/.git`），用同一套模型无缝兼容 4 种目录形态：
+### 2.2 扁平化的两层模型（`Project → Session`，不套娃）
+> 注：最新演进路线详见 [roadmap.md](./roadmap.md)。`Project` 收敛为纯逻辑业务分组，`Session` 直接绑定 `<NodeRef, root_path>` 与 Explorer / Git / Port Forward，系统对 `root_path` 做轻量级自动探测（检查自身 `.git` 与一级子目录 `*/.git`），用同一套模型无缝兼容 4 种目录形态：
 
 | 目录形态 | 示例路径 | 自动探测出的 `repos` | 行为表现 |
 | :--- | :--- | :--- | :--- |
@@ -292,6 +292,8 @@ harbor/
 ---
 
 ## 6. 分阶段实施路线图
+
+> **完整需求清单与领域模型演进**：当前三阶段细化需求（Phase 1 高集成 ADE → Phase 2 零侵入调度中枢 → Phase 3 协作群/远程/内置浏览器）以及 `Project → Session` 两层模型与 `Hub / Node` 多机联邦架构，见 [roadmap.md](roadmap.md)。
 
 遵循 **“尽早自举（Dogfooding）”** 原则，第一阶段尽快达到每天能用它来开发它自己的状态：
 

@@ -1,6 +1,6 @@
-import { Columns2, Plus, Square, Terminal, X } from "lucide-react";
+import { Columns2, Cpu, FolderGit2, Plus, Server, Square, Terminal, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { AgentPreset, Project, SessionSummary } from "../generated";
+import type { AgentPreset, Project, SessionLocation, SessionSummary } from "../generated";
 import { sessionDotClass } from "../utils/sessionUi";
 import { TerminalPane } from "./TerminalPane";
 
@@ -17,9 +17,17 @@ interface AgentStageProps {
   onSelectSecondary: (id: string | null) => void;
   onFocusSession: (id: string) => void;
   onToggleSplit: () => void;
-  onKillSession: (id: string) => void;
-  onLaunchPreset: (preset: AgentPreset, cwdRel?: string) => void;
-  onRestartSession: (session: SessionSummary) => void;
+  onStopSession: (id: string) => void;
+  onRestartSession: (session: SessionSummary, resume?: boolean) => void;
+  onDeleteSession: (id: string) => void;
+  onLaunchPresetAtLocation: (
+    preset: AgentPreset,
+    location: SessionLocation,
+    cwdRel?: string,
+  ) => void;
+  onLaunchShellInSession: (baseSession: SessionSummary, cwdRel?: string) => void;
+  onOpenNewSessionModal: (projectId: string) => void;
+  onOpenAddProjectModal: () => void;
 }
 
 export function AgentStage({
@@ -35,16 +43,17 @@ export function AgentStage({
   onSelectSecondary,
   onFocusSession,
   onToggleSplit,
-  onKillSession,
-  onLaunchPreset,
+  onStopSession,
   onRestartSession,
+  onDeleteSession,
+  onLaunchPresetAtLocation,
+  onLaunchShellInSession,
+  onOpenNewSessionModal,
+  onOpenAddProjectModal,
 }: AgentStageProps) {
   const [selectedCwdRel, setSelectedCwdRel] = useState<string>(".");
+  const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null);
   const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([]);
-
-  useEffect(() => {
-    setSelectedCwdRel(".");
-  }, [project?.id]);
 
   const projectSessions = project
     ? sessions.filter((s) => s.project_id === project.id)
@@ -59,6 +68,34 @@ export function AgentStage({
       projectSessions.find((s) => s.id !== primaryId)?.id ??
       null)
     : null;
+
+  const focusedSession =
+    projectSessions.find((s) => s.id === focusedSessionId) ??
+    projectSessions.find((s) => s.id === primaryId) ??
+    null;
+
+  const activeRepos = focusedSession?.repos ?? [];
+
+  useEffect(() => {
+    setSelectedCwdRel(".");
+  }, [project?.id, focusedSession?.id]);
+
+  useEffect(() => {
+    if (!project || project.locations.length === 0) {
+      setSelectedLocationId(null);
+      return;
+    }
+    setSelectedLocationId((curr) =>
+      curr && project.locations.some((l) => l.id === curr)
+        ? curr
+        : project.locations[0].id,
+    );
+  }, [project]);
+
+  const activeLocation =
+    project?.locations.find((l) => l.id === selectedLocationId) ??
+    project?.locations[0] ??
+    null;
 
   useEffect(() => {
     setMountedSessionIds((prev) => {
@@ -112,16 +149,18 @@ export function AgentStage({
               >
                 <span className={`dot ${sessionDotClass(s.state)}`} />
                 <span>{s.title}</span>
+                {s.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
+                {s.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
                 {isSecondary && <span className="kbd">R</span>}
                 <button
                   className="icon-btn"
                   style={{ padding: 1 }}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onKillSession(s.id);
+                    onDeleteSession(s.id);
                   }}
-                  aria-label={`Terminate ${s.title}`}
-                  title="Terminate session"
+                  aria-label={`Delete ${s.title}`}
+                  title="Delete session"
                 >
                   <X size={11} />
                 </button>
@@ -132,15 +171,15 @@ export function AgentStage({
 
         {project && (
           <div className="tab-strip-actions">
-            {project.repos.length > 1 && (
+            {activeRepos.length > 1 && (
               <select
                 className="mini-select"
                 value={selectedCwdRel}
                 onChange={(e) => setSelectedCwdRel(e.target.value)}
-                title="Working directory for newly launched sessions"
+                title="Sub-directory for new Shell in current session directory"
               >
-                <option value=".">cwd: project root</option>
-                {project.repos.map((r) => (
+                <option value=".">cwd: root</option>
+                {activeRepos.map((r) => (
                   <option key={r.rel_path} value={r.rel_path}>
                     cwd: {r.rel_path}
                   </option>
@@ -148,16 +187,24 @@ export function AgentStage({
               </select>
             )}
 
+            {focusedSession && (
+              <button
+                className="icon-btn"
+                onClick={() => onLaunchShellInSession(focusedSession, selectedCwdRel)}
+                title="New Shell in current directory"
+              >
+                <Plus size={13} />
+                Shell
+              </button>
+            )}
+
             <button
               className="icon-btn"
-              onClick={() => {
-                const shellPreset = presets.find((p) => p.id === "shell") ?? presets[0];
-                if (shellPreset) onLaunchPreset(shellPreset, selectedCwdRel);
-              }}
-              title="New Shell session"
+              onClick={() => onOpenNewSessionModal(project.id)}
+              title="Launch new Session in this Project"
             >
-              <Plus size={13} />
-              Shell
+              <Terminal size={12} />
+              Session
             </button>
 
             <button
@@ -184,22 +231,55 @@ export function AgentStage({
             <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
               Agent TUI Primary Stage
             </div>
-            <div style={{ maxWidth: 400, fontSize: 12 }}>
-              Register any local folder (single repo, multi-repo bare worktree folder, or plain
-              directory) in the left sidebar to launch Claude Code, Codex CLI, Agy CLI, or POSIX
-              Shell sessions.
+            <div style={{ maxWidth: 420, fontSize: 12 }}>
+              Create a Project, then launch Sessions bound directly to any Local folder, SSH host, or
+              remote Harbor Node. Explorer and Preview always follow your focused Session.
             </div>
+            <button className="btn-primary" onClick={onOpenAddProjectModal}>
+              <Plus size={14} />
+              Create Project
+            </button>
           </div>
         ) : projectSessions.length === 0 ? (
           <div className="empty-state">
             <Terminal size={26} color="var(--accent)" />
             <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-              {project.name} — Launch a Live TUI Session
+              {project.name} — Launch a Session
             </div>
-            <div style={{ fontSize: 12, maxWidth: 440 }}>
-              Every TUI runs in a real POSIX PTY owned by <code>harbor-daemon</code>. Closing or
-              reloading Harbor never interrupts running agents.
+            <div style={{ fontSize: 12, maxWidth: 460 }}>
+              Every Session binds directly to a target directory (Local, SSH, or Harbor Node) and
+              persists across stops and restarts.
             </div>
+
+            {project.locations.length > 0 && (
+              <div className="location-chips">
+                {project.locations.map((loc) => {
+                  const selected = loc.id === activeLocation?.id;
+                  return (
+                    <button
+                      key={loc.id}
+                      type="button"
+                      className={`location-chip ${selected ? "active" : ""}`}
+                      onClick={() => setSelectedLocationId(loc.id)}
+                      title={loc.root_path}
+                    >
+                      {loc.node.kind === "ssh" ? (
+                        <Server size={12} color="var(--status-warn)" />
+                      ) : loc.node.kind === "remote_daemon" ? (
+                        <Cpu size={12} color="var(--accent)" />
+                      ) : (
+                        <FolderGit2 size={12} color="var(--accent)" />
+                      )}
+                      <span>{loc.label}</span>
+                      <span className="preset-cmd" style={{ maxWidth: 180 }}>
+                        {loc.root_path}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <div
               style={{
                 display: "flex",
@@ -209,16 +289,26 @@ export function AgentStage({
                 marginTop: 6,
               }}
             >
-              {presets.map((preset) => (
-                <button
-                  key={preset.id}
-                  className="btn-primary"
-                  onClick={() => onLaunchPreset(preset, selectedCwdRel)}
-                >
-                  <Terminal size={13} />
-                  {preset.name}
-                </button>
-              ))}
+              {activeLocation &&
+                presets
+                  .filter((preset) => activeLocation.node.kind !== "ssh" || preset.id === "shell")
+                  .map((preset) => (
+                    <button
+                      key={preset.id}
+                      className="btn-primary"
+                      onClick={() => onLaunchPresetAtLocation(preset, activeLocation)}
+                    >
+                      <Terminal size={13} />
+                      {preset.name}
+                    </button>
+                  ))}
+              <button
+                className={activeLocation ? "btn-ghost" : "btn-primary"}
+                onClick={() => onOpenNewSessionModal(project.id)}
+              >
+                <Plus size={13} />
+                {activeLocation ? "Custom / Remote Session" : "New Session"}
+              </button>
             </div>
           </div>
         ) : null}
@@ -234,6 +324,9 @@ export function AgentStage({
             const order = isPrimary ? 0 : isSecondary ? 1 : 2;
             const splitRole =
               splitMode && secondaryId ? (isPrimary ? "left" : isSecondary ? "right" : null) : null;
+            const canResume = Boolean(
+              presets.find((p) => p.id === s.preset_id)?.resume_args?.length,
+            );
             return (
               <TerminalPane
                 key={s.id}
@@ -241,12 +334,14 @@ export function AgentStage({
                 visible={visible}
                 order={order}
                 splitRole={splitRole}
+                canResume={canResume}
                 focused={
                   visible && (focusedSessionId === s.id || (!focusedSessionId && isPrimary))
                 }
                 onFocus={() => onFocusSession(s.id)}
+                onStop={onStopSession}
                 onRestart={onRestartSession}
-                onKill={onKillSession}
+                onDelete={onDeleteSession}
               />
             );
           })}

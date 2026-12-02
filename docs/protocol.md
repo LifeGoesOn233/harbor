@@ -16,33 +16,41 @@ When `harbor-daemon` starts, it writes a runtime manifest to:
   "host": "127.0.0.1",
   "port": 4747,
   "version": "0.1.0",
-  "protocol_version": 1,
+  "protocol_version": 3,
+  "mode": "hub",
   "started_at": "2026-12-01T00:00:00Z"
 }
 ```
 
-## 2. HTTP Control Plane (`/api/*`)
+## 2. HTTP Control Plane (`/api/*` & `/node/*`)
+
+A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node` (`HARBOR_MODE`):
+- **Hub (`--mode hub`)**: Persists abstract `Project` + remembered `locations` + durable `Session` metadata (each bound to `<NodeRef, root_path>`) in SQLite, owns local PTYs, manages SSH/SFTP + target-deduplicated tunnels, connects to remote `remote_daemon` nodes via deduplicated HTTP + WebSocket clients, and merges live + `stopped` sessions under globally unique UUIDs.
+- **Node (`--mode node`)**: Stateless remote worker exposing `/node/*` + `/api/health` (`mode: "node"`). Owns remote PTYs in memory keyed by Hub-assigned `session_id` UUIDs so Hub restarts transparently re-sync live remote sessions and replay their scrollback buffers.
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Daemon health, version, PID, uptime, protocol version |
+| `GET` | `/api/health` | Daemon health, version, PID, uptime, `protocol_version: 3`, `mode` (`hub` \| `node`) |
 | `GET` | `/api/presets` | Built-in and configured TUI agent presets (`claude-code`, `codex`, `agy`, `shell`) |
 | `GET` | `/api/ssh/hosts` | Concrete host aliases discovered from `~/.ssh/config` |
-| `GET` | `/api/projects` | List registered projects with auto-discovered Git repos & `.harbor.toml` remotes |
-| `POST` | `/api/projects` | Register a local folder as a Project (`root_path`, optional `name`) |
-| `DELETE` | `/api/projects/{id}` | Unregister a Project, stop its sessions and SSH forwards (never deletes files on disk) |
-| `GET` | `/api/projects/{id}/fs/list?path=...&remote_id=...` | List directory entries via `WorkspaceFs` (Local FS or zero-invasion SFTP when `remote_id` is set) |
-| `GET` | `/api/projects/{id}/fs/read?path=...&remote_id=...` | Read file preview content (512 KiB cap & binary detection, Local or SFTP) |
-| `GET` | `/api/projects/{id}/git/status` | Multi-repo aggregated Git status across all discovered repos (`porcelain=v2`) |
-| `GET` | `/api/projects/{id}/git/diff?repo=...&file=...&staged=false` | Unified diff for a repo or single file (synthesizes unified diff for untracked files) |
-| `GET` | `/api/projects/{id}/remotes/{remote_id}/forwards` | List configured SSH local port forward rules & live tunnel status |
-| `POST` | `/api/projects/{id}/remotes/{remote_id}/forwards/{name}/start` | Start a managed `ssh -N -L` local port forward tunnel |
-| `POST` | `/api/projects/{id}/remotes/{remote_id}/forwards/{name}/stop` | Stop an active SSH local port forward tunnel |
-| `GET` | `/api/sessions?project_id=...` | List active daemon-owned PTY sessions |
-| `POST` | `/api/sessions` | Spawn a persistent POSIX PTY session (local preset/command or `remote_target_id` SSH shell) |
-| `DELETE` | `/api/sessions/{id}` | Terminate a running PTY session |
+| `GET` | `/api/projects` | List logical Projects with remembered quick `locations` |
+| `POST` | `/api/projects` | Create an abstract Project (`name`) with optional initial `(node, root_path)` |
+| `DELETE` | `/api/projects/{id}` | Delete a Project, stop its sessions and clean up SSH forwards (never deletes files on disk) |
+| `GET` | `/api/sessions?project_id=...` | List merged live (`local` + `remote_daemon`) and persisted `stopped` sessions |
+| `POST` | `/api/sessions` | Spawn & persist a Session bound directly to `<node, root_path>` (Local, SSH, or Harbor Node) |
+| `POST` | `/api/sessions/{id}/stop` | Stop the underlying PTY process while keeping the persisted Session (`stopped`) browsable |
+| `POST` | `/api/sessions/{id}/restart` | Respawn a stopped/exited Session with its original `id`, `<node, root_path>`, and optional `resume: true` |
+| `DELETE` | `/api/sessions/{id}` | Terminate PTY if live and permanently delete the Session record |
 | `POST` | `/api/sessions/{id}/paste` | Inject text into a PTY via terminal Bracketed Paste (`ESC[200~ ... ESC[201~`) |
+| `GET` | `/api/sessions/{id}/fs/list?path=...` | Browse files in the Session's `<node, root_path>` (Local FS, SSH SFTP, or Harbor Node — works even when `stopped`) |
+| `GET` | `/api/sessions/{id}/fs/read?path=...` | Preview file content (512 KiB cap & binary detection) in the Session's directory |
+| `GET` | `/api/sessions/{id}/git/status` | Multi-repo Git status for the Session's directory (`local` or `remote_daemon`) |
+| `GET` | `/api/sessions/{id}/git/diff?repo=...&file=...&staged=false` | Unified diff for a repo or file in the Session's directory |
+| `GET` | `/api/sessions/{id}/forwards` | List SSH local port forward rules & deduplicated live tunnel state for `(ssh_host, root_path)` |
+| `POST` | `/api/sessions/{id}/forwards/{name}/start` | Start a managed `ssh -N -L` tunnel for the Session's `(ssh_host, root_path)` |
+| `POST` | `/api/sessions/{id}/forwards/{name}/stop` | Stop an active `ssh -N -L` tunnel for the Session's `(ssh_host, root_path)` |
 | `POST` | `/api/hooks/agent` | Receive L1 CLI lifecycle hooks (`working` / `waiting_approval` / `idle` / `done`) |
+| `*` | `/node/{health,discover,fs/*,git/*,sessions*,hooks/agent,ws}` | Internal Node worker endpoints used by Hub `RemoteNodeClient` |
 
 ## 3. Three-Layer Agent State & OSC Protocol
 

@@ -43,6 +43,16 @@ pub struct CommandSpecConfig {
     pub cmd: String,
 }
 
+impl From<PortForwardConfig> for PortForwardSpec {
+    fn from(f: PortForwardConfig) -> Self {
+        Self {
+            name: f.name,
+            remote_port: f.remote_port,
+            local_port: f.local_port,
+        }
+    }
+}
+
 impl From<RemoteTargetConfig> for RemoteTarget {
     fn from(value: RemoteTargetConfig) -> Self {
         Self {

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -5,22 +6,17 @@ use std::time::Instant;
 use chrono::Utc;
 use harbor_core::config::load_project_config;
 use harbor_core::discovery::discover_project_repos;
-use harbor_protocol::{Project, WsServerEvent};
-use rusqlite::{Connection, params};
+use harbor_protocol::{
+    CommandSpec, NodeRef, PortForwardSpec, Project, RegisterProjectRequest, SessionKind,
+    SessionLocation, SessionState, SessionSummary, WsServerEvent,
+};
+use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::node::{NodeManager, normalize_endpoint};
 use crate::pty::PtyManager;
 use crate::ssh::SshManager;
-
-#[derive(Debug, Clone)]
-pub struct StoredProjectRow {
-    pub id: String,
-    pub name: String,
-    pub root_path: String,
-    pub pinned: bool,
-    pub created_at: String,
-}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,6 +26,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<WsServerEvent>,
     pub pty: PtyManager,
     pub ssh: SshManager,
+    pub nodes: NodeManager,
 }
 
 impl AppState {
@@ -38,22 +35,12 @@ impl AppState {
         let db_path = data_dir.join("state.db");
         let conn = Connection::open(db_path)?;
 
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            CREATE TABLE IF NOT EXISTS projects (
-                id          TEXT PRIMARY KEY,
-                name        TEXT NOT NULL,
-                root_path   TEXT NOT NULL UNIQUE,
-                pinned      INTEGER NOT NULL DEFAULT 0,
-                created_at  TEXT NOT NULL
-            );
-            ",
-        )?;
+        init_and_migrate_db(&conn)?;
 
         let (events_tx, _) = broadcast::channel(256);
         let pty = PtyManager::new(events_tx.clone(), daemon_url);
         let ssh = SshManager::new(events_tx.clone());
+        let nodes = NodeManager::new(events_tx.clone());
         Ok(Self {
             data_dir,
             started_at: Instant::now(),
@@ -61,158 +48,738 @@ impl AppState {
             events_tx,
             pty,
             ssh,
+            nodes,
         })
     }
 
-    pub fn list_projects(&self) -> Result<Vec<Project>, String> {
-        let rows = {
-            let conn = self.db.lock().map_err(|e| e.to_string())?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, name, root_path, pinned, created_at
-                     FROM projects
-                     ORDER BY pinned DESC, created_at DESC",
-                )
-                .map_err(|e| e.to_string())?;
-
-            let iter = stmt
-                .query_map([], |row| {
-                    Ok(StoredProjectRow {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        root_path: row.get(2)?,
-                        pinned: row.get::<_, i64>(3)? != 0,
-                        created_at: row.get(4)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-
-            iter.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
-
-        Ok(rows.into_iter().map(hydrate_project).collect())
-    }
-
-    pub fn get_project(&self, id: &str) -> Result<Option<Project>, String> {
-        let row = {
-            let conn = self.db.lock().map_err(|e| e.to_string())?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, name, root_path, pinned, created_at
-                     FROM projects WHERE id = ?1",
-                )
-                .map_err(|e| e.to_string())?;
-            let mut rows = stmt
-                .query_map(params![id], |row| {
-                    Ok(StoredProjectRow {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        root_path: row.get(2)?,
-                        pinned: row.get::<_, i64>(3)? != 0,
-                        created_at: row.get(4)?,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-
-            match rows.next() {
-                Some(Ok(r)) => Some(r),
-                Some(Err(e)) => return Err(e.to_string()),
-                None => None,
-            }
-        };
-
-        Ok(row.map(hydrate_project))
-    }
-
-    pub fn register_project(
-        &self,
-        raw_root_path: &str,
-        explicit_name: Option<String>,
-    ) -> Result<Project, (u16, String)> {
-        let expanded = expand_tilde(raw_root_path.trim());
-        let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
-            (
-                400,
-                format!(
-                    "Path '{}' does not exist or cannot be accessed: {e}",
-                    raw_root_path
-                ),
+    pub async fn list_projects(&self) -> Result<Vec<Project>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, pinned, created_at
+                 FROM projects
+                 ORDER BY pinned DESC, created_at DESC",
             )
-        })?;
-        if !canonical.is_dir() {
-            return Err((
-                400,
-                format!("Path '{}' is not a directory", canonical.display()),
-            ));
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut projects = Vec::with_capacity(rows.len());
+        for (id, name, pinned, created_at) in rows {
+            let locations = load_project_locations(&conn, &id)?;
+            projects.push(Project {
+                id,
+                name,
+                pinned,
+                locations,
+                created_at,
+            });
+        }
+        Ok(projects)
+    }
+
+    pub async fn get_project(&self, id: &str) -> Result<Option<Project>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let found = conn
+            .query_row(
+                "SELECT id, name, pinned, created_at FROM projects WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        match found {
+            Some((id, name, pinned, created_at)) => {
+                let locations = load_project_locations(&conn, &id)?;
+                Ok(Some(Project {
+                    id,
+                    name,
+                    pinned,
+                    locations,
+                    created_at,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn register_project(&self, req: RegisterProjectRequest) -> Result<Project, (u16, String)> {
+        let initial_root = req
+            .root_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (project_name, initial_locations) = if let Some(raw_path) = initial_root {
+            let node = req.node.unwrap_or(NodeRef::Local);
+            let mut extra_locations: Vec<PendingLocation> = Vec::new();
+            let (derived_name, resolved_node, resolved_root, commands) = match node {
+                NodeRef::Local => {
+                    let canonical = validate_local_dir(raw_path)?;
+                    let canonical_str = canonical.to_string_lossy().into_owned();
+                    let config = load_project_config(&canonical).ok().flatten();
+                    let cfg_name = config.as_ref().and_then(|c| c.name.clone());
+                    let cmds: Vec<CommandSpec> = config
+                        .as_ref()
+                        .map(|c| c.commands.iter().cloned().map(Into::into).collect())
+                        .unwrap_or_default();
+                    if let Some(cfg) = config {
+                        for remote in cfg.remotes {
+                            extra_locations.push(PendingLocation {
+                                label: remote.name,
+                                node: NodeRef::Ssh {
+                                    ssh_host: remote.ssh_host,
+                                },
+                                root_path: remote.remote_path,
+                                commands: remote.commands.into_iter().map(Into::into).collect(),
+                                forwards: remote.forwards.into_iter().map(Into::into).collect(),
+                            });
+                        }
+                    }
+                    let fallback = canonical
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("project")
+                        .to_string();
+                    let name = req
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or(cfg_name)
+                        .unwrap_or(fallback);
+                    (name, NodeRef::Local, canonical_str, cmds)
+                }
+                NodeRef::Ssh { ssh_host } => {
+                    let host = ssh_host.trim().to_string();
+                    if host.is_empty() {
+                        return Err((400, "SSH host cannot be empty".into()));
+                    }
+                    let fallback = Path::new(raw_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&host)
+                        .to_string();
+                    let name = req
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(fallback);
+                    (name, NodeRef::Ssh { ssh_host: host }, raw_path.to_string(), Vec::new())
+                }
+                NodeRef::RemoteDaemon { endpoint } => {
+                    let norm = normalize_endpoint(&endpoint);
+                    if norm.is_empty() {
+                        return Err((400, "Harbor Node endpoint cannot be empty".into()));
+                    }
+                    let client = self.nodes.client_for(&norm);
+                    let _ = client.discover(raw_path).await.map_err(|e| (502, e))?;
+                    let fallback = Path::new(raw_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("remote")
+                        .to_string();
+                    let name = req
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(fallback);
+                    (
+                        name,
+                        NodeRef::RemoteDaemon { endpoint: norm },
+                        raw_path.to_string(),
+                        Vec::new(),
+                    )
+                }
+            };
+            let mut all = vec![PendingLocation {
+                label: derived_name.clone(),
+                node: resolved_node,
+                root_path: resolved_root,
+                commands,
+                forwards: Vec::new(),
+            }];
+            all.extend(extra_locations);
+            (derived_name, all)
+        } else {
+            let name = req
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    (
+                        400,
+                        "Project name or initial directory path is required".to_string(),
+                    )
+                })?
+                .to_string();
+            (name, Vec::new())
+        };
+
+        let project_id = Uuid::new_v4().to_string();
+        let created_at = Utc::now().to_rfc3339();
+        {
+            let conn = self.db.lock().map_err(|e| (500, e.to_string()))?;
+            conn.execute(
+                "INSERT INTO projects (id, name, pinned, created_at) VALUES (?1, ?2, 0, ?3)",
+                params![&project_id, &project_name, &created_at],
+            )
+            .map_err(|e| (500, e.to_string()))?;
+
+            for loc in &initial_locations {
+                insert_or_update_location_conn(&conn, &project_id, loc, &created_at)
+                    .map_err(|e| (500, e))?;
+            }
         }
 
-        let canonical_str = canonical.to_string_lossy().into_owned();
-        let config = load_project_config(&canonical).ok().flatten();
-        let derived_name = explicit_name
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| config.and_then(|c| c.name))
-            .or_else(|| {
-                canonical
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| "project".to_string());
-
-        let id = Uuid::new_v4().to_string();
-        let created_at = Utc::now().to_rfc3339();
-
-        let row = {
-            let conn = self.db.lock().map_err(|e| (500, e.to_string()))?;
-            let insert_res = conn.execute(
-                "INSERT INTO projects (id, name, root_path, pinned, created_at)
-                 VALUES (?1, ?2, ?3, 0, ?4)",
-                params![&id, &derived_name, &canonical_str, &created_at],
-            );
-
-            match insert_res {
-                Ok(_) => StoredProjectRow {
-                    id,
-                    name: derived_name,
-                    root_path: canonical_str,
-                    pinned: false,
-                    created_at,
-                },
-                Err(rusqlite::Error::SqliteFailure(err, _))
-                    if err.code == rusqlite::ErrorCode::ConstraintViolation =>
-                {
-                    return Err((
-                        409,
-                        format!("Project '{}' is already registered", canonical.display()),
-                    ));
-                }
-                Err(e) => return Err((500, e.to_string())),
-            }
-        };
-
         let _ = self.events_tx.send(WsServerEvent::ProjectsChanged);
-        Ok(hydrate_project(row))
+        self.get_project(&project_id)
+            .await
+            .map_err(|e| (500, e))?
+            .ok_or_else(|| (500, "Failed to reload created project".into()))
     }
 
     pub async fn delete_project(&self, id: &str) -> Result<bool, String> {
+        self.pty.kill_project_sessions(id);
+        let remote_targets: Vec<(Uuid, String)> = {
+            let stored = self.list_stored_sessions(Some(id))?;
+            stored
+                .into_iter()
+                .filter_map(|s| match s.node {
+                    NodeRef::RemoteDaemon { endpoint } => {
+                        Uuid::parse_str(&s.id).ok().map(|uuid| (uuid, endpoint))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for (uuid, endpoint) in remote_targets {
+            let client = self.nodes.client_for(&endpoint);
+            let _ = client.kill_session(uuid).await;
+            self.nodes.unregister_session(uuid);
+        }
+        self.ssh.stop_project_forwards(id).await;
+
         let affected = {
             let conn = self.db.lock().map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM sessions WHERE project_id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM project_locations WHERE project_id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
             conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
                 .map_err(|e| e.to_string())?
         };
         if affected > 0 {
-            self.pty.kill_project_sessions(id);
-            self.ssh.stop_project_forwards(id).await;
             let _ = self.events_tx.send(WsServerEvent::ProjectsChanged);
+            let _ = self.events_tx.send(WsServerEvent::SessionsChanged {
+                project_id: id.to_string(),
+            });
         }
         Ok(affected > 0)
+    }
+
+    pub fn record_project_location(
+        &self,
+        project_id: &str,
+        label: &str,
+        node: &NodeRef,
+        root_path: &str,
+        commands: &[CommandSpec],
+        forwards: &[PortForwardSpec],
+    ) {
+        let Ok(conn) = self.db.lock() else {
+            return;
+        };
+        let now = Utc::now().to_rfc3339();
+        let loc = PendingLocation {
+            label: label.to_string(),
+            node: node.clone(),
+            root_path: root_path.to_string(),
+            commands: commands.to_vec(),
+            forwards: forwards.to_vec(),
+        };
+        let _ = insert_or_update_location_conn(&conn, project_id, &loc, &now);
+    }
+
+    pub fn upsert_session(&self, summary: &SessionSummary) -> Result<(), String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let (node_kind, node_target) = encode_node_ref(&summary.node);
+        let kind_str = encode_session_kind(summary.kind);
+        let args_json = serde_json::to_string(&summary.args).unwrap_or_else(|_| "[]".into());
+        let cmds_json = serde_json::to_string(&summary.commands).unwrap_or_else(|_| "[]".into());
+        let fwds_json = serde_json::to_string(&summary.forwards).unwrap_or_else(|_| "[]".into());
+
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               kind = excluded.kind,
+               node_kind = excluded.node_kind,
+               node_target = excluded.node_target,
+               root_path = excluded.root_path,
+               cwd = excluded.cwd,
+               preset_id = excluded.preset_id,
+               command = excluded.command,
+               args_json = excluded.args_json,
+               commands_json = excluded.commands_json,
+               forwards_json = excluded.forwards_json",
+            params![
+                &summary.id,
+                &summary.project_id,
+                &summary.title,
+                kind_str,
+                &node_kind,
+                &node_target,
+                &summary.root_path,
+                &summary.cwd,
+                &summary.preset_id,
+                &summary.command,
+                &args_json,
+                &cmds_json,
+                &fwds_json,
+                &summary.created_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_stored_sessions(&self, project_id: Option<&str>) -> Result<Vec<SessionSummary>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let sql = if project_id.is_some() {
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at
+             FROM sessions WHERE project_id = ?1 ORDER BY created_at ASC"
+        } else {
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at
+             FROM sessions ORDER BY created_at ASC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = if let Some(pid) = project_id {
+            stmt.query_map(params![pid], map_stored_session_row)
+        } else {
+            stmt.query_map([], map_stored_session_row)
+        }
+        .map_err(|e| e.to_string())?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_stored_session(&self, id: &str) -> Result<Option<SessionSummary>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at
+             FROM sessions WHERE id = ?1",
+            params![id],
+            map_stored_session_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_stored_session(&self, id: &str) -> Result<bool, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let affected = conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
+
+    pub async fn hydrate_session(&self, mut s: SessionSummary) -> SessionSummary {
+        match &s.node {
+            NodeRef::Local => {
+                let root = PathBuf::from(&s.root_path);
+                if root.is_dir() {
+                    if s.repos.is_empty()
+                        && let Ok((_, repos)) = discover_project_repos(&root)
+                    {
+                        s.repos = repos;
+                    }
+                    if s.commands.is_empty()
+                        && let Ok(Some(cfg)) = load_project_config(&root)
+                    {
+                        s.commands = cfg.commands.into_iter().map(Into::into).collect();
+                    }
+                }
+            }
+            NodeRef::RemoteDaemon { endpoint } => {
+                if s.repos.is_empty() {
+                    let client = self.nodes.client_for(endpoint);
+                    if let Ok(disc) = client.discover(&s.root_path).await {
+                        s.repos = disc.repos;
+                    }
+                }
+            }
+            NodeRef::Ssh { .. } => {
+                if (s.commands.is_empty() || s.forwards.is_empty())
+                    && let Ok(Some(proj)) = self.get_project(&s.project_id).await
+                    && let Some(loc) = proj
+                        .locations
+                        .iter()
+                        .find(|l| l.node == s.node && l.root_path == s.root_path)
+                {
+                    if s.commands.is_empty() {
+                        s.commands = loc.commands.clone();
+                    }
+                    if s.forwards.is_empty() {
+                        s.forwards = loc.forwards.clone();
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    pub fn remote_node_endpoints(&self) -> Vec<String> {
+        let mut set = HashSet::new();
+        if let Ok(conn) = self.db.lock() {
+            for sql in [
+                "SELECT DISTINCT node_target FROM sessions WHERE node_kind = 'remote_daemon' AND node_target != ''",
+                "SELECT DISTINCT node_target FROM project_locations WHERE node_kind = 'remote_daemon' AND node_target != ''",
+            ] {
+                if let Ok(mut stmt) = conn.prepare(sql)
+                    && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+                {
+                    for ep in rows.flatten() {
+                        set.insert(normalize_endpoint(&ep));
+                    }
+                }
+            }
+        }
+        for ep in self.nodes.known_endpoints() {
+            set.insert(normalize_endpoint(&ep));
+        }
+        set.into_iter().filter(|s| !s.is_empty()).collect()
     }
 
     pub async fn shutdown(&self) {
         self.pty.kill_all_sessions();
         self.ssh.shutdown_all().await;
+        self.nodes.shutdown_all().await;
     }
+}
+
+pub fn validate_local_dir(raw_root_path: &str) -> Result<PathBuf, (u16, String)> {
+    let expanded = expand_tilde(raw_root_path.trim());
+    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
+        (
+            400,
+            format!(
+                "Path '{}' does not exist or cannot be accessed: {e}",
+                raw_root_path
+            ),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err((
+            400,
+            format!("Path '{}' is not a directory", canonical.display()),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn init_and_migrate_db(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+
+    let has_projects_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects')",
+            [],
+            |r| r.get(0),
+        )?;
+
+    let projects_has_legacy_root_path = if has_projects_table {
+        let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        cols.iter().any(|c| c == "root_path")
+    } else {
+        false
+    };
+
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS project_locations (
+            id            TEXT PRIMARY KEY,
+            project_id    TEXT NOT NULL,
+            label         TEXT NOT NULL,
+            node_kind     TEXT NOT NULL,
+            node_target   TEXT NOT NULL DEFAULT '',
+            root_path     TEXT NOT NULL,
+            commands_json TEXT NOT NULL DEFAULT '[]',
+            forwards_json TEXT NOT NULL DEFAULT '[]',
+            created_at    TEXT NOT NULL,
+            UNIQUE(project_id, node_kind, node_target, root_path)
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            id            TEXT PRIMARY KEY,
+            project_id    TEXT NOT NULL,
+            title         TEXT NOT NULL,
+            kind          TEXT NOT NULL,
+            node_kind     TEXT NOT NULL,
+            node_target   TEXT NOT NULL DEFAULT '',
+            root_path     TEXT NOT NULL,
+            cwd           TEXT NOT NULL,
+            preset_id     TEXT,
+            command       TEXT NOT NULL,
+            args_json     TEXT NOT NULL DEFAULT '[]',
+            commands_json TEXT NOT NULL DEFAULT '[]',
+            forwards_json TEXT NOT NULL DEFAULT '[]',
+            created_at    TEXT NOT NULL
+        );
+        ",
+    )?;
+
+    if projects_has_legacy_root_path {
+        let has_workspaces_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspaces')",
+            [],
+            |r| r.get(0),
+        )?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE projects_v3 (
+                id          TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                pinned      INTEGER NOT NULL DEFAULT 0,
+                created_at  TEXT NOT NULL
+            );
+            INSERT INTO projects_v3 (id, name, pinned, created_at)
+                SELECT id, name, pinned, created_at FROM projects;
+            ",
+        )?;
+
+        if has_workspaces_table {
+            conn.execute_batch(
+                "
+                INSERT OR IGNORE INTO project_locations
+                    (id, project_id, label, node_kind, node_target, root_path, commands_json, forwards_json, created_at)
+                SELECT id, project_id, name, node_kind, node_target, root_path, commands_json, forwards_json, created_at
+                FROM workspaces;
+                DROP TABLE workspaces;
+                ",
+            )?;
+        }
+
+        // Also seed legacy local `projects.root_path` rows that never had a workspaces entry.
+        let mut stmt = conn.prepare(
+            "SELECT id, name, root_path, created_at
+             FROM projects
+             WHERE root_path NOT LIKE 'virtual://%' AND root_path != ''",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        for (project_id, name, root_path, created_at) in rows {
+            let loc_id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT OR IGNORE INTO project_locations
+                 (id, project_id, label, node_kind, node_target, root_path, commands_json, forwards_json, created_at)
+                 VALUES (?1, ?2, ?3, 'local', '', ?4, '[]', '[]', ?5)",
+                params![&loc_id, &project_id, &name, &root_path, &created_at],
+            )?;
+        }
+
+        conn.execute_batch(
+            "
+            DROP TABLE projects;
+            ALTER TABLE projects_v3 RENAME TO projects;
+            ",
+        )?;
+    } else if !has_projects_table {
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id          TEXT PRIMARY KEY,
+                name        TEXT NOT NULL,
+                pinned      INTEGER NOT NULL DEFAULT 0,
+                created_at  TEXT NOT NULL
+            );
+            ",
+        )?;
+    }
+
+    Ok(())
+}
+
+fn encode_node_ref(node: &NodeRef) -> (&'static str, String) {
+    match node {
+        NodeRef::Local => ("local", String::new()),
+        NodeRef::Ssh { ssh_host } => ("ssh", ssh_host.clone()),
+        NodeRef::RemoteDaemon { endpoint } => ("remote_daemon", normalize_endpoint(endpoint)),
+    }
+}
+
+fn decode_node_ref(kind: &str, target: &str) -> NodeRef {
+    match kind {
+        "ssh" => NodeRef::Ssh {
+            ssh_host: target.to_string(),
+        },
+        "remote_daemon" => NodeRef::RemoteDaemon {
+            endpoint: target.to_string(),
+        },
+        _ => NodeRef::Local,
+    }
+}
+
+fn encode_session_kind(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::LocalAgentTui => "local_agent_tui",
+        SessionKind::LocalShell => "local_shell",
+        SessionKind::RemoteSshShell => "remote_ssh_shell",
+        SessionKind::RemoteNodePty => "remote_node_pty",
+    }
+}
+
+fn decode_session_kind(kind: &str) -> SessionKind {
+    match kind {
+        "local_agent_tui" => SessionKind::LocalAgentTui,
+        "remote_ssh_shell" => SessionKind::RemoteSshShell,
+        "remote_node_pty" => SessionKind::RemoteNodePty,
+        _ => SessionKind::LocalShell,
+    }
+}
+
+fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let node_kind: String = row.get(4)?;
+    let node_target: String = row.get(5)?;
+    let args_json: String = row.get(10)?;
+    let cmds_json: String = row.get(11)?;
+    let fwds_json: String = row.get(12)?;
+    Ok(SessionSummary {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        kind: decode_session_kind(&row.get::<_, String>(3)?),
+        node: decode_node_ref(&node_kind, &node_target),
+        root_path: row.get(6)?,
+        cwd: row.get(7)?,
+        preset_id: row.get(8)?,
+        command: row.get(9)?,
+        args: serde_json::from_str(&args_json).unwrap_or_default(),
+        state: SessionState::Stopped,
+        exit_code: None,
+        repos: Vec::new(),
+        commands: serde_json::from_str(&cmds_json).unwrap_or_default(),
+        forwards: serde_json::from_str(&fwds_json).unwrap_or_default(),
+        created_at: row.get(13)?,
+    })
+}
+
+struct PendingLocation {
+    label: String,
+    node: NodeRef,
+    root_path: String,
+    commands: Vec<CommandSpec>,
+    forwards: Vec<PortForwardSpec>,
+}
+
+fn insert_or_update_location_conn(
+    conn: &Connection,
+    project_id: &str,
+    loc: &PendingLocation,
+    created_at: &str,
+) -> Result<(), String> {
+    let id = Uuid::new_v4().to_string();
+    let (node_kind, node_target) = encode_node_ref(&loc.node);
+    let cmd_json = serde_json::to_string(&loc.commands).unwrap_or_else(|_| "[]".into());
+    let fwd_json = serde_json::to_string(&loc.forwards).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO project_locations
+            (id, project_id, label, node_kind, node_target, root_path, commands_json, forwards_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(project_id, node_kind, node_target, root_path) DO UPDATE SET
+            commands_json = CASE WHEN excluded.commands_json != '[]' THEN excluded.commands_json ELSE project_locations.commands_json END,
+            forwards_json = CASE WHEN excluded.forwards_json != '[]' THEN excluded.forwards_json ELSE project_locations.forwards_json END",
+        params![
+            &id,
+            project_id,
+            &loc.label,
+            &node_kind,
+            &node_target,
+            &loc.root_path,
+            &cmd_json,
+            &fwd_json,
+            created_at
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn load_project_locations(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<Vec<SessionLocation>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, label, node_kind, node_target, root_path, commands_json, forwards_json
+             FROM project_locations
+             WHERE project_id = ?1
+             ORDER BY created_at ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map(params![project_id], |row| {
+            let nk: String = row.get(2)?;
+            let nt: String = row.get(3)?;
+            let cmd_json: String = row.get(5)?;
+            let fwd_json: String = row.get(6)?;
+            Ok(SessionLocation {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                node: decode_node_ref(&nk, &nt),
+                root_path: row.get(4)?,
+                commands: serde_json::from_str(&cmd_json).unwrap_or_default(),
+                forwards: serde_json::from_str(&fwd_json).unwrap_or_default(),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -229,31 +796,67 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn hydrate_project(row: StoredProjectRow) -> Project {
-    let root = Path::new(&row.root_path);
-    let (layout_kind, repos) = discover_project_repos(root)
-        .unwrap_or_else(|_| (harbor_protocol::ProjectLayoutKind::PlainDir, Vec::new()));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let config = load_project_config(root).ok().flatten();
-    let has_config_file = config.is_some();
-    let (remotes, commands) = match config {
-        Some(cfg) => (
-            cfg.remotes.into_iter().map(Into::into).collect(),
-            cfg.commands.into_iter().map(Into::into).collect(),
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
+    #[tokio::test]
+    async fn migrates_v2_projects_and_workspaces_idempotently() {
+        let dir = std::env::temp_dir().join(format!("hb-migrate-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE workspaces (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    node_kind TEXT NOT NULL,
+                    node_target TEXT NOT NULL DEFAULT '',
+                    root_path TEXT NOT NULL,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    commands_json TEXT NOT NULL DEFAULT '[]',
+                    forwards_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO projects (id, name, root_path, pinned, created_at)
+                VALUES ('p1', 'alpha', '/tmp/alpha', 1, '2026-01-01T00:00:00Z');
+                INSERT INTO workspaces (id, project_id, name, node_kind, node_target, root_path, is_default, commands_json, forwards_json, created_at)
+                VALUES ('w1', 'p1', 'alpha', 'local', '', '/tmp/alpha', 1, '[]', '[]', '2026-01-01T00:00:00Z');
+                INSERT INTO workspaces (id, project_id, name, node_kind, node_target, root_path, is_default, commands_json, forwards_json, created_at)
+                VALUES ('w2', 'p1', 'gpu', 'remote_daemon', 'http://127.0.0.1:4748', '/ws/remote', 0, '[]', '[]', '2026-01-01T00:01:00Z');
+                ",
+            )
+            .unwrap();
+        }
 
-    Project {
-        id: row.id,
-        name: row.name,
-        root_path: row.root_path,
-        pinned: row.pinned,
-        layout_kind,
-        repos,
-        remotes,
-        commands,
-        has_config_file,
-        created_at: row.created_at,
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let projects = state.list_projects().await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "alpha");
+        assert!(projects[0].pinned);
+        assert_eq!(projects[0].locations.len(), 2);
+        assert_eq!(projects[0].locations[0].root_path, "/tmp/alpha");
+        assert_eq!(
+            projects[0].locations[1].node,
+            NodeRef::RemoteDaemon {
+                endpoint: "http://127.0.0.1:4748".into()
+            }
+        );
+
+        // Re-opening migrated DB must succeed idempotently.
+        drop(state);
+        let state2 = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        assert_eq!(state2.list_projects().await.unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

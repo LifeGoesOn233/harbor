@@ -1,17 +1,19 @@
 import {
   ChevronDown,
   ChevronRight,
+  Cpu,
   File,
   Folder,
+  FolderGit2,
   FolderOpen,
   GitBranch,
   GitCompareArrows,
   Play,
+  Plus,
   RefreshCw,
   Send,
   Server,
   Square,
-  Terminal,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { harborApi } from "../api/client";
@@ -20,9 +22,8 @@ import type {
   FsEntry,
   GitFileStatusKind,
   PortForwardStatus,
-  Project,
-  RemoteTarget,
   RepoGitStatus,
+  SessionSummary,
 } from "../generated";
 
 type RightTab = "files" | "git" | "run";
@@ -35,18 +36,14 @@ interface ExplorerCacheEntry {
 }
 
 interface RightSidebarProps {
-  project: Project | null;
-  selectedEnv: string;
+  session: SessionSummary | null;
   activeFilePath: string | null;
-  hasActiveSession: boolean;
   forwardsRevision: number;
-  onChangeEnv: (envId: string) => void;
+  onOpenNewSession: () => void;
   onSelectFile: (relPath: string) => void;
   onSelectDiff: (repoRelPath: string, filePath?: string, staged?: boolean) => void;
   onQuickPasteRef: (relPath: string) => void;
-  onRunLocalCommand: (cmd: CommandSpec) => void;
-  onLaunchRemoteShell: (remote: RemoteTarget) => void;
-  onRunRemoteCommand: (remote: RemoteTarget, cmd: CommandSpec) => void;
+  onRunCommand: (session: SessionSummary, cmd: CommandSpec) => void;
 }
 
 function statusLetter(kind: GitFileStatusKind): { char: string; cls: string } {
@@ -67,18 +64,14 @@ function statusLetter(kind: GitFileStatusKind): { char: string; cls: string } {
 }
 
 export function RightSidebar({
-  project,
-  selectedEnv,
+  session,
   activeFilePath,
-  hasActiveSession,
   forwardsRevision,
-  onChangeEnv,
+  onOpenNewSession,
   onSelectFile,
   onSelectDiff,
   onQuickPasteRef,
-  onRunLocalCommand,
-  onLaunchRemoteShell,
-  onRunRemoteCommand,
+  onRunCommand,
 }: RightSidebarProps) {
   const [tab, setTab] = useState<RightTab>("files");
   const [dirMap, setDirMap] = useState<Record<string, FsEntry[]>>({});
@@ -95,172 +88,175 @@ export function RightSidebar({
   const [forwardError, setForwardError] = useState<string | null>(null);
 
   const cacheRef = useRef<Record<string, ExplorerCacheEntry>>({});
-  const projectId = project?.id ?? null;
-  const cacheKey = projectId ? `${projectId}:${selectedEnv}` : null;
+  const sessionId = session?.id ?? null;
+  const nodeKind = session?.node.kind ?? null;
+  const supportsGit = Boolean(sessionId && nodeKind !== "ssh");
+  const isSsh = nodeKind === "ssh";
+  const isStopped = session?.state === "stopped" || session?.state === "exited";
 
-  const activeContextRef = useRef<string | null>(cacheKey);
-  activeContextRef.current = cacheKey;
+  const activeContextRef = useRef<string | null>(sessionId);
+  activeContextRef.current = sessionId;
 
-  const ensureCacheEntry = useCallback((key: string): ExplorerCacheEntry => {
-    let entry = cacheRef.current[key];
-    if (!entry) {
-      entry = {
-        dirMap: {},
-        expanded: {},
-        gitRepos: [],
-        hasLoadedGit: false,
-      };
-      cacheRef.current[key] = entry;
-    }
-    return entry;
+  const updateCache = useCallback((key: string, patch: Partial<ExplorerCacheEntry>) => {
+    const prev = cacheRef.current[key] ?? {
+      dirMap: {},
+      expanded: {},
+      gitRepos: [],
+      hasLoadedGit: false,
+    };
+    cacheRef.current[key] = { ...prev, ...patch };
   }, []);
 
   const loadDir = useCallback(
-    async (relPath: string, options?: { silent?: boolean }) => {
-      if (!projectId || !cacheKey) return;
-      const targetKey = cacheKey;
-      const remoteId = selectedEnv !== "local" ? selectedEnv : undefined;
+    async (relPath: string, opts?: { silent?: boolean }) => {
+      if (!sessionId) return;
+      const requestKey = sessionId;
+      if (relPath === "" && !opts?.silent) {
+        setLoadingRoot(true);
+      }
+      setFsError(null);
       try {
-        if (relPath === "" && !options?.silent) setLoadingRoot(true);
-        setFsError(null);
-        const res = await harborApi.listFiles(projectId, relPath, remoteId);
-        const cached = ensureCacheEntry(targetKey);
-        cached.dirMap = { ...cached.dirMap, [relPath]: res.entries };
-        if (activeContextRef.current === targetKey) {
-          setDirMap((prev) => ({ ...prev, [relPath]: res.entries }));
-        }
+        const res = await harborApi.listSessionFiles(sessionId, relPath);
+        if (activeContextRef.current !== requestKey) return;
+        setDirMap((prev) => {
+          const next = { ...prev, [relPath]: res.entries };
+          updateCache(requestKey, { dirMap: next });
+          return next;
+        });
       } catch (err) {
-        if (activeContextRef.current === targetKey) {
-          setFsError(err instanceof Error ? err.message : String(err));
-        }
+        if (activeContextRef.current !== requestKey) return;
+        setFsError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (relPath === "" && activeContextRef.current === targetKey) {
+        if (relPath === "" && activeContextRef.current === requestKey) {
           setLoadingRoot(false);
         }
       }
     },
-    [projectId, selectedEnv, cacheKey, ensureCacheEntry],
+    [sessionId, updateCache],
   );
 
   const loadGitStatus = useCallback(
-    async (options?: { silent?: boolean }) => {
-      if (!projectId || !cacheKey || selectedEnv !== "local") return;
-      const targetKey = cacheKey;
+    async (opts?: { silent?: boolean }) => {
+      if (!sessionId || !supportsGit) {
+        setGitRepos([]);
+        return;
+      }
+      const requestKey = sessionId;
+      if (!opts?.silent) {
+        setGitLoading(true);
+      }
+      setGitError(null);
       try {
-        if (!options?.silent) setGitLoading(true);
-        setGitError(null);
-        const res = await harborApi.getGitStatus(projectId);
-        const cached = ensureCacheEntry(targetKey);
-        cached.gitRepos = res.repos;
-        cached.hasLoadedGit = true;
-        if (activeContextRef.current === targetKey) {
-          setGitRepos(res.repos);
-        }
+        const res = await harborApi.getSessionGitStatus(sessionId);
+        if (activeContextRef.current !== requestKey) return;
+        setGitRepos(res.repos);
+        updateCache(requestKey, { gitRepos: res.repos, hasLoadedGit: true });
       } catch (err) {
-        if (activeContextRef.current === targetKey) {
-          setGitError(err instanceof Error ? err.message : String(err));
-        }
+        if (activeContextRef.current !== requestKey) return;
+        setGitError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (activeContextRef.current === targetKey) {
+        if (activeContextRef.current === requestKey) {
           setGitLoading(false);
         }
       }
     },
-    [projectId, selectedEnv, cacheKey, ensureCacheEntry],
+    [sessionId, supportsGit, updateCache],
   );
 
   const loadForwards = useCallback(async () => {
-    if (!projectId || selectedEnv === "local") {
+    if (!sessionId || !isSsh) {
       setForwards([]);
       return;
     }
+    const requestKey = sessionId;
+    setForwardError(null);
     try {
-      const list = await harborApi.listRemoteForwards(projectId, selectedEnv);
+      const list = await harborApi.listSessionForwards(sessionId);
+      if (activeContextRef.current !== requestKey) return;
       setForwards(list);
-    } catch {
-      // ignore transient errors
+    } catch (err) {
+      if (activeContextRef.current !== requestKey) return;
+      setForwardError(err instanceof Error ? err.message : String(err));
     }
-  }, [projectId, selectedEnv]);
+  }, [sessionId, isSsh]);
 
   useEffect(() => {
     setFsError(null);
     setGitError(null);
     setForwardError(null);
-    setLoadingRoot(false);
+    if (!sessionId) {
+      setDirMap({});
+      setExpanded({});
+      setGitRepos([]);
+      setForwards([]);
+      setLoadingRoot(false);
+      setGitLoading(false);
+      return;
+    }
 
-    if (projectId && cacheKey) {
-      const cached = cacheRef.current[cacheKey];
-      if (cached) {
-        setDirMap(cached.dirMap);
-        setExpanded(cached.expanded);
-        setGitRepos(cached.gitRepos);
-        const hasRoot = Array.isArray(cached.dirMap[""]);
-        void loadDir("", { silent: hasRoot });
-        if (selectedEnv === "local" && (tab === "git" || !cached.hasLoadedGit)) {
-          void loadGitStatus({ silent: cached.hasLoadedGit });
-        }
+    const cached = cacheRef.current[sessionId];
+    if (cached) {
+      setDirMap(cached.dirMap);
+      setExpanded(cached.expanded);
+      setGitRepos(cached.gitRepos);
+      setLoadingRoot(false);
+      setGitLoading(false);
+      void loadDir("", { silent: Boolean(cached.dirMap[""]) });
+      if (supportsGit) {
+        void loadGitStatus({ silent: cached.hasLoadedGit });
       } else {
-        setDirMap({});
-        setExpanded({});
         setGitRepos([]);
-        void loadDir("");
-        if (selectedEnv === "local") {
-          void loadGitStatus();
-        }
-      }
-      if (selectedEnv !== "local") {
-        void loadForwards();
-      } else {
-        setForwards([]);
       }
     } else {
       setDirMap({});
       setExpanded({});
       setGitRepos([]);
-      setForwards([]);
+      void loadDir("");
+      if (supportsGit) {
+        void loadGitStatus();
+      }
     }
-    // Intentionally omit `tab` so switching tabs doesn't reset tree state.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, selectedEnv, cacheKey, loadDir, loadGitStatus, loadForwards]);
+  }, [sessionId, supportsGit, loadDir, loadGitStatus]);
 
   useEffect(() => {
-    if (selectedEnv !== "local") {
+    if (isSsh && tab === "run") {
       void loadForwards();
     }
-  }, [forwardsRevision, selectedEnv, loadForwards]);
+  }, [isSsh, tab, forwardsRevision, loadForwards]);
 
   const toggleDir = (relPath: string) => {
-    const next = !expanded[relPath];
-    setExpanded((prev) => {
-      const updated = { ...prev, [relPath]: next };
-      if (cacheKey) {
-        const cached = ensureCacheEntry(cacheKey);
-        cached.expanded = updated;
-      }
-      return updated;
-    });
-    if (next && !dirMap[relPath]) {
+    if (!sessionId) return;
+    const isOpen = Boolean(expanded[relPath]);
+    const nextExpanded = { ...expanded, [relPath]: !isOpen };
+    setExpanded(nextExpanded);
+    updateCache(sessionId, { expanded: nextExpanded });
+    if (!isOpen && !dirMap[relPath]) {
       void loadDir(relPath);
     }
   };
 
   const refreshFiles = () => {
-    const expandedDirs = Object.keys(expanded).filter((k) => expanded[k]);
-    void loadDir("", { silent: Array.isArray(dirMap[""]) });
-    for (const dir of expandedDirs) {
-      void loadDir(dir, { silent: true });
+    void loadDir("", { silent: Boolean(dirMap[""]) });
+    for (const [path, isOpen] of Object.entries(expanded)) {
+      if (isOpen && path !== "") {
+        void loadDir(path, { silent: true });
+      }
     }
   };
 
   const handleToggleForward = async (fwd: PortForwardStatus) => {
-    if (!projectId) return;
+    if (!sessionId) return;
     setForwardBusy(fwd.name);
     setForwardError(null);
     try {
       const updated = fwd.active
-        ? await harborApi.stopRemoteForward(projectId, fwd.remote_id, fwd.name)
-        : await harborApi.startRemoteForward(projectId, fwd.remote_id, fwd.name);
-      setForwards((prev) => prev.map((f) => (f.name === updated.name ? updated : f)));
+        ? await harborApi.stopSessionForward(sessionId, fwd.name)
+        : await harborApi.startSessionForward(sessionId, fwd.name);
+      setForwards((prev) => {
+        const idx = prev.findIndex((p) => p.name === updated.name);
+        if (idx === -1) return [...prev, updated];
+        return prev.map((p) => (p.name === updated.name ? updated : p));
+      });
     } catch (err) {
       setForwardError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -268,48 +264,50 @@ export function RightSidebar({
     }
   };
 
-  const totalGitChanges = gitRepos.reduce((sum, r) => sum + r.changes.length, 0);
-
-  const renderTree = (parentPath: string, depth: number) => {
-    const entries = dirMap[parentPath] ?? [];
+  const renderTree = (parentRel: string, depth: number) => {
+    const entries = dirMap[parentRel] ?? [];
     return entries.map((entry) => {
-      const isOpen = !!expanded[entry.rel_path];
-      const isActive = !entry.is_dir && activeFilePath === entry.rel_path;
+      const isOpen = Boolean(expanded[entry.rel_path]);
+      const isActive = activeFilePath === entry.rel_path;
       return (
         <div key={entry.rel_path}>
           <div className="tree-row-wrap">
             <button
               className={`tree-row ${isActive ? "active" : ""}`}
-              style={{ paddingLeft: 6 + depth * 14 }}
-              onClick={() =>
-                entry.is_dir ? toggleDir(entry.rel_path) : onSelectFile(entry.rel_path)
-              }
+              style={{ paddingLeft: 6 + depth * 14, flex: 1 }}
+              onClick={() => {
+                if (entry.is_dir) {
+                  toggleDir(entry.rel_path);
+                } else {
+                  onSelectFile(entry.rel_path);
+                }
+              }}
               title={entry.rel_path}
             >
               {entry.is_dir ? (
                 <>
-                  {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                   {isOpen ? (
-                    <FolderOpen size={14} color="var(--accent)" />
+                    <FolderOpen size={13} color="var(--accent)" />
                   ) : (
-                    <Folder size={14} color="var(--text-secondary)" />
+                    <Folder size={13} color="var(--text-secondary)" />
                   )}
                 </>
               ) : (
                 <>
-                  <span style={{ width: 13 }} />
+                  <span style={{ width: 12, display: "inline-block" }} />
                   <File size={13} color="var(--text-muted)" />
                 </>
               )}
               <span className="tree-name">{entry.name}</span>
             </button>
-            {!entry.is_dir && hasActiveSession && (
+            {!isStopped && (
               <button
                 className="tree-quick-send"
-                title={`Paste @${entry.rel_path} to active TUI`}
                 onClick={() => onQuickPasteRef(entry.rel_path)}
+                title={`Paste @${entry.rel_path} to active TUI`}
               >
-                <Send size={11} />
+                <Send size={10} />
               </button>
             )}
           </div>
@@ -319,19 +317,20 @@ export function RightSidebar({
     });
   };
 
-  const activeRemote = project?.remotes.find((r) => r.id === selectedEnv) ?? null;
+  const totalGitChanges = gitRepos.reduce((acc, r) => acc + r.changes.length, 0);
+  const gitCountLabel = totalGitChanges > 0 ? totalGitChanges : (session?.repos.length ?? 0);
 
   return (
     <aside className="pane" aria-label="Context Explorer">
       <div className="pane-header">
         <span>Explorer</span>
-        {project && (
+        {session && (
           <button
             className="icon-btn"
             onClick={() => {
-              if (tab === "git" && selectedEnv === "local") {
+              if (tab === "git" && supportsGit) {
                 void loadGitStatus({ silent: gitRepos.length > 0 });
-              } else if (tab === "run" && selectedEnv !== "local") {
+              } else if (tab === "run" && isSsh) {
                 void loadForwards();
               } else {
                 refreshFiles();
@@ -344,24 +343,47 @@ export function RightSidebar({
         )}
       </div>
 
-      {!project ? (
-        <div className="empty-state">Select a project to inspect files &amp; repos.</div>
+      {!session ? (
+        <div className="empty-state">
+          <div>Select or create a Session to inspect its files, Git, and commands.</div>
+          <button className="btn-primary" onClick={onOpenNewSession}>
+            <Plus size={13} />
+            New Session
+          </button>
+        </div>
       ) : (
         <>
           <div className="env-switcher">
-            <select
-              className="env-select"
-              value={selectedEnv}
-              onChange={(e) => onChangeEnv(e.target.value)}
-              aria-label="Target Environment"
-            >
-              <option value="local">Local — {project.name}</option>
-              {project.remotes.map((r) => (
-                <option key={r.id} value={r.id}>
-                  SSH — {r.name} ({r.ssh_host})
-                </option>
-              ))}
-            </select>
+            <div className="session-context-pill" title={`${session.title} — ${session.root_path}`}>
+              <div className="project-row">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  {session.node.kind === "ssh" ? (
+                    <Server size={12} color="var(--status-warn)" style={{ flexShrink: 0 }} />
+                  ) : session.node.kind === "remote_daemon" ? (
+                    <Cpu size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                  ) : (
+                    <FolderGit2 size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                  )}
+                  <span className="tree-name" style={{ fontWeight: 500, fontSize: 12 }}>
+                    {session.title}
+                  </span>
+                </span>
+                <span className="tag">
+                  {session.node.kind === "ssh"
+                    ? `ssh · ${session.node.ssh_host}`
+                    : session.node.kind === "remote_daemon"
+                      ? `node · ${session.node.endpoint.replace(/^https?:\/\//, "")}`
+                      : "local"}
+                </span>
+              </div>
+              <div className="project-path">
+                {session.node.kind === "ssh"
+                  ? `${session.node.ssh_host}:${session.root_path}`
+                  : session.node.kind === "remote_daemon"
+                    ? `${session.node.endpoint.replace(/^https?:\/\//, "")}:${session.root_path}`
+                    : session.root_path}
+              </div>
+            </div>
           </div>
 
           <div className="seg-tabs">
@@ -375,12 +397,12 @@ export function RightSidebar({
               className={`seg-tab ${tab === "git" ? "active" : ""}`}
               onClick={() => {
                 setTab("git");
-                if (selectedEnv === "local") {
+                if (supportsGit) {
                   void loadGitStatus({ silent: gitRepos.length > 0 });
                 }
               }}
             >
-              Git {totalGitChanges > 0 ? `(${totalGitChanges})` : `(${project.repos.length})`}
+              Git ({gitCountLabel})
             </button>
             <button
               className={`seg-tab ${tab === "run" ? "active" : ""}`}
@@ -393,34 +415,15 @@ export function RightSidebar({
           <div className="pane-body">
             {tab === "files" && (
               <>
-                {activeRemote && (
-                  <div className="repo-card" style={{ marginBottom: 8 }}>
-                    <div className="project-row">
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
-                        <Server size={13} color="var(--status-warn)" />
-                        <span>{activeRemote.name}</span>
-                      </span>
-                      <button
-                        className="icon-btn active"
-                        style={{ padding: "2px 6px", fontSize: 11 }}
-                        onClick={() => onLaunchRemoteShell(activeRemote)}
-                        title={`Open SSH PTY on ${activeRemote.ssh_host}`}
-                      >
-                        <Terminal size={11} />
-                        SSH
-                      </button>
-                    </div>
-                    <div className="project-path" title={`${activeRemote.ssh_host}:${activeRemote.remote_path}`}>
-                      {activeRemote.ssh_host}:{activeRemote.remote_path}
-                    </div>
-                  </div>
-                )}
-
                 {fsError ? (
                   <div className="error-banner">{fsError}</div>
                 ) : loadingRoot && !dirMap[""] ? (
                   <div style={{ padding: 10, color: "var(--text-muted)" }}>
-                    {activeRemote ? `Connecting SFTP (${activeRemote.ssh_host})…` : "Scanning directory…"}
+                    {session.node.kind === "ssh"
+                      ? `Connecting SFTP (${session.node.ssh_host})…`
+                      : session.node.kind === "remote_daemon"
+                        ? "Connecting Harbor Node…"
+                        : "Scanning directory…"}
                   </div>
                 ) : (
                   renderTree("", 0)
@@ -430,11 +433,11 @@ export function RightSidebar({
 
             {tab === "git" && (
               <>
-                {activeRemote ? (
+                {session.node.kind === "ssh" ? (
                   <div style={{ padding: 10, color: "var(--text-muted)", fontSize: 12 }}>
-                    Multi-repo Git status is currently available in Local mode. Switch to Local or
-                    open an SSH shell on <code>{activeRemote.ssh_host}</code> to run remote Git
-                    commands.
+                    Multi-repo Git status is available on Local and Harbor Node sessions. Use the
+                    SSH terminal on <code>{session.node.ssh_host}</code> or run a remote{" "}
+                    <code>harbor-daemon --mode node</code> for native Git integration.
                   </div>
                 ) : gitError ? (
                   <div className="error-banner">{gitError}</div>
@@ -532,34 +535,41 @@ export function RightSidebar({
 
             {tab === "run" && (
               <>
-                {activeRemote ? (
-                  <>
-                    <div className="section-label">
-                      <span>Remote Commands</span>
-                    </div>
-                    {activeRemote.commands.length === 0 ? (
-                      <div style={{ padding: 6, fontSize: 12, color: "var(--text-muted)" }}>
-                        No remote commands configured.
-                      </div>
+                <div className="section-label">
+                  <span>Directory Commands</span>
+                </div>
+                {session.commands.length === 0 ? (
+                  <div style={{ padding: 6, fontSize: 12, color: "var(--text-muted)" }}>
+                    {session.node.kind === "local" ? (
+                      <>
+                        Define <code>[[commands]]</code> in <code>.harbor.toml</code> for one-click
+                        scripts in this directory.
+                      </>
                     ) : (
-                      activeRemote.commands.map((c) => (
-                        <button
-                          type="button"
-                          key={c.name}
-                          className="repo-card"
-                          style={{ width: "100%", textAlign: "left", cursor: "pointer" }}
-                          onClick={() => onRunRemoteCommand(activeRemote, c)}
-                          title={`Run "${c.cmd}" on ${activeRemote.ssh_host}`}
-                        >
-                          <div className="project-row">
-                            <span style={{ fontWeight: 500 }}>{c.name}</span>
-                            <Play size={12} color="var(--accent)" />
-                          </div>
-                          <div className="project-path">{c.cmd}</div>
-                        </button>
-                      ))
+                      "No commands configured for this target."
                     )}
+                  </div>
+                ) : (
+                  session.commands.map((c) => (
+                    <button
+                      type="button"
+                      key={c.name}
+                      className="repo-card"
+                      style={{ width: "100%", textAlign: "left", cursor: "pointer" }}
+                      onClick={() => onRunCommand(session, c)}
+                      title={`Run "${c.cmd}" in ${session.root_path}`}
+                    >
+                      <div className="project-row">
+                        <span style={{ fontWeight: 500 }}>{c.name}</span>
+                        <Play size={12} color="var(--accent)" />
+                      </div>
+                      <div className="project-path">{c.cmd}</div>
+                    </button>
+                  ))
+                )}
 
+                {session.node.kind === "ssh" && (
+                  <>
                     <div className="section-label" style={{ marginTop: 10 }}>
                       <span>Port Forwards</span>
                     </div>
@@ -568,15 +578,17 @@ export function RightSidebar({
                         {forwardError}
                       </div>
                     )}
-                    {activeRemote.forwards.length === 0 ? (
+                    {session.forwards.length === 0 ? (
                       <div style={{ padding: 6, fontSize: 12, color: "var(--text-muted)" }}>
                         No port forwards configured in <code>.harbor.toml</code>.
                       </div>
                     ) : (
-                      activeRemote.forwards.map((spec) => {
+                      session.forwards.map((spec) => {
                         const live = forwards.find((f) => f.name === spec.name);
                         const active = live?.active ?? false;
                         const busy = forwardBusy === spec.name;
+                        const sshHost =
+                          session.node.kind === "ssh" ? session.node.ssh_host : "";
                         return (
                           <div key={spec.name} className="repo-card">
                             <div className="project-row">
@@ -591,8 +603,9 @@ export function RightSidebar({
                                 onClick={() =>
                                   void handleToggleForward(
                                     live ?? {
-                                      project_id: project.id,
-                                      remote_id: activeRemote.id,
+                                      project_id: session.project_id,
+                                      session_id: session.id,
+                                      target_key: `${sshHost}:${session.root_path}`,
                                       name: spec.name,
                                       local_port: spec.local_port,
                                       remote_port: spec.remote_port,
@@ -607,8 +620,7 @@ export function RightSidebar({
                               </button>
                             </div>
                             <div className="project-path" style={{ marginTop: 2 }}>
-                              127.0.0.1:{spec.local_port} → {activeRemote.ssh_host}:
-                              {spec.remote_port}
+                              127.0.0.1:{spec.local_port} → {sshHost}:{spec.remote_port}
                             </div>
                             {live?.error && (
                               <div style={{ fontSize: 11, color: "var(--status-err)", marginTop: 2 }}>
@@ -618,35 +630,6 @@ export function RightSidebar({
                           </div>
                         );
                       })
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <div className="section-label">
-                      <span>Local Project Commands</span>
-                    </div>
-                    {project.commands.length === 0 ? (
-                      <div style={{ padding: 6, fontSize: 12, color: "var(--text-muted)" }}>
-                        Define <code>[[commands]]</code> in <code>.harbor.toml</code> for one-click
-                        project scripts.
-                      </div>
-                    ) : (
-                      project.commands.map((c) => (
-                        <button
-                          type="button"
-                          key={c.name}
-                          className="repo-card"
-                          style={{ width: "100%", textAlign: "left", cursor: "pointer" }}
-                          onClick={() => onRunLocalCommand(c)}
-                          title={`Run "${c.cmd}" in a new PTY session`}
-                        >
-                          <div className="project-row">
-                            <span style={{ fontWeight: 500 }}>{c.name}</span>
-                            <Play size={12} color="var(--accent)" />
-                          </div>
-                          <div className="project-path">{c.cmd}</div>
-                        </button>
-                      ))
                     )}
                   </>
                 )}

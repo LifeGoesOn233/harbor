@@ -249,6 +249,14 @@ class HarborWsManager {
     };
   }
 
+  resubscribeSession(sessionId: string) {
+    this.ensureConnected();
+    const current = this.ptyListeners.get(sessionId);
+    if (current && current.size > 0) {
+      this.sendControl({ type: "subscribe_session", session_id: sessionId });
+    }
+  }
+
   sendPtyInput(sessionId: string, text: string) {
     if (this.socket?.readyState !== WebSocket.OPEN) return;
     const payload = textEncoder.encode(text);
@@ -293,53 +301,7 @@ export const harborApi = {
       method: "DELETE",
     }),
 
-  listFiles: (projectId: string, relPath = "", remoteId?: string) => {
-    const params = new URLSearchParams({ path: relPath });
-    if (remoteId && remoteId !== "local") params.set("remote_id", remoteId);
-    return requestJson<FsListResponse>(
-      `/api/projects/${encodeURIComponent(projectId)}/fs/list?${params.toString()}`,
-    );
-  },
-
-  readFile: (projectId: string, relPath: string, remoteId?: string) => {
-    const params = new URLSearchParams({ path: relPath });
-    if (remoteId && remoteId !== "local") params.set("remote_id", remoteId);
-    return requestJson<FsReadResponse>(
-      `/api/projects/${encodeURIComponent(projectId)}/fs/read?${params.toString()}`,
-    );
-  },
-
   listSshHosts: () => requestJson<SshHostEntry[]>("/api/ssh/hosts"),
-
-  listRemoteForwards: (projectId: string, remoteId: string) =>
-    requestJson<PortForwardStatus[]>(
-      `/api/projects/${encodeURIComponent(projectId)}/remotes/${encodeURIComponent(remoteId)}/forwards`,
-    ),
-
-  startRemoteForward: (projectId: string, remoteId: string, name: string) =>
-    requestJson<PortForwardStatus>(
-      `/api/projects/${encodeURIComponent(projectId)}/remotes/${encodeURIComponent(remoteId)}/forwards/${encodeURIComponent(name)}/start`,
-      { method: "POST" },
-    ),
-
-  stopRemoteForward: (projectId: string, remoteId: string, name: string) =>
-    requestJson<PortForwardStatus>(
-      `/api/projects/${encodeURIComponent(projectId)}/remotes/${encodeURIComponent(remoteId)}/forwards/${encodeURIComponent(name)}/stop`,
-      { method: "POST" },
-    ),
-
-  getGitStatus: (projectId: string) =>
-    requestJson<ProjectGitStatusResponse>(
-      `/api/projects/${encodeURIComponent(projectId)}/git/status`,
-    ),
-
-  getGitDiff: (projectId: string, repo: string, file?: string, staged = false) => {
-    const params = new URLSearchParams({ repo, staged: String(staged) });
-    if (file) params.set("file", file);
-    return requestJson<GitDiffResponse>(
-      `/api/projects/${encodeURIComponent(projectId)}/git/diff?${params.toString()}`,
-    );
-  },
 
   listSessions: (projectId?: string) => {
     const qs = projectId ? `?${new URLSearchParams({ project_id: projectId }).toString()}` : "";
@@ -352,6 +314,17 @@ export const harborApi = {
       body: JSON.stringify(payload),
     }),
 
+  stopSession: (id: string) =>
+    requestJson<SessionSummary>(`/api/sessions/${encodeURIComponent(id)}/stop`, {
+      method: "POST",
+    }),
+
+  restartSession: (id: string, resume = false) =>
+    requestJson<SessionSummary>(`/api/sessions/${encodeURIComponent(id)}/restart`, {
+      method: "POST",
+      body: JSON.stringify({ resume }),
+    }),
+
   deleteSession: (id: string) =>
     requestJson<void>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: "DELETE",
@@ -362,4 +335,48 @@ export const harborApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  listSessionFiles: (sessionId: string, relPath = "") => {
+    const params = new URLSearchParams({ path: relPath });
+    return requestJson<FsListResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/fs/list?${params.toString()}`,
+    );
+  },
+
+  readSessionFile: (sessionId: string, relPath: string) => {
+    const params = new URLSearchParams({ path: relPath });
+    return requestJson<FsReadResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/fs/read?${params.toString()}`,
+    );
+  },
+
+  getSessionGitStatus: (sessionId: string) =>
+    requestJson<ProjectGitStatusResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/status`,
+    ),
+
+  getSessionGitDiff: (sessionId: string, repo: string, file?: string, staged = false) => {
+    const params = new URLSearchParams({ repo, staged: String(staged) });
+    if (file) params.set("file", file);
+    return requestJson<GitDiffResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/diff?${params.toString()}`,
+    );
+  },
+
+  listSessionForwards: (sessionId: string) =>
+    requestJson<PortForwardStatus[]>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/forwards`,
+    ),
+
+  startSessionForward: (sessionId: string, name: string) =>
+    requestJson<PortForwardStatus>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/forwards/${encodeURIComponent(name)}/start`,
+      { method: "POST" },
+    ),
+
+  stopSessionForward: (sessionId: string, name: string) =>
+    requestJson<PortForwardStatus>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/forwards/${encodeURIComponent(name)}/stop`,
+      { method: "POST" },
+    ),
 };

@@ -3,4 +3,4 @@
 /**
  * Daemon runtime health returned by `GET /api/health`.
  */
-export type HealthResponse = { status: string, version: string, protocol_version: number, pid: number, uptime_secs: number, data_dir: string, };
+export type HealthResponse = { status: string, mode: string, version: string, protocol_version: number, pid: number, uptime_secs: number, data_dir: string, };

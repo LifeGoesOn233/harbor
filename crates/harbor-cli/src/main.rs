@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use harbor_protocol::{
     AgentHookRequest, CreateSessionRequest, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT,
-    HealthResponse, Project, RegisterProjectRequest, SessionState, SessionSummary,
+    HealthResponse, NodeRef, Project, RegisterProjectRequest, SessionState, SessionSummary,
 };
 
 #[derive(Debug, Parser)]
@@ -70,6 +70,14 @@ enum SessionAction {
     /// Spawn a new TUI agent or shell session inside a project
     New {
         project_id: String,
+        #[arg(long, default_value = "local")]
+        node: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long, default_value = "shell")]
         preset: String,
         #[arg(long)]
@@ -121,19 +129,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("No projects registered. Run `harbor projects add <path>`.");
                 } else {
                     for p in projects {
-                        let repo_list = if p.repos.is_empty() {
-                            "plain-dir".to_string()
-                        } else {
-                            p.repos
-                                .iter()
-                                .map(|r| {
-                                    let b = r.branch.as_deref().unwrap_or("detached");
-                                    format!("{}[{}]", r.name, b)
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        };
-                        println!("{}  {}  ({})  {}", p.id, p.name, repo_list, p.root_path);
+                        let loc = p
+                            .locations
+                            .first()
+                            .map(|l| l.root_path.as_str())
+                            .unwrap_or("abstract");
+                        println!("{}  {}  ({} locations)  {}", p.id, p.name, p.locations.len(), loc);
                     }
                 }
             }
@@ -141,8 +142,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let project: Project = client
                     .post(format!("{base}/api/projects"))
                     .json(&RegisterProjectRequest {
-                        root_path: path,
                         name,
+                        root_path: Some(path),
+                        node: Some(NodeRef::Local),
                     })
                     .send()
                     .await?
@@ -153,10 +155,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", serde_json::to_string_pretty(&project)?);
                 } else {
                     println!(
-                        "Registered project '{}' ({}, {} repo(s))",
+                        "Registered project '{}' ({}, {} location(s))",
                         project.name,
                         project.id,
-                        project.repos.len()
+                        project.locations.len()
                     );
                 }
             }
@@ -197,20 +199,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             SessionAction::New {
                 project_id,
+                node,
+                host,
+                endpoint,
+                path,
                 preset,
                 cwd_rel,
                 title,
             } => {
+                let node_ref = match node.as_str() {
+                    "ssh" => NodeRef::Ssh {
+                        ssh_host: host.ok_or("--host is required when --node=ssh")?,
+                    },
+                    "node" | "remote_daemon" => NodeRef::RemoteDaemon {
+                        endpoint: endpoint.ok_or("--endpoint is required when --node=remote_daemon")?,
+                    },
+                    _ => NodeRef::Local,
+                };
                 let session: SessionSummary = client
                     .post(format!("{base}/api/sessions"))
                     .json(&CreateSessionRequest {
                         project_id,
+                        node: path.as_ref().map(|_| node_ref),
+                        root_path: path,
                         preset_id: Some(preset),
                         command: None,
                         args: None,
                         cwd_rel,
-                        remote_target_id: None,
                         title,
+                        commands: Vec::new(),
+                        forwards: Vec::new(),
                         cols: None,
                         rows: None,
                     })

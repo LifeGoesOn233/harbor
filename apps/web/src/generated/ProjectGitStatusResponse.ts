@@ -2,6 +2,6 @@
 import type { RepoGitStatus } from "./RepoGitStatus";
 
 /**
- * Aggregated multi-repo Git status for `GET /api/projects/{id}/git/status`.
+ * Aggregated multi-repo Git status for `GET /api/sessions/{id}/git/status`.
  */
-export type ProjectGitStatusResponse = { project_id: string, repos: Array<RepoGitStatus>, };
+export type ProjectGitStatusResponse = { project_id: string, session_id: string | null, repos: Array<RepoGitStatus>, };

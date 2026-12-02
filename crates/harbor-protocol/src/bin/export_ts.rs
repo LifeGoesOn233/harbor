@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use harbor_protocol::{
     AgentHookRequest, AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry,
     FsListResponse, FsReadResponse, GitDiffResponse, GitFileChange, GitFileStatusKind, GitRepoRef,
-    HealthResponse, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
-    ProjectGitStatusResponse, ProjectLayoutKind, RegisterProjectRequest, RemoteTarget,
-    RepoGitStatus, SessionKind, SessionState, SessionSummary, SshHostEntry, WsClientEvent,
-    WsServerEvent,
+    HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse, NodeRef, PasteSessionRequest,
+    PortForwardSpec, PortForwardStatus, Project, ProjectGitStatusResponse, ProjectLayoutKind,
+    RegisterProjectRequest, RemoteTarget, RepoGitStatus, RestartSessionRequest, SessionKind,
+    SessionLocation, SessionState, SessionSummary, SshHostEntry, WsClientEvent, WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::default().with_out_dir(&out_dir);
 
     HealthResponse::export_all(&cfg)?;
+    NodeRef::export_all(&cfg)?;
     GitRepoRef::export_all(&cfg)?;
     PortForwardSpec::export_all(&cfg)?;
     PortForwardStatus::export_all(&cfg)?;
@@ -26,12 +27,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     RemoteTarget::export_all(&cfg)?;
     SshHostEntry::export_all(&cfg)?;
     ProjectLayoutKind::export_all(&cfg)?;
+    SessionLocation::export_all(&cfg)?;
     Project::export_all(&cfg)?;
     RegisterProjectRequest::export_all(&cfg)?;
     SessionKind::export_all(&cfg)?;
     SessionState::export_all(&cfg)?;
     SessionSummary::export_all(&cfg)?;
     CreateSessionRequest::export_all(&cfg)?;
+    RestartSessionRequest::export_all(&cfg)?;
+    NodeDiscoverResponse::export_all(&cfg)?;
+    NodeCreateSessionRequest::export_all(&cfg)?;
     PasteSessionRequest::export_all(&cfg)?;
     AgentHookRequest::export_all(&cfg)?;
     AgentPreset::export_all(&cfg)?;

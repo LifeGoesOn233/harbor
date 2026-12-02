@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
 pub const DEFAULT_DAEMON_PORT: u16 = 4747;
 
@@ -15,6 +15,7 @@ pub const FRAME_PTY_RESIZE: u8 = 0x03;
 #[ts(export)]
 pub struct HealthResponse {
     pub status: String,
+    pub mode: String,
     pub version: String,
     pub protocol_version: u32,
     pub pid: u32,
@@ -79,19 +80,36 @@ pub enum ProjectLayoutKind {
     MultiRepo,
 }
 
-/// A top-level Project (itself a flat local workspace root, no extra workspace nesting).
+/// Compute execution target for a Session or Node (local, L1 SSH, or L2 remote `harbor-daemon` Node).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum NodeRef {
+    Local,
+    Ssh { ssh_host: String },
+    RemoteDaemon { endpoint: String },
+}
+
+/// Remembered `(node, root_path)` location associated with a Project for 1-click Session creation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionLocation {
+    pub id: String,
+    pub label: String,
+    pub node: NodeRef,
+    pub root_path: String,
+    pub commands: Vec<CommandSpec>,
+    pub forwards: Vec<PortForwardSpec>,
+}
+
+/// Logical Project grouping 0..N persisted Sessions (local, SSH, or remote Harbor Nodes).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Project {
     pub id: String,
     pub name: String,
-    pub root_path: String,
     pub pinned: bool,
-    pub layout_kind: ProjectLayoutKind,
-    pub repos: Vec<GitRepoRef>,
-    pub remotes: Vec<RemoteTarget>,
-    pub commands: Vec<CommandSpec>,
-    pub has_config_file: bool,
+    pub locations: Vec<SessionLocation>,
     pub created_at: String,
 }
 
@@ -99,8 +117,11 @@ pub struct Project {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RegisterProjectRequest {
-    pub root_path: String,
     pub name: Option<String>,
+    #[serde(default)]
+    pub root_path: Option<String>,
+    #[serde(default)]
+    pub node: Option<NodeRef>,
 }
 
 /// Kind of terminal / agent session running under a Project.
@@ -111,9 +132,10 @@ pub enum SessionKind {
     LocalAgentTui,
     LocalShell,
     RemoteSshShell,
+    RemoteNodePty,
 }
 
-/// Live activity status for a TUI agent or shell session.
+/// Live or persisted activity status for a TUI agent or shell session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -122,10 +144,11 @@ pub enum SessionState {
     WaitingApproval,
     Idle,
     Done,
+    Stopped,
     Exited,
 }
 
-/// A managed TUI Agent or Shell session owned by `harbor-daemon`.
+/// A managed TUI Agent or Shell session persisted by Hub and executed on a Node.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SessionSummary {
@@ -133,12 +156,17 @@ pub struct SessionSummary {
     pub project_id: String,
     pub title: String,
     pub kind: SessionKind,
+    pub node: NodeRef,
+    pub root_path: String,
     pub preset_id: Option<String>,
     pub command: String,
-    pub remote_target_id: Option<String>,
+    pub args: Vec<String>,
     pub cwd: String,
     pub state: SessionState,
     pub exit_code: Option<i32>,
+    pub repos: Vec<GitRepoRef>,
+    pub commands: Vec<CommandSpec>,
+    pub forwards: Vec<PortForwardSpec>,
     pub created_at: String,
 }
 
@@ -147,14 +175,51 @@ pub struct SessionSummary {
 #[ts(export)]
 pub struct CreateSessionRequest {
     pub project_id: String,
+    #[serde(default)]
+    pub node: Option<NodeRef>,
+    #[serde(default)]
+    pub root_path: Option<String>,
     pub preset_id: Option<String>,
     pub command: Option<String>,
     pub args: Option<Vec<String>>,
-    /// Optional subpath relative to the project root (e.g., `"repo-a-worktree"`).
+    /// Optional subpath relative to `root_path` (e.g., `"repo-core"`).
     pub cwd_rel: Option<String>,
-    /// Optional Remote Target ID from `.harbor.toml` to launch an SSH session on.
+    pub title: Option<String>,
     #[serde(default)]
-    pub remote_target_id: Option<String>,
+    pub commands: Vec<CommandSpec>,
+    #[serde(default)]
+    pub forwards: Vec<PortForwardSpec>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+}
+
+/// Request payload for `POST /api/sessions/{id}/restart`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RestartSessionRequest {
+    #[serde(default)]
+    pub resume: bool,
+}
+
+/// Response returned by `GET /node/discover` on a remote Harbor Node.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeDiscoverResponse {
+    pub layout_kind: ProjectLayoutKind,
+    pub repos: Vec<GitRepoRef>,
+}
+
+/// Payload forwarded from Hub to a remote Harbor Node (`POST /node/sessions`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeCreateSessionRequest {
+    pub session_id: Option<String>,
+    pub project_id: String,
+    pub root_path: String,
+    pub preset_id: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub cwd_rel: Option<String>,
     pub title: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
@@ -194,7 +259,7 @@ pub struct FsEntry {
     pub is_symlink: bool,
 }
 
-/// Response payload for `GET /api/projects/{id}/fs/list`.
+/// Response payload for `GET /api/sessions/{id}/fs/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FsListResponse {
@@ -202,7 +267,7 @@ pub struct FsListResponse {
     pub entries: Vec<FsEntry>,
 }
 
-/// Response payload for `GET /api/projects/{id}/fs/read`.
+/// Response payload for `GET /api/sessions/{id}/fs/read`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FsReadResponse {
@@ -252,15 +317,17 @@ pub struct RepoGitStatus {
     pub changes: Vec<GitFileChange>,
 }
 
-/// Aggregated multi-repo Git status for `GET /api/projects/{id}/git/status`.
+/// Aggregated multi-repo Git status for `GET /api/sessions/{id}/git/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ProjectGitStatusResponse {
     pub project_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub repos: Vec<RepoGitStatus>,
 }
 
-/// Unified diff output for `GET /api/projects/{id}/git/diff`.
+/// Unified diff output for `GET /api/sessions/{id}/git/diff`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct GitDiffResponse {
@@ -288,12 +355,14 @@ pub struct SshHostEntry {
     pub port: Option<u16>,
 }
 
-/// Runtime status for a managed SSH local port forward (`ssh -N -L`).
+/// Runtime status for a managed SSH local port forward (`ssh -N -L`), deduplicated by `target_key`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct PortForwardStatus {
     pub project_id: String,
-    pub remote_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub target_key: String,
     pub name: String,
     pub local_port: u16,
     pub remote_port: u16,

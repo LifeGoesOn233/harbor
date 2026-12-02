@@ -14,9 +14,11 @@ import type {
   AgentPreset,
   CommandSpec,
   HealthResponse,
+  NodeRef,
   Project,
-  RemoteTarget,
+  SessionLocation,
   SessionSummary,
+  SshHostEntry,
 } from "./generated";
 
 interface ProjectViewState {
@@ -33,20 +35,44 @@ const EMPTY_PROJECT_VIEW: ProjectViewState = {
   splitMode: false,
 };
 
+type ProjectInitMode = "empty" | "local" | "ssh" | "remote_daemon";
+type SessionNodeMode = "local" | "ssh" | "remote_daemon";
+
+function buildNodeRef(mode: SessionNodeMode, sshHost: string, endpoint: string): NodeRef {
+  if (mode === "ssh") {
+    return { kind: "ssh", ssh_host: sshHost.trim() };
+  }
+  if (mode === "remote_daemon") {
+    return { kind: "remote_daemon", endpoint: endpoint.trim() };
+  }
+  return { kind: "local" };
+}
+
+function sessionTargetSignature(s: SessionSummary | null): string | null {
+  if (!s) return null;
+  const host =
+    s.node.kind === "ssh"
+      ? `ssh:${s.node.ssh_host}`
+      : s.node.kind === "remote_daemon"
+        ? `node:${s.node.endpoint}`
+        : "local";
+  return `${host}::${s.root_path}`;
+}
+
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [presets, setPresets] = useState<AgentPreset[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
-  const [selectedEnv, setSelectedEnv] = useState<string>("local");
 
   // Four-pane visibility & widths
   const [showLeft, setShowLeft] = useState(true);
   const [showPreview, setShowPreview] = useState(false);
   const [showRight, setShowRight] = useState(true);
-  const [leftWidth, setLeftWidth] = useState(250);
+  const [leftWidth, setLeftWidth] = useState(255);
   const [previewWidth, setPreviewWidth] = useState(480);
   const [rightWidth, setRightWidth] = useState(280);
   const [viewportWidth, setViewportWidth] = useState(() =>
@@ -67,20 +93,37 @@ export function App() {
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const lastPreviewSignatureRef = useRef<string | null>(null);
 
-  // Add project modal
+  // Create Project modal
   const [showAddModal, setShowAddModal] = useState(false);
-  const [newPath, setNewPath] = useState("");
+  const [newProjMode, setNewProjMode] = useState<ProjectInitMode>("local");
   const [newName, setNewName] = useState("");
+  const [newPath, setNewPath] = useState("");
+  const [newSshHost, setNewSshHost] = useState("");
+  const [newNodeEndpoint, setNewNodeEndpoint] = useState("");
   const [addError, setAddError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // New Session modal
+  const [showSessionModal, setShowSessionModal] = useState(false);
+  const [sessionModalProjectId, setSessionModalProjectId] = useState<string | null>(null);
+  const [sessionMode, setSessionMode] = useState<SessionNodeMode>("local");
+  const [sessionPresetId, setSessionPresetId] = useState<string>("shell");
+  const [sessionPath, setSessionPath] = useState("");
+  const [sessionSshHost, setSessionSshHost] = useState("");
+  const [sessionEndpoint, setSessionEndpoint] = useState("");
+  const [sessionTitle, setSessionTitle] = useState("");
+  const [sessionCommands, setSessionCommands] = useState<CommandSpec[]>([]);
+  const [sessionForwards, setSessionForwards] = useState<SessionLocation["forwards"]>([]);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [sessionSubmitting, setSessionSubmitting] = useState(false);
 
   const updateProjectView = useCallback(
     (projectId: string, updater: (prev: ProjectViewState) => ProjectViewState) => {
       setProjectViews((prev) => {
         const current = prev[projectId] ?? EMPTY_PROJECT_VIEW;
-        const next = updater(current);
-        return { ...prev, [projectId]: next };
+        return { ...prev, [projectId]: updater(current) };
       });
     },
     [],
@@ -88,16 +131,18 @@ export function App() {
 
   const refreshData = useCallback(async () => {
     try {
-      const [h, ps, prs, ss] = await Promise.all([
+      const [h, ps, prs, ss, hosts] = await Promise.all([
         harborApi.health(),
         harborApi.listProjects(),
         harborApi.listPresets(),
         harborApi.listSessions(),
+        harborApi.listSshHosts().catch(() => [] as SshHostEntry[]),
       ]);
       setHealth(h);
       setProjects(ps);
       setPresets(prs);
       setSessions(ss);
+      setSshHosts(hosts);
       setActiveProjectId((curr) => {
         if (curr && ps.some((p) => p.id === curr)) return curr;
         return ps[0]?.id ?? null;
@@ -151,7 +196,6 @@ export function App() {
     const unsubNotifyClick = onDesktopNotificationClick(({ projectId, sessionId }) => {
       if (projectId) {
         setActiveProjectId(projectId);
-        setSelectedEnv("local");
         if (sessionId) {
           updateProjectView(projectId, (prev) => ({
             ...prev,
@@ -174,7 +218,6 @@ export function App() {
     return () => window.removeEventListener("resize", onWindowResize);
   }, []);
 
-  // Global keyboard shortcuts for toggling panes: Cmd/Ctrl + B / E / J
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -207,22 +250,30 @@ export function App() {
   const focusedSessionId = currentView.focusedSessionId;
   const splitMode = currentView.splitMode;
 
-  const effectivePasteSessionId =
-    (focusedSessionId && activeProjectSessions.some((s) => s.id === focusedSessionId)
-      ? focusedSessionId
-      : null) ??
-    (activeSessionId && activeProjectSessions.some((s) => s.id === activeSessionId)
-      ? activeSessionId
-      : null) ??
-    activeProjectSessions[0]?.id ??
+  const focusedSession =
+    (focusedSessionId && activeProjectSessions.find((s) => s.id === focusedSessionId)) ||
+    (activeSessionId && activeProjectSessions.find((s) => s.id === activeSessionId)) ||
+    activeProjectSessions[0] ||
     null;
+
+  const effectivePasteSessionId =
+    focusedSession && focusedSession.state !== "stopped" && focusedSession.state !== "exited"
+      ? focusedSession.id
+      : null;
   effectivePasteRef.current = effectivePasteSessionId;
+
+  // Clear preview if the focused session moved to a different <node, root_path>
+  const currentTargetSig = sessionTargetSignature(focusedSession);
+  useEffect(() => {
+    if (lastPreviewSignatureRef.current !== currentTargetSig) {
+      lastPreviewSignatureRef.current = currentTargetSig;
+      setPreviewTarget(null);
+      setPreviewError(null);
+    }
+  }, [currentTargetSig]);
 
   const handleSelectProject = (id: string) => {
     setActiveProjectId(id);
-    setSelectedEnv("local");
-    setPreviewTarget(null);
-    setPreviewError(null);
     setSpawnError(null);
   };
 
@@ -235,22 +286,30 @@ export function App() {
     }
   };
 
-  const handleRegisterProject = async (e: React.FormEvent) => {
+  const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPath.trim()) return;
+    if (newProjMode !== "empty" && !newPath.trim()) return;
+    if (newProjMode === "empty" && !newName.trim()) return;
     setSubmitting(true);
     setAddError(null);
     try {
-      const created = await harborApi.registerProject({
-        root_path: newPath.trim(),
-        name: newName.trim() ? newName.trim() : null,
-      });
+      const payload =
+        newProjMode === "empty"
+          ? { name: newName.trim(), root_path: null, node: null }
+          : {
+              name: newName.trim() ? newName.trim() : null,
+              root_path: newPath.trim(),
+              node: buildNodeRef(newProjMode, newSshHost, newNodeEndpoint),
+            };
+      const created = await harborApi.registerProject(payload);
       setShowAddModal(false);
       setNewPath("");
       setNewName("");
+      setNewSshHost("");
+      setNewNodeEndpoint("");
+      setNewProjMode("local");
       await refreshData();
       setActiveProjectId(created.id);
-      setSelectedEnv("local");
     } catch (err) {
       setAddError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -258,154 +317,243 @@ export function App() {
     }
   };
 
-  const handleLaunchPreset = async (preset: AgentPreset, cwdRel?: string) => {
-    if (!activeProject) return;
+  const applyLocationToSessionModal = (loc: SessionLocation) => {
+    setSessionPath(loc.root_path);
+    setSessionCommands(loc.commands);
+    setSessionForwards(loc.forwards);
+    if (loc.node.kind === "ssh") {
+      setSessionMode("ssh");
+      setSessionSshHost(loc.node.ssh_host);
+      setSessionEndpoint("");
+      setSessionPresetId("shell");
+    } else if (loc.node.kind === "remote_daemon") {
+      setSessionMode("remote_daemon");
+      setSessionEndpoint(loc.node.endpoint);
+      setSessionSshHost("");
+    } else {
+      setSessionMode("local");
+      setSessionSshHost("");
+      setSessionEndpoint("");
+    }
+  };
+
+  const openNewSessionModal = (projectId: string, presetNode?: NodeRef, presetPath?: string) => {
+    const proj = projects.find((p) => p.id === projectId) ?? activeProject;
+    if (!proj) return;
+    if (proj.id !== activeProjectId) {
+      setActiveProjectId(proj.id);
+    }
+    setSessionModalProjectId(proj.id);
+    setSessionError(null);
+    setSessionTitle("");
+
+    const defaultPreset = presets.some((p) => p.id === "claude-code")
+      ? "claude-code"
+      : (presets[0]?.id ?? "shell");
+
+    if (presetNode && presetPath) {
+      const matchedLoc = proj.locations.find(
+        (l) => l.root_path === presetPath && l.node.kind === presetNode.kind,
+      );
+      setSessionCommands(matchedLoc?.commands ?? []);
+      setSessionForwards(matchedLoc?.forwards ?? []);
+      setSessionPath(presetPath);
+      if (presetNode.kind === "ssh") {
+        setSessionMode("ssh");
+        setSessionSshHost(presetNode.ssh_host);
+        setSessionEndpoint("");
+        setSessionPresetId("shell");
+      } else if (presetNode.kind === "remote_daemon") {
+        setSessionMode("remote_daemon");
+        setSessionEndpoint(presetNode.endpoint);
+        setSessionSshHost("");
+        setSessionPresetId(defaultPreset);
+      } else {
+        setSessionMode("local");
+        setSessionSshHost("");
+        setSessionEndpoint("");
+        setSessionPresetId(defaultPreset);
+      }
+    } else if (focusedSession && focusedSession.project_id === proj.id) {
+      setSessionPath(focusedSession.root_path);
+      setSessionCommands(focusedSession.commands);
+      setSessionForwards(focusedSession.forwards);
+      if (focusedSession.node.kind === "ssh") {
+        setSessionMode("ssh");
+        setSessionSshHost(focusedSession.node.ssh_host);
+        setSessionEndpoint("");
+        setSessionPresetId("shell");
+      } else if (focusedSession.node.kind === "remote_daemon") {
+        setSessionMode("remote_daemon");
+        setSessionEndpoint(focusedSession.node.endpoint);
+        setSessionSshHost("");
+        setSessionPresetId(defaultPreset);
+      } else {
+        setSessionMode("local");
+        setSessionSshHost("");
+        setSessionEndpoint("");
+        setSessionPresetId(defaultPreset);
+      }
+    } else if (proj.locations[0]) {
+      setSessionPresetId(proj.locations[0].node.kind === "ssh" ? "shell" : defaultPreset);
+      applyLocationToSessionModal(proj.locations[0]);
+    } else {
+      setSessionMode("local");
+      setSessionPath("");
+      setSessionSshHost("");
+      setSessionEndpoint("");
+      setSessionCommands([]);
+      setSessionForwards([]);
+      setSessionPresetId(defaultPreset);
+    }
+    setShowSessionModal(true);
+  };
+
+  const spawnAndActivateSession = async (payload: Parameters<typeof harborApi.createSession>[0]) => {
     setSpawnError(null);
+    const created = await harborApi.createSession(payload);
+    setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
+    updateProjectView(created.project_id, (prev) => ({
+      ...prev,
+      activeSessionId: created.id,
+      focusedSessionId: created.id,
+    }));
+    await refreshData();
+    return created;
+  };
+
+  const handleLaunchNewSessionModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetProjectId = sessionModalProjectId ?? activeProjectId;
+    if (!targetProjectId || !sessionPath.trim()) return;
+    setSessionSubmitting(true);
+    setSessionError(null);
     try {
-      const created = await harborApi.createSession({
+      const node = buildNodeRef(sessionMode, sessionSshHost, sessionEndpoint);
+      await spawnAndActivateSession({
+        project_id: targetProjectId,
+        node,
+        root_path: sessionPath.trim(),
+        preset_id: sessionMode === "ssh" ? "shell" : sessionPresetId,
+        command: null,
+        args: null,
+        cwd_rel: null,
+        title: sessionTitle.trim() ? sessionTitle.trim() : null,
+        commands: sessionCommands,
+        forwards: sessionForwards,
+        cols: 120,
+        rows: 36,
+      });
+      setShowSessionModal(false);
+    } catch (err) {
+      setSessionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSessionSubmitting(false);
+    }
+  };
+
+  const handleLaunchPresetAtLocation = async (
+    preset: AgentPreset,
+    loc: SessionLocation,
+    cwdRel?: string,
+  ) => {
+    if (!activeProject) return;
+    try {
+      await spawnAndActivateSession({
         project_id: activeProject.id,
-        preset_id: preset.id,
+        node: loc.node,
+        root_path: loc.root_path,
+        preset_id: loc.node.kind === "ssh" ? "shell" : preset.id,
         command: null,
         args: null,
         cwd_rel: cwdRel && cwdRel !== "." ? cwdRel : null,
-        remote_target_id: null,
         title: null,
+        commands: loc.commands,
+        forwards: loc.forwards,
         cols: 120,
         rows: 36,
       });
-      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-      updateProjectView(activeProject.id, (prev) => ({
-        ...prev,
-        activeSessionId: created.id,
-        focusedSessionId: created.id,
-      }));
     } catch (err) {
       setSpawnError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleRunLocalCommand = async (cmd: CommandSpec) => {
-    if (!activeProject) return;
-    setSpawnError(null);
+  const handleLaunchShellInSession = async (base: SessionSummary, cwdRel?: string) => {
     try {
-      const created = await harborApi.createSession({
-        project_id: activeProject.id,
-        preset_id: null,
-        command: "/bin/bash",
-        args: ["-lc", cmd.cmd],
-        cwd_rel: null,
-        remote_target_id: null,
-        title: cmd.name,
-        cols: 120,
-        rows: 36,
-      });
-      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-      updateProjectView(activeProject.id, (prev) => ({
-        ...prev,
-        activeSessionId: created.id,
-        focusedSessionId: created.id,
-      }));
-    } catch (err) {
-      setSpawnError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleLaunchRemoteShell = async (remote: RemoteTarget) => {
-    if (!activeProject) return;
-    setSpawnError(null);
-    try {
-      const created = await harborApi.createSession({
-        project_id: activeProject.id,
-        preset_id: null,
+      await spawnAndActivateSession({
+        project_id: base.project_id,
+        node: base.node,
+        root_path: base.root_path,
+        preset_id: "shell",
         command: null,
         args: null,
-        cwd_rel: null,
-        remote_target_id: remote.id,
-        title: `SSH · ${remote.name}`,
+        cwd_rel: cwdRel && cwdRel !== "." ? cwdRel : null,
+        title:
+          base.node.kind === "ssh"
+            ? `SSH · ${base.node.ssh_host}`
+            : base.node.kind === "remote_daemon"
+              ? `Node Shell`
+              : null,
+        commands: base.commands,
+        forwards: base.forwards,
         cols: 120,
         rows: 36,
       });
-      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-      updateProjectView(activeProject.id, (prev) => ({
-        ...prev,
-        activeSessionId: created.id,
-        focusedSessionId: created.id,
-      }));
     } catch (err) {
       setSpawnError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleRunRemoteCommand = async (remote: RemoteTarget, cmd: CommandSpec) => {
-    if (!activeProject) return;
-    setSpawnError(null);
+  const handleRunCommand = async (base: SessionSummary, cmd: CommandSpec) => {
     try {
-      const created = await harborApi.createSession({
-        project_id: activeProject.id,
+      const shellCmd =
+        base.node.kind === "ssh"
+          ? { command: cmd.cmd, args: [] as string[] }
+          : processShellWrapper(cmd.cmd);
+      await spawnAndActivateSession({
+        project_id: base.project_id,
+        node: base.node,
+        root_path: base.root_path,
         preset_id: null,
-        command: cmd.cmd,
-        args: null,
+        command: shellCmd.command,
+        args: shellCmd.args,
         cwd_rel: null,
-        remote_target_id: remote.id,
-        title: `${remote.name} · ${cmd.name}`,
+        title: cmd.name,
+        commands: base.commands,
+        forwards: base.forwards,
         cols: 120,
         rows: 36,
       });
-      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-      updateProjectView(activeProject.id, (prev) => ({
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopSession = async (id: string) => {
+    try {
+      const stopped = await harborApi.stopSession(id);
+      setSessions((prev) => prev.map((s) => (s.id === id ? stopped : s)));
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRestartSession = async (session: SessionSummary, resume = false) => {
+    try {
+      const restarted = await harborApi.restartSession(session.id, resume);
+      setSessions((prev) => prev.map((s) => (s.id === restarted.id ? restarted : s)));
+      harborWs.resubscribeSession(restarted.id);
+      updateProjectView(restarted.project_id, (prev) => ({
         ...prev,
-        activeSessionId: created.id,
-        focusedSessionId: created.id,
+        activeSessionId: restarted.id,
+        focusedSessionId: restarted.id,
       }));
     } catch (err) {
       setSpawnError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const handleRestartSession = async (session: SessionSummary) => {
-    const preset = presets.find((p) => p.id === session.preset_id);
-    const remote = session.remote_target_id
-      ? activeProject?.remotes.find((r) => r.id === session.remote_target_id)
-      : undefined;
-    const matchedRemoteCmd = remote?.commands.find(
-      (c) =>
-        session.title === `${remote.name} · ${c.name}` ||
-        session.command === `ssh ${remote.ssh_host} · ${c.cmd}`,
-    );
-    const matchedCmd = !preset && !remote
-      ? activeProject?.commands.find((c) => c.name === session.title)
-      : undefined;
-    await handleKillSession(session.id);
-    if (preset) {
-      await handleLaunchPreset(preset);
-    } else if (remote && matchedRemoteCmd) {
-      await handleRunRemoteCommand(remote, matchedRemoteCmd);
-    } else if (remote) {
-      await handleLaunchRemoteShell(remote);
-    } else if (matchedCmd) {
-      await handleRunLocalCommand(matchedCmd);
-    } else if (activeProject) {
-      const created = await harborApi.createSession({
-        project_id: activeProject.id,
-        preset_id: null,
-        command: session.command,
-        args: [],
-        cwd_rel: null,
-        remote_target_id: null,
-        title: session.title,
-        cols: 120,
-        rows: 36,
-      });
-      setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-      updateProjectView(activeProject.id, (prev) => ({
-        ...prev,
-        activeSessionId: created.id,
-        focusedSessionId: created.id,
-      }));
-    }
-  };
-
-  const handleKillSession = async (id: string) => {
+  const handleDeleteSession = async (id: string) => {
     try {
       await harborApi.deleteSession(id);
       setSessions((prev) => prev.filter((s) => s.id !== id));
@@ -447,13 +595,12 @@ export function App() {
   };
 
   const handleSelectFile = async (relPath: string) => {
-    if (!activeProject) return;
+    if (!focusedSession) return;
     setShowPreview(true);
     setPreviewLoading(true);
     setPreviewError(null);
     try {
-      const remoteId = selectedEnv !== "local" ? selectedEnv : undefined;
-      const res = await harborApi.readFile(activeProject.id, relPath, remoteId);
+      const res = await harborApi.readSessionFile(focusedSession.id, relPath);
       setPreviewTarget({ kind: "file", data: res });
     } catch (err) {
       setPreviewTarget(null);
@@ -464,12 +611,12 @@ export function App() {
   };
 
   const handleSelectDiff = async (repoRelPath: string, filePath?: string, staged = false) => {
-    if (!activeProject) return;
+    if (!focusedSession) return;
     setShowPreview(true);
     setPreviewLoading(true);
     setPreviewError(null);
     try {
-      const res = await harborApi.getGitDiff(activeProject.id, repoRelPath, filePath, staged);
+      const res = await harborApi.getSessionGitDiff(focusedSession.id, repoRelPath, filePath, staged);
       setPreviewTarget({ kind: "diff", data: res });
     } catch (err) {
       setPreviewTarget(null);
@@ -548,7 +695,6 @@ export function App() {
     };
   };
 
-  // Clamp side pane widths so the central Agent stage always retains at least 260px
   const rawLeft = showLeft ? leftWidth : 0;
   const rawPreview = showPreview ? previewWidth : 0;
   const rawRight = showRight ? rightWidth : 0;
@@ -561,6 +707,9 @@ export function App() {
   const displayLeftWidth = Math.round(rawLeft * scale);
   const displayPreviewWidth = Math.round(rawPreview * scale);
   const displayRightWidth = Math.round(rawRight * scale);
+
+  const modalProject =
+    projects.find((p) => p.id === (sessionModalProjectId ?? activeProjectId)) ?? activeProject;
 
   return (
     <div className="harbor-shell">
@@ -575,13 +724,21 @@ export function App() {
             {activeProject ? (
               <>
                 <span className="breadcrumb-name">{activeProject.name}</span>
-                <span className="tag">
-                  {activeProject.layout_kind === "multi_repo"
-                    ? `multi-repo (${activeProject.repos.length})`
-                    : activeProject.layout_kind === "single_repo"
-                      ? `single-repo · ${activeProject.repos[0]?.branch ?? "git"}`
-                      : "plain-dir"}
-                </span>
+                {focusedSession ? (
+                  <span className="tag">
+                    {focusedSession.node.kind === "remote_daemon"
+                      ? `node · ${focusedSession.title}`
+                      : focusedSession.node.kind === "ssh"
+                        ? `ssh · ${focusedSession.node.ssh_host}`
+                        : focusedSession.repos.length > 1
+                          ? `multi-repo (${focusedSession.repos.length})`
+                          : focusedSession.repos.length === 1
+                            ? `git · ${focusedSession.repos[0]?.branch ?? "repo"}`
+                            : focusedSession.title}
+                  </span>
+                ) : (
+                  <span className="tag">{activeProjectSessions.length} sessions</span>
+                )}
               </>
             ) : (
               <span>No project selected</span>
@@ -596,7 +753,7 @@ export function App() {
           >
             <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
             {health
-              ? `daemon v${health.version} · ${sessions.length} pty`
+              ? `daemon v${health.version} · ${sessions.length} session`
               : "daemon offline"}
           </div>
 
@@ -644,14 +801,12 @@ export function App() {
                 projects={projects}
                 sessions={sessions}
                 activeProjectId={activeProjectId}
-                activeSessionId={effectivePasteSessionId}
-                presets={presets}
+                activeSessionId={focusedSession?.id ?? null}
                 onSelectProject={handleSelectProject}
-                onDeleteProject={handleDeleteProject}
+                onDeleteProject={(id) => void handleDeleteProject(id)}
                 onSelectSession={(projectId, sessionId) => {
                   if (projectId !== activeProjectId) {
                     setActiveProjectId(projectId);
-                    setSelectedEnv("local");
                   }
                   updateProjectView(projectId, (prev) => ({
                     ...prev,
@@ -659,17 +814,13 @@ export function App() {
                     focusedSessionId: sessionId,
                   }));
                 }}
-                onKillSession={handleKillSession}
-                onOpenAddModal={() => {
+                onRestartSession={(s) => void handleRestartSession(s, false)}
+                onDeleteSession={(id) => void handleDeleteSession(id)}
+                onOpenAddProjectModal={() => {
                   setAddError(null);
                   setShowAddModal(true);
                 }}
-                onLaunchPreset={(preset) => void handleLaunchPreset(preset)}
-                onSelectRemote={(remoteId) => {
-                  setSelectedEnv(remoteId);
-                  setShowRight(true);
-                }}
-                onLaunchRemoteShell={(remote) => void handleLaunchRemoteShell(remote)}
+                onOpenNewSessionModal={openNewSessionModal}
               />
             </div>
             <div
@@ -713,9 +864,18 @@ export function App() {
             }
           }}
           onToggleSplit={handleToggleSplit}
-          onKillSession={(id) => void handleKillSession(id)}
-          onLaunchPreset={(preset, cwdRel) => void handleLaunchPreset(preset, cwdRel)}
-          onRestartSession={(s) => void handleRestartSession(s)}
+          onStopSession={(id) => void handleStopSession(id)}
+          onRestartSession={(s, resume) => void handleRestartSession(s, Boolean(resume))}
+          onDeleteSession={(id) => void handleDeleteSession(id)}
+          onLaunchPresetAtLocation={(preset, loc, cwdRel) =>
+            void handleLaunchPresetAtLocation(preset, loc, cwdRel)
+          }
+          onLaunchShellInSession={(s, cwdRel) => void handleLaunchShellInSession(s, cwdRel)}
+          onOpenNewSessionModal={(pid) => openNewSessionModal(pid)}
+          onOpenAddProjectModal={() => {
+            setAddError(null);
+            setShowAddModal(true);
+          }}
         />
 
         {showPreview && (
@@ -779,71 +939,311 @@ export function App() {
               }}
             >
               <RightSidebar
-                project={activeProject}
-                selectedEnv={selectedEnv}
+                session={focusedSession}
                 activeFilePath={
                   previewTarget?.kind === "file" ? previewTarget.data.rel_path : null
                 }
-                hasActiveSession={effectivePasteSessionId !== null}
                 forwardsRevision={forwardsRevision}
-                onChangeEnv={setSelectedEnv}
+                onOpenNewSession={() => {
+                  if (activeProject) {
+                    openNewSessionModal(activeProject.id);
+                  } else {
+                    setAddError(null);
+                    setShowAddModal(true);
+                  }
+                }}
                 onSelectFile={handleSelectFile}
                 onSelectDiff={(repo, file, staged) =>
                   void handleSelectDiff(repo, file, staged)
                 }
                 onQuickPasteRef={(relPath) => void handleSendToTui(`@${relPath} `)}
-                onRunLocalCommand={(cmd) => void handleRunLocalCommand(cmd)}
-                onLaunchRemoteShell={(remote) => void handleLaunchRemoteShell(remote)}
-                onRunRemoteCommand={(remote, cmd) => void handleRunRemoteCommand(remote, cmd)}
+                onRunCommand={(s, cmd) => void handleRunCommand(s, cmd)}
               />
             </div>
           </>
         )}
       </div>
 
+      <datalist id="harbor-ssh-hosts">
+        {sshHosts.map((h) => (
+          <option key={h.host} value={h.host}>
+            {h.host_name ? `${h.user ? `${h.user}@` : ""}${h.host_name}` : h.host}
+          </option>
+        ))}
+      </datalist>
+
       {showAddModal && (
         <div className="modal-backdrop" onClick={() => setShowAddModal(false)}>
           <form
             className="modal"
             onClick={(e) => e.stopPropagation()}
-            onSubmit={handleRegisterProject}
+            onSubmit={handleCreateProject}
           >
-            <h2>Register Local Project</h2>
+            <h2>Create Project</h2>
             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Point Harbor at any local folder — a single Git repo, a multi-repo worktree folder
-              (e.g. <code>~/ws/projects/proj-a</code>), or a plain directory.
+              A Project is an abstract group holding Sessions on Local folders, SSH targets, or remote{" "}
+              <code>harbor-daemon --mode node</code> hosts.
             </div>
+            <div className="seg-tabs" style={{ margin: "2px 0" }}>
+              <button
+                type="button"
+                className={`seg-tab ${newProjMode === "local" ? "active" : ""}`}
+                onClick={() => setNewProjMode("local")}
+              >
+                Local Folder
+              </button>
+              <button
+                type="button"
+                className={`seg-tab ${newProjMode === "ssh" ? "active" : ""}`}
+                onClick={() => setNewProjMode("ssh")}
+              >
+                Remote SSH
+              </button>
+              <button
+                type="button"
+                className={`seg-tab ${newProjMode === "remote_daemon" ? "active" : ""}`}
+                onClick={() => setNewProjMode("remote_daemon")}
+              >
+                Harbor Node
+              </button>
+              <button
+                type="button"
+                className={`seg-tab ${newProjMode === "empty" ? "active" : ""}`}
+                onClick={() => setNewProjMode("empty")}
+              >
+                Empty
+              </button>
+            </div>
+
+            {newProjMode === "ssh" && (
+              <div className="field">
+                <label htmlFor="project-ssh-host">SSH Host Alias (from ~/.ssh/config)</label>
+                <input
+                  id="project-ssh-host"
+                  list="harbor-ssh-hosts"
+                  value={newSshHost}
+                  onChange={(e) => setNewSshHost(e.target.value)}
+                  placeholder="gpu-dev"
+                  required
+                />
+              </div>
+            )}
+
+            {newProjMode === "remote_daemon" && (
+              <div className="field">
+                <label htmlFor="project-node-endpoint">Harbor Node Endpoint</label>
+                <input
+                  id="project-node-endpoint"
+                  value={newNodeEndpoint}
+                  onChange={(e) => setNewNodeEndpoint(e.target.value)}
+                  placeholder="http://127.0.0.1:4748"
+                  required
+                />
+              </div>
+            )}
+
+            {newProjMode !== "empty" && (
+              <div className="field">
+                <label htmlFor="project-path">
+                  {newProjMode === "local" ? "Initial Directory Path" : "Remote Directory Path"}
+                </label>
+                <input
+                  id="project-path"
+                  value={newPath}
+                  onChange={(e) => setNewPath(e.target.value)}
+                  placeholder={
+                    newProjMode === "local"
+                      ? "/home/user/ws/my-project"
+                      : "/workspace/remote-proj"
+                  }
+                  autoFocus
+                  required
+                />
+              </div>
+            )}
+
             <div className="field">
-              <label htmlFor="project-path">Local Folder Path</label>
+              <label htmlFor="project-name">
+                Project Name{newProjMode === "empty" ? "" : " (optional)"}
+              </label>
               <input
-                id="project-path"
+                id="project-name"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder={newProjMode === "empty" ? "My Cross-Machine Project" : "Auto-derived from folder"}
+                autoFocus={newProjMode === "empty"}
+                required={newProjMode === "empty"}
+              />
+            </div>
+
+            {addError && <div className="error-banner">{addError}</div>}
+
+            <div className="modal-actions">
+              <button type="button" className="btn-ghost" onClick={() => setShowAddModal(false)}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={
+                  submitting ||
+                  (newProjMode === "empty" ? !newName.trim() : !newPath.trim())
+                }
+              >
+                {submitting ? "Creating…" : "Create Project"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {showSessionModal && modalProject && (
+        <div className="modal-backdrop" onClick={() => setShowSessionModal(false)}>
+          <form
+            className="modal"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleLaunchNewSessionModal}
+          >
+            <h2>New Session in {modalProject.name}</h2>
+
+            {modalProject.locations.length > 0 && (
+              <div className="field">
+                <label>Remembered Locations</label>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {modalProject.locations.map((loc) => (
+                    <button
+                      key={loc.id}
+                      type="button"
+                      className="location-chip"
+                      onClick={() => applyLocationToSessionModal(loc)}
+                      title={loc.root_path}
+                    >
+                      <span>{loc.label}</span>
+                      <span className="tag">
+                        {loc.node.kind === "ssh"
+                          ? `ssh:${loc.node.ssh_host}`
+                          : loc.node.kind === "remote_daemon"
+                            ? "node"
+                            : "local"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="seg-tabs" style={{ margin: "2px 0" }}>
+              <button
+                type="button"
+                className={`seg-tab ${sessionMode === "local" ? "active" : ""}`}
+                onClick={() => setSessionMode("local")}
+              >
+                Local
+              </button>
+              <button
+                type="button"
+                className={`seg-tab ${sessionMode === "ssh" ? "active" : ""}`}
+                onClick={() => {
+                  setSessionMode("ssh");
+                  setSessionPresetId("shell");
+                }}
+              >
+                SSH Host
+              </button>
+              <button
+                type="button"
+                className={`seg-tab ${sessionMode === "remote_daemon" ? "active" : ""}`}
+                onClick={() => setSessionMode("remote_daemon")}
+              >
+                Harbor Node
+              </button>
+            </div>
+
+            {sessionMode !== "ssh" && (
+              <div className="field">
+                <label>Agent / Shell</label>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {presets.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`location-chip ${sessionPresetId === p.id ? "active" : ""}`}
+                      onClick={() => setSessionPresetId(p.id)}
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {sessionMode === "ssh" && (
+              <div className="field">
+                <label htmlFor="session-ssh-host">SSH Host Alias</label>
+                <input
+                  id="session-ssh-host"
+                  list="harbor-ssh-hosts"
+                  value={sessionSshHost}
+                  onChange={(e) => setSessionSshHost(e.target.value)}
+                  placeholder="gpu-dev"
+                  required
+                />
+              </div>
+            )}
+
+            {sessionMode === "remote_daemon" && (
+              <div className="field">
+                <label htmlFor="session-node-endpoint">Harbor Node Endpoint</label>
+                <input
+                  id="session-node-endpoint"
+                  value={sessionEndpoint}
+                  onChange={(e) => setSessionEndpoint(e.target.value)}
+                  placeholder="http://127.0.0.1:4748"
+                  required
+                />
+              </div>
+            )}
+
+            <div className="field">
+              <label htmlFor="session-path">Directory Path</label>
+              <input
+                id="session-path"
+                value={sessionPath}
+                onChange={(e) => setSessionPath(e.target.value)}
+                placeholder={
+                  sessionMode === "local" ? "/home/user/ws/proj" : "/workspace/remote-proj"
+                }
                 autoFocus
-                placeholder="~/ws/harbor"
-                value={newPath}
-                onChange={(e) => setNewPath(e.target.value)}
                 required
               />
             </div>
+
             <div className="field">
-              <label htmlFor="project-name">Display Name (optional)</label>
+              <label htmlFor="session-title">Session Title (optional)</label>
               <input
-                id="project-name"
-                placeholder="Defaults to folder name or .harbor.toml"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
+                id="session-title"
+                value={sessionTitle}
+                onChange={(e) => setSessionTitle(e.target.value)}
+                placeholder="Auto-derived from preset"
               />
             </div>
-            {addError && <div className="error-banner">{addError}</div>}
+
+            {sessionError && <div className="error-banner">{sessionError}</div>}
+
             <div className="modal-actions">
               <button
                 type="button"
                 className="btn-ghost"
-                onClick={() => setShowAddModal(false)}
+                onClick={() => setShowSessionModal(false)}
               >
                 Cancel
               </button>
-              <button type="submit" className="btn-primary" disabled={submitting}>
-                {submitting ? "Registering…" : "Register Project"}
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={sessionSubmitting || !sessionPath.trim()}
+              >
+                {sessionSubmitting ? "Launching…" : "Launch Session"}
               </button>
             </div>
           </form>
@@ -851,4 +1251,8 @@ export function App() {
       )}
     </div>
   );
+}
+
+function processShellWrapper(rawCmd: string): { command: string; args: string[] } {
+  return { command: "/bin/sh", args: ["-c", rawCmd] };
 }

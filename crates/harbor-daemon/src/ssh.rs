@@ -10,8 +10,7 @@ use std::time::Duration;
 use harbor_core::fs::{MAX_PREVIEW_BYTES, WorkspaceFs, decode_preview_bytes};
 use harbor_core::{CoreError, CoreResult};
 use harbor_protocol::{
-    FsEntry, FsListResponse, FsReadResponse, PortForwardSpec, PortForwardStatus, Project,
-    RemoteTarget, WsServerEvent,
+    FsEntry, FsListResponse, FsReadResponse, PortForwardSpec, PortForwardStatus, WsServerEvent,
 };
 use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -363,12 +362,17 @@ impl WorkspaceFs for SshWorkspaceFs {
 }
 
 struct PortForwardEntry {
+    project_id: String,
     child: Child,
     spec: PortForwardSpec,
 }
 
 type SftpCacheKey = (String, String);
-type ForwardKey = (String, String, String);
+type ForwardKey = (String, String);
+
+pub fn ssh_target_key(ssh_host: &str, root_path: &str) -> String {
+    format!("{ssh_host}:{root_path}")
+}
 
 /// Manages multiplexed SFTP workspace drivers and local SSH port forwards.
 #[derive(Clone)]
@@ -450,16 +454,20 @@ impl SshManager {
         }
     }
 
-    pub async fn list_forwards(&self, project: &Project, remote_id: &str) -> Vec<PortForwardStatus> {
-        let Some(remote) = project.remotes.iter().find(|r| r.id == remote_id) else {
-            return Vec::new();
-        };
-
+    pub async fn list_forwards_for_target(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        ssh_host: &str,
+        root_path: &str,
+        specs: &[PortForwardSpec],
+    ) -> Vec<PortForwardStatus> {
+        let target_key = ssh_target_key(ssh_host, root_path);
         let mut map = self.forwards.lock().await;
-        let mut statuses = Vec::with_capacity(remote.forwards.len());
+        let mut statuses = Vec::with_capacity(specs.len());
 
-        for spec in &remote.forwards {
-            let key = (project.id.clone(), remote.id.clone(), spec.name.clone());
+        for spec in specs {
+            let key = (target_key.clone(), spec.name.clone());
             let mut active = false;
             let mut error = None;
 
@@ -478,8 +486,9 @@ impl SshManager {
             }
 
             statuses.push(PortForwardStatus {
-                project_id: project.id.clone(),
-                remote_id: remote.id.clone(),
+                project_id: project_id.to_string(),
+                session_id: session_id.map(str::to_string),
+                target_key: target_key.clone(),
                 name: spec.name.clone(),
                 local_port: spec.local_port,
                 remote_port: spec.remote_port,
@@ -491,17 +500,16 @@ impl SshManager {
         statuses
     }
 
-    pub async fn start_forward(
+    pub async fn start_forward_for_target(
         &self,
         project_id: &str,
-        remote: &RemoteTarget,
+        session_id: Option<&str>,
+        ssh_host: &str,
+        root_path: &str,
         forward: &PortForwardSpec,
     ) -> Result<PortForwardStatus, String> {
-        let key = (
-            project_id.to_string(),
-            remote.id.clone(),
-            forward.name.clone(),
-        );
+        let target_key = ssh_target_key(ssh_host, root_path);
+        let key = (target_key.clone(), forward.name.clone());
 
         {
             let mut map = self.forwards.lock().await;
@@ -509,7 +517,8 @@ impl SshManager {
                 if existing.child.try_wait().ok().flatten().is_none() {
                     return Ok(PortForwardStatus {
                         project_id: project_id.to_string(),
-                        remote_id: remote.id.clone(),
+                        session_id: session_id.map(str::to_string),
+                        target_key,
                         name: forward.name.clone(),
                         local_port: forward.local_port,
                         remote_port: forward.remote_port,
@@ -526,7 +535,7 @@ impl SshManager {
         // Disable ControlMaster multiplexing so `entry.child` owns the `-N -L` tunnel lifecycle directly.
         cmd.args(build_ssh_forward_args(
             &spec_arg,
-            &remote.ssh_host,
+            ssh_host,
             ssh_config_path().as_deref(),
         ))
         .stdin(Stdio::null())
@@ -561,6 +570,7 @@ impl SshManager {
             map.insert(
                 key,
                 PortForwardEntry {
+                    project_id: project_id.to_string(),
                     child,
                     spec: forward.clone(),
                 },
@@ -573,7 +583,8 @@ impl SshManager {
 
         Ok(PortForwardStatus {
             project_id: project_id.to_string(),
-            remote_id: remote.id.clone(),
+            session_id: session_id.map(str::to_string),
+            target_key,
             name: forward.name.clone(),
             local_port: forward.local_port,
             remote_port: forward.remote_port,
@@ -582,17 +593,16 @@ impl SshManager {
         })
     }
 
-    pub async fn stop_forward(
+    pub async fn stop_forward_for_target(
         &self,
         project_id: &str,
-        remote_id: &str,
+        session_id: Option<&str>,
+        ssh_host: &str,
+        root_path: &str,
         forward_name: &str,
     ) -> Result<PortForwardStatus, String> {
-        let key = (
-            project_id.to_string(),
-            remote_id.to_string(),
-            forward_name.to_string(),
-        );
+        let target_key = ssh_target_key(ssh_host, root_path);
+        let key = (target_key.clone(), forward_name.to_string());
         let removed = self.forwards.lock().await.remove(&key);
         let Some(mut entry) = removed else {
             return Err(format!("Port forward '{forward_name}' is not active"));
@@ -605,7 +615,8 @@ impl SshManager {
 
         Ok(PortForwardStatus {
             project_id: project_id.to_string(),
-            remote_id: remote_id.to_string(),
+            session_id: session_id.map(str::to_string),
+            target_key,
             name: entry.spec.name,
             local_port: entry.spec.local_port,
             remote_port: entry.spec.remote_port,
@@ -619,9 +630,9 @@ impl SshManager {
         {
             let mut map = self.forwards.lock().await;
             let keys: Vec<ForwardKey> = map
-                .keys()
-                .filter(|(pid, _, _)| pid == project_id)
-                .cloned()
+                .iter()
+                .filter(|(_, entry)| entry.project_id == project_id)
+                .map(|(k, _)| k.clone())
                 .collect();
             for key in keys {
                 if let Some(entry) = map.remove(&key) {

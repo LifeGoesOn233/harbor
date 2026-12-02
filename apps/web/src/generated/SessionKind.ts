@@ -3,4 +3,4 @@
 /**
  * Kind of terminal / agent session running under a Project.
  */
-export type SessionKind = "local_agent_tui" | "local_shell" | "remote_ssh_shell";
+export type SessionKind = "local_agent_tui" | "local_shell" | "remote_ssh_shell" | "remote_node_pty";
