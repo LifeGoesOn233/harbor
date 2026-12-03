@@ -134,6 +134,7 @@ export function AgentStage({
             return (
               <div
                 key={s.id}
+                tabIndex={0}
                 className={`tab-btn ${isPrimary || isSecondary ? "active" : ""}`}
                 data-session-id={s.id}
                 data-session-state={s.state}
@@ -146,18 +147,30 @@ export function AgentStage({
                     onFocusSession(s.id);
                   }
                 }}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    if (splitMode && focusedSessionId === secondaryId && s.id !== primaryId) {
+                      onSelectSecondary(s.id);
+                      onFocusSession(s.id);
+                    } else {
+                      onSelectSession(s.id);
+                      onFocusSession(s.id);
+                    }
+                  }
+                }}
                 role="tab"
                 aria-selected={isPrimary || isSecondary}
                 title={`${s.title} — ${s.command} (${s.cwd})`}
               >
                 <span className={`dot ${sessionDotClass(s.state)}`} />
-                <span>{s.title}</span>
+                <span className="tree-name">{s.title}</span>
                 {s.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
                 {s.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
                 {isSecondary && <span className="kbd">R</span>}
                 <button
-                  className="icon-btn"
-                  style={{ padding: 1 }}
+                  className="icon-btn tab-close-btn"
                   onClick={(e) => {
                     e.stopPropagation();
                     onDeleteSession(s.id);
@@ -179,6 +192,7 @@ export function AgentStage({
                 className="mini-select"
                 value={selectedCwdRel}
                 onChange={(e) => setSelectedCwdRel(e.target.value)}
+                aria-label="Select sub-directory for new Shell"
                 title="Sub-directory for new Shell in current session directory"
               >
                 <option value=".">cwd: root</option>
@@ -190,32 +204,50 @@ export function AgentStage({
               </select>
             )}
 
+            {!splitMode &&
+              focusedSession &&
+              focusedSession.state !== "stopped" &&
+              focusedSession.state !== "exited" && (
+                <button
+                  className="icon-btn"
+                  onClick={() => onStopSession(focusedSession.id)}
+                  aria-label={`Stop ${focusedSession.title}`}
+                  title="Stop process (keep session)"
+                >
+                  <Square size={9} fill="currentColor" />
+                  <span className="tab-action-label">Stop</span>
+                </button>
+              )}
+
             {focusedSession && (
               <button
                 className="icon-btn"
                 onClick={() => onLaunchShellInSession(focusedSession, selectedCwdRel)}
+                aria-label="New Shell in current directory"
                 title="New Shell in current directory"
               >
                 <Plus size={13} />
-                Shell
+                <span className="tab-action-label">Shell</span>
               </button>
             )}
 
             <button
               className="icon-btn"
               onClick={() => onOpenNewSessionModal(project.id)}
+              aria-label="New Session"
               title="Launch new Session in this Project"
             >
               <Terminal size={12} />
-              Session
+              <span className="tab-action-label">Session</span>
             </button>
 
             <button
               className={`icon-btn ${splitMode ? "active" : ""}`}
               onClick={onToggleSplit}
+              aria-label="Toggle Split TUI View"
               title="Toggle Split TUI View (2 agents side by side)"
             >
-              {splitMode ? <Columns2 size={13} /> : <Square size={13} />}
+              <Columns2 size={13} />
             </button>
           </div>
         )}
@@ -230,13 +262,9 @@ export function AgentStage({
       <div className="agent-stage-body">
         {!project ? (
           <div className="empty-state">
-            <Terminal size={28} />
+            <Terminal size={24} />
             <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-              Agent TUI Primary Stage
-            </div>
-            <div style={{ maxWidth: 420, fontSize: 12 }}>
-              Create a Project, then launch Sessions bound directly to any Local folder, SSH host, or
-              remote Harbor Node. Explorer and Preview always follow your focused Session.
+              No project selected
             </div>
             <button className="btn-primary" onClick={onOpenAddProjectModal}>
               <Plus size={14} />
@@ -245,13 +273,9 @@ export function AgentStage({
           </div>
         ) : projectSessions.length === 0 ? (
           <div className="empty-state">
-            <Terminal size={26} color="var(--accent)" />
+            <Terminal size={24} color="var(--text-muted)" />
             <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-              {project.name} — Launch a Session
-            </div>
-            <div style={{ fontSize: 12, maxWidth: 460 }}>
-              Every Session binds directly to a target directory (Local, SSH, or Harbor Node) and
-              persists across stops and restarts.
+              {project.name}
             </div>
 
             {project.locations.length > 0 && (
@@ -298,7 +322,7 @@ export function AgentStage({
                   .map((preset) => (
                     <button
                       key={preset.id}
-                      className="btn-primary"
+                      className="btn-ghost"
                       onClick={() => onLaunchPresetAtLocation(preset, activeLocation)}
                     >
                       <Terminal size={13} />

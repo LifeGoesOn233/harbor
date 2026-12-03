@@ -12,12 +12,13 @@
   --bg-hover: rgba(237, 233, 226, 0.055);
   --bg-active: rgba(217, 138, 84, 0.14);
 
-  --border-subtle: rgba(237, 233, 226, 0.08);
-  --border-strong: rgba(237, 233, 226, 0.16);
+  --border-hairline: rgba(237, 233, 226, 0.06);
+  --border-subtle: rgba(237, 233, 226, 0.065);
+  --border-strong: rgba(237, 233, 226, 0.14);
 
   --text-primary: #ede9e2;
   --text-secondary: #a89f93;
-  --text-muted: #7c7368;
+  --text-muted: #8c8378;
 
   --accent: #d98a54;
   --accent-fg: #18130f;
@@ -27,16 +28,26 @@
   --status-ok: #6bc48c;
   --status-warn: #e8b35a;
   --status-err: #e06c6c;
-  --status-idle: #7c7368;
+  --status-idle: #8c8378;
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Noto Sans CJK SC", "Segoe UI", Roboto, sans-serif;
   --font-mono: "Maple Mono NF CN", "JetBrainsMono Nerd Font", "JetBrains Mono", "MesloLGS NF", "Symbols Nerd Font Mono", "Noto Sans Mono", "Noto Sans CJK SC", Menlo, Monaco, Consolas, monospace;
 
   --island-gap: 6px;
   --radius-sm: 4px;
-  --radius-md: 7px;
+  --radius-md: 6px;
   --radius-lg: 10px;
+  --radius-modal: 12px;
   --radius-island: 10px;
+
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 140ms;
+  --dur-mid: 170ms;
+}
+
+::selection {
+  background: rgba(217, 138, 84, 0.3);
+  color: var(--text-primary);
 }
 
 * {
@@ -105,7 +116,9 @@ select {
 
 button:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible {
   outline: 1.5px solid var(--accent);
   outline-offset: 1px;
 }
@@ -228,13 +241,23 @@ select:focus-visible {
   align-items: center;
   gap: 7px;
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.cmd-trigger:hover {
-  border-color: var(--accent-border);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
+@media (hover: hover) {
+  .cmd-trigger:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+}
+
+.cmd-trigger:not(:disabled):active {
+  transform: scale(0.985);
 }
 
 .cmd-trigger .kbd {
@@ -260,17 +283,26 @@ select:focus-visible {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.win-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.win-btn:not(:disabled):active {
+  transform: scale(0.96);
 }
 
-.win-btn.close:hover {
-  background: rgba(224, 108, 108, 0.22);
-  color: var(--status-err);
+@media (hover: hover) {
+  .win-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .win-btn.close:hover {
+    background: rgba(224, 108, 108, 0.22);
+    color: var(--status-err);
+  }
 }
 
 /* Status Lights */
@@ -323,18 +355,47 @@ select:focus-visible {
   color: var(--text-secondary);
   cursor: pointer;
   font-size: 12px;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.icon-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.icon-btn:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+.icon-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+@media (hover: hover) {
+  .icon-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .icon-btn.active {
+  background: rgba(237, 233, 226, 0.085);
+  color: var(--text-primary);
+  border-color: transparent;
+}
+
+.icon-btn.accent-action {
   background: var(--accent-soft);
   color: var(--accent);
   border-color: var(--accent-border);
+}
+
+@media (hover: hover) {
+  .icon-btn.accent-action:hover:not(:disabled) {
+    background: rgba(217, 138, 84, 0.22);
+    color: var(--accent);
+  }
 }
 
 .btn-primary {
@@ -349,15 +410,24 @@ select:focus-visible {
   color: var(--accent-fg);
   font-weight: 600;
   cursor: pointer;
-  transition: filter 120ms ease, opacity 120ms ease;
+  transition:
+    filter var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.btn-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
+@media (hover: hover) {
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+}
+
+.btn-primary:not(:disabled):active {
+  transform: scale(0.96);
 }
 
 .btn-primary:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
@@ -372,12 +442,27 @@ select:focus-visible {
   background: var(--bg-elevated);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.btn-ghost:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .btn-ghost:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+.btn-ghost:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+.btn-ghost:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .kbd {
@@ -417,6 +502,7 @@ select:focus-visible {
 }
 
 .rail-btn {
+  position: relative;
   width: 28px;
   height: 28px;
   border-radius: var(--radius-md);
@@ -427,18 +513,38 @@ select:focus-visible {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.rail-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.rail-btn:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) {
+  .rail-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .rail-btn.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: rgba(237, 233, 226, 0.075);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+
+.rail-btn.active::before {
+  content: "";
+  position: absolute;
+  left: -5px;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 
 .rail-spacer {
@@ -462,6 +568,8 @@ select:focus-visible {
   flex: 1 1 260px;
   min-width: 220px;
   background: var(--bg-terminal);
+  container-type: inline-size;
+  container-name: agent-stage;
 }
 
 .agent-stage-body {
@@ -493,7 +601,7 @@ select:focus-visible {
   width: 2px;
   border-radius: 2px;
   background: transparent;
-  transition: background 120ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
 .resizer:hover::after,
@@ -508,7 +616,7 @@ select:focus-visible {
   align-items: center;
   justify-content: space-between;
   padding: 0 10px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
   background: var(--bg-chrome);
   font-size: 12.5px;
   font-weight: 500;
@@ -519,7 +627,8 @@ select:focus-visible {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 6px;
+  overscroll-behavior: contain;
+  padding: 5px;
 }
 
 /* Left Sidebar: Flat Tree Rows + Hover Actions */
@@ -542,23 +651,25 @@ select:focus-visible {
   flex-direction: column;
   gap: 2px;
   padding: 5px 7px;
-  margin-bottom: 2px;
+  margin-bottom: 1px;
   border-radius: var(--radius-md);
-  border: 1px solid transparent;
+  border: none;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background-color var(--dur-fast) var(--ease-out);
 }
 
-.project-card:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .project-card:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .project-card.selected {
   background: var(--bg-hover);
-  border-color: var(--border-subtle);
 }
 
 .project-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -569,6 +680,8 @@ select:focus-visible {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
   font-weight: 500;
   font-size: 12.5px;
   color: var(--text-primary);
@@ -593,53 +706,109 @@ select:focus-visible {
   flex-shrink: 0;
 }
 
-.row-action-btn {
-  opacity: 0;
-  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+.project-count-tag {
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 
-.project-card:hover .row-action-btn,
-.project-card.selected .row-action-btn,
-.sidebar-session-row:hover .row-action-btn,
-.sidebar-session-row.active .row-action-btn,
-.row-action-btn:focus-visible {
+.row-action-tray {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.row-action-btn {
   opacity: 1;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .project-card:hover .row-action-tray,
+  .sidebar-session-row:hover .row-action-tray {
+    opacity: 1;
+  }
+
+  .project-card:hover .project-count-tag {
+    opacity: 0;
+  }
+
+  .row-action-btn.danger:hover:not(:disabled) {
+    color: var(--status-err);
+    background: rgba(224, 108, 108, 0.14);
+  }
+}
+
+.project-card:focus-within .row-action-tray,
+.sidebar-session-row:focus-within .row-action-tray {
+  opacity: 1;
+}
+
+.project-card:focus-within .project-count-tag {
+  opacity: 0;
 }
 
 .sidebar-sessions {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 2px 0 2px 9px;
-  border-left: 1px solid var(--border-subtle);
+  gap: 1px;
+  padding: 2px 0 3px 9px;
+  border-left: 1px solid var(--border-hairline);
   margin-left: 11px;
 }
 
 .sidebar-session-row {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
   padding: 5px 7px;
   border-radius: var(--radius-md);
-  border: 1px solid transparent;
+  border: none;
   cursor: pointer;
   color: var(--text-secondary);
   font-size: 12px;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
-.sidebar-session-row:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .sidebar-session-row:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .sidebar-session-row.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
+  background: rgba(237, 233, 226, 0.065);
   color: var(--text-primary);
 }
 
+.sidebar-session-row.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
 .sidebar-session-top {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -666,6 +835,7 @@ select:focus-visible {
   background: rgba(237, 233, 226, 0.06);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -697,15 +867,21 @@ select:focus-visible {
   gap: 6px;
   padding: 0 8px;
   background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
 }
 
 .tab-strip-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   overflow-x: auto;
-  min-width: 0;
+  flex: 1 1 auto;
+  min-width: 90px;
+  scrollbar-width: none;
+}
+
+.tab-strip-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab-strip-actions {
@@ -716,35 +892,80 @@ select:focus-visible {
 }
 
 .tab-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 26px;
-  padding: 0 10px;
+  max-width: 180px;
+  padding: 0 9px;
   flex-shrink: 0;
   border-radius: var(--radius-md);
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
-.tab-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .tab-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .tab-btn.active {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  background: rgba(237, 233, 226, 0.065);
   color: var(--text-primary);
+}
+
+.tab-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+.tab-close-btn {
+  opacity: 0;
+  padding: 1px;
+  border-radius: var(--radius-sm);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.tab-btn.active .tab-close-btn,
+.tab-btn:focus-within .tab-close-btn,
+.tab-close-btn:focus-visible {
+  opacity: 0.72;
+}
+
+@media (hover: hover) {
+  .tab-btn:hover .tab-close-btn {
+    opacity: 0.85;
+  }
+
+  .tab-close-btn:hover:not(:disabled) {
+    opacity: 1;
+    color: var(--status-err);
+    background: rgba(224, 108, 108, 0.14);
+  }
 }
 
 .mini-select {
   height: 25px;
+  max-width: 96px;
   padding: 0 6px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
@@ -752,6 +973,38 @@ select:focus-visible {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container agent-stage (max-width: 480px) {
+  .tab-strip {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .tab-btn {
+    padding: 0 7px;
+    gap: 5px;
+  }
+
+  .tab-action-label {
+    display: none;
+  }
+
+  .tab-strip-actions {
+    gap: 2px;
+  }
+
+  .tab-strip-actions .icon-btn {
+    padding: 3px 5px;
+  }
+
+  .mini-select {
+    max-width: 68px;
+    padding: 0 4px;
+    font-size: 11px;
+  }
 }
 
 .terminal-grid {
@@ -794,7 +1047,7 @@ select:focus-visible {
   gap: 10px;
   padding: 0 10px;
   background: var(--bg-terminal);
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
   font-family: var(--font-mono);
   font-size: 11.5px;
   overflow: hidden;
@@ -872,7 +1125,7 @@ select:focus-visible {
   justify-content: space-between;
   padding: 0 10px;
   background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
   gap: 8px;
 }
 
@@ -889,10 +1142,12 @@ select:focus-visible {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 10px 0;
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.6;
+  text-rendering: optimizeSpeed;
 }
 
 .code-line {
@@ -900,8 +1155,10 @@ select:focus-visible {
   padding: 0 14px 0 0;
 }
 
-.code-line:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .code-line:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .code-ln {
@@ -909,6 +1166,7 @@ select:focus-visible {
   flex-shrink: 0;
   padding-right: 12px;
   text-align: right;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   user-select: none;
   background: transparent;
@@ -929,10 +1187,24 @@ select:focus-visible {
   color: var(--text-primary);
 }
 
+.code-more-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  margin-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
 /* Right Sidebar: Context Explorer */
 .env-switcher {
   padding: 7px 8px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -942,14 +1214,14 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 2px 2px;
+  padding: 2px;
 }
 
 .seg-tabs {
   display: flex;
   gap: 4px;
   padding: 6px 8px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
 }
 
 .seg-tab {
@@ -962,12 +1234,21 @@ select:focus-visible {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.seg-tab:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.seg-tab:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) {
+  .seg-tab:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .seg-tab.active {
@@ -977,6 +1258,7 @@ select:focus-visible {
 }
 
 .tree-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -989,17 +1271,32 @@ select:focus-visible {
   text-align: left;
   cursor: pointer;
   font-size: 12.5px;
-  transition: background 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
-.tree-row:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .tree-row:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .tree-row.active {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: rgba(237, 233, 226, 0.07);
+  color: var(--text-primary);
+}
+
+.tree-row.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
 }
 
 .tree-name {
@@ -1014,9 +1311,15 @@ select:focus-visible {
   position: relative;
 }
 
-.tree-row-wrap:hover .tree-quick-send,
+.tree-row-wrap:focus-within .tree-quick-send,
 .tree-quick-send:focus-visible {
   opacity: 1;
+}
+
+@media (hover: hover) {
+  .tree-row-wrap:hover .tree-quick-send {
+    opacity: 1;
+  }
 }
 
 .tree-quick-send {
@@ -1032,18 +1335,43 @@ select:focus-visible {
   background: var(--bg-elevated);
   color: var(--accent);
   cursor: pointer;
-  transition: opacity 100ms ease;
+  transition: opacity var(--dur-fast) var(--ease-out);
 }
 
 .repo-card {
-  padding: 8px 9px;
-  margin-bottom: 6px;
-  border-radius: var(--radius-md);
-  background: rgba(237, 233, 226, 0.03);
-  border: 1px solid var(--border-subtle);
+  padding: 8px 4px;
+  margin-bottom: 0;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border-hairline);
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+
+.repo-card:last-child {
+  border-bottom: none;
+}
+
+button.repo-card {
+  border-radius: var(--radius-md);
+  border-bottom: none;
+  padding: 7px 8px;
+  margin-bottom: 2px;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+button.repo-card:not(:disabled):active {
+  transform: scale(0.985);
+}
+
+@media (hover: hover) {
+  button.repo-card:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .empty-state {
@@ -1077,12 +1405,22 @@ select:focus-visible {
   color: var(--text-secondary);
   font-size: 12px;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.location-chip:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.location-chip:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) {
+  .location-chip:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .location-chip.active {
@@ -1100,8 +1438,9 @@ select:focus-visible {
   justify-content: space-between;
   padding: 0 10px;
   background: var(--bg-chrome);
-  border-top: 1px solid var(--border-subtle);
+  border-top: 1px solid var(--border-hairline);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11.5px;
   color: var(--text-secondary);
   user-select: none;
@@ -1118,6 +1457,7 @@ select:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -1137,12 +1477,21 @@ select:focus-visible {
   padding: 1px 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 120ms ease, color 120ms ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 
-.status-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.status-btn:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+@media (hover: hover) {
+  .status-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 /* Modals & Command Palette */
@@ -1159,8 +1508,11 @@ select:focus-visible {
 .modal {
   width: 470px;
   max-width: 92vw;
+  max-height: 88vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px 20px;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-modal);
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
@@ -1221,7 +1573,7 @@ select:focus-visible {
   width: 560px;
   max-width: 92vw;
   max-height: 70vh;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-modal);
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
@@ -1237,7 +1589,7 @@ select:focus-visible {
   align-items: center;
   gap: 8px;
   padding: 10px 12px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-hairline);
   background: var(--bg-chrome);
 }
 
@@ -1252,6 +1604,7 @@ select:focus-visible {
 
 .cmd-list {
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -1259,8 +1612,9 @@ select:focus-visible {
 }
 
 .cmd-item {
+  position: relative;
   width: 100%;
-  border: 1px solid transparent;
+  border: none;
   border-radius: var(--radius-md);
   background: transparent;
   color: var(--text-secondary);
@@ -1271,13 +1625,32 @@ select:focus-visible {
   gap: 10px;
   text-align: left;
   cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 
-.cmd-item.active,
-.cmd-item:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
+.cmd-item.active {
+  background: rgba(237, 233, 226, 0.07);
   color: var(--text-primary);
+}
+
+.cmd-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+@media (hover: hover) {
+  .cmd-item:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .cmd-item-left {
@@ -1330,6 +1703,7 @@ select:focus-visible {
   flex-shrink: 0;
   padding-right: 8px;
   text-align: right;
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   user-select: none;
 }
@@ -1434,4 +1808,18 @@ select:focus-visible {
 
 .hljs-addition {
   color: #a4e3ba;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .dot-pulse {
+    animation: none;
+  }
 }

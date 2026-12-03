@@ -17,6 +17,9 @@ interface PreviewStageProps {
   onClose: () => void;
 }
 
+const INITIAL_PREVIEW_LINES = 1000;
+const PREVIEW_LINE_STEP = 1000;
+
 const EXT_LANG_MAP: Record<string, string> = {
   rs: "rust",
   ts: "typescript",
@@ -120,10 +123,12 @@ export function PreviewStage({
   const [sent, setSent] = useState(false);
   const [selStart, setSelStart] = useState<number | null>(null);
   const [selEnd, setSelEnd] = useState<number | null>(null);
+  const [visibleLines, setVisibleLines] = useState(INITIAL_PREVIEW_LINES);
 
   useEffect(() => {
     setSelStart(null);
     setSelEnd(null);
+    setVisibleLines(INITIAL_PREVIEW_LINES);
   }, [target]);
 
   const highlightedFileLines = useMemo(() => {
@@ -186,6 +191,11 @@ export function PreviewStage({
   const rangeMin = selStart !== null ? Math.min(selStart, selEnd ?? selStart) : null;
   const rangeMax = selStart !== null ? Math.max(selStart, selEnd ?? selStart) : null;
 
+  const visibleFileLines = highlightedFileLines.slice(0, visibleLines);
+  const hasMoreFileLines = highlightedFileLines.length > visibleLines;
+  const visibleDiffRows = diffRows.slice(0, visibleLines);
+  const hasMoreDiffRows = diffRows.length > visibleLines;
+
   return (
     <section className="pane pane-preview" aria-label="Preview Stage">
       <div className="preview-toolbar">
@@ -230,7 +240,7 @@ export function PreviewStage({
 
           {target && hasActiveSession && (
             <button
-              className="icon-btn active"
+              className="icon-btn accent-action"
               onClick={handleSendRef}
               title={`Paste ${refString} directly into active TUI session`}
             >
@@ -243,13 +253,19 @@ export function PreviewStage({
             <button
               className="icon-btn"
               onClick={handleCopyRef}
+              aria-label={`Copy ${refString}`}
               title={`Copy ${refString}`}
             >
               {copied ? <Check size={12} color="var(--status-ok)" /> : <Copy size={12} />}
             </button>
           )}
 
-          <button className="icon-btn" onClick={onClose} title="Collapse Preview (Cmd/Ctrl+E)">
+          <button
+            className="icon-btn"
+            onClick={onClose}
+            aria-label="Close Preview"
+            title="Collapse Preview (Cmd/Ctrl+E)"
+          >
             <X size={14} />
           </button>
         </div>
@@ -263,22 +279,17 @@ export function PreviewStage({
         </div>
       ) : !target ? (
         <div className="empty-state">
-          <FileCode2 size={24} />
-          <div>Click any file or Git change in the Right Sidebar to preview it here.</div>
-          <div style={{ fontSize: 11.5 }}>
-            Click line numbers (or Shift+Click a range) to send <code>@file#L10-L20</code> directly
-            to your active TUI agent.
-          </div>
+          <FileCode2 size={22} />
+          <div>No file open</div>
         </div>
       ) : target.kind === "file" ? (
         target.data.is_binary ? (
           <div className="empty-state">
             <div>Binary file ({target.data.size} bytes)</div>
-            <div style={{ fontSize: 11.5 }}>Rich media preview lands in Phase 3.</div>
           </div>
         ) : (
           <div className="code-viewer">
-            {highlightedFileLines.map((htmlLine, idx) => {
+            {visibleFileLines.map((htmlLine, idx) => {
               const lineNum = idx + 1;
               const selected =
                 rangeMin !== null && rangeMax !== null && lineNum >= rangeMin && lineNum <= rangeMax;
@@ -303,6 +314,30 @@ export function PreviewStage({
                 </div>
               );
             })}
+            {hasMoreFileLines && (
+              <div className="code-more-bar">
+                <span>
+                  Showing {visibleFileLines.length.toLocaleString()} of{" "}
+                  {highlightedFileLines.length.toLocaleString()} lines
+                </span>
+                <div style={{ display: "inline-flex", gap: 6 }}>
+                  <button
+                    className="btn-ghost"
+                    style={{ padding: "3px 8px", fontSize: 11.5 }}
+                    onClick={() => setVisibleLines((n) => n + PREVIEW_LINE_STEP)}
+                  >
+                    Show +{PREVIEW_LINE_STEP.toLocaleString()}
+                  </button>
+                  <button
+                    className="btn-ghost"
+                    style={{ padding: "3px 8px", fontSize: 11.5 }}
+                    onClick={() => setVisibleLines(highlightedFileLines.length)}
+                  >
+                    Show all
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )
       ) : diffRows.length === 0 ? (
@@ -312,13 +347,37 @@ export function PreviewStage({
         </div>
       ) : (
         <div className="code-viewer diff-viewer">
-          {diffRows.map((row, idx) => (
+          {visibleDiffRows.map((row, idx) => (
             <div key={idx} className={`diff-line diff-${row.type}`}>
               <span className="diff-ln">{row.oldLine ?? ""}</span>
               <span className="diff-ln">{row.newLine ?? ""}</span>
               <span className="code-text">{row.text}</span>
             </div>
           ))}
+          {hasMoreDiffRows && (
+            <div className="code-more-bar">
+              <span>
+                Showing {visibleDiffRows.length.toLocaleString()} of{" "}
+                {diffRows.length.toLocaleString()} lines
+              </span>
+              <div style={{ display: "inline-flex", gap: 6 }}>
+                <button
+                  className="btn-ghost"
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={() => setVisibleLines((n) => n + PREVIEW_LINE_STEP)}
+                >
+                  Show +{PREVIEW_LINE_STEP.toLocaleString()}
+                </button>
+                <button
+                  className="btn-ghost"
+                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  onClick={() => setVisibleLines(diffRows.length)}
+                >
+                  Show all
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>

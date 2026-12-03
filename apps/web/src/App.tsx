@@ -841,6 +841,7 @@ export function App() {
           <button
             className={`icon-btn ${showLeft ? "active" : ""}`}
             onClick={() => setShowLeft((v) => !v)}
+            aria-label="Toggle Left Sidebar"
             title="Toggle Left Sidebar (Cmd/Ctrl+B)"
           >
             <PanelLeft size={14} />
@@ -856,6 +857,7 @@ export function App() {
           <button
             className={`icon-btn ${showRight ? "active" : ""}`}
             onClick={() => setShowRight((v) => !v)}
+            aria-label="Toggle Right Sidebar"
             title="Toggle Right Sidebar (Cmd/Ctrl+J)"
           >
             <PanelRight size={14} />
@@ -869,6 +871,7 @@ export function App() {
                   type="button"
                   className="win-btn"
                   onClick={() => windowControls.minimize()}
+                  aria-label="Minimize window"
                   title="Minimize"
                 >
                   <Minus size={12} />
@@ -877,6 +880,7 @@ export function App() {
                   type="button"
                   className="win-btn"
                   onClick={() => windowControls.toggleMaximize()}
+                  aria-label={winMaximized ? "Restore window" : "Maximize window"}
                   title={winMaximized ? "Restore" : "Maximize"}
                 >
                   <Square size={10} />
@@ -885,6 +889,7 @@ export function App() {
                   type="button"
                   className="win-btn close"
                   onClick={() => windowControls.close()}
+                  aria-label="Close window"
                   title="Close"
                 >
                   <X size={13} />
@@ -901,6 +906,7 @@ export function App() {
             type="button"
             className={`rail-btn ${showLeft ? "active" : ""}`}
             onClick={() => setShowLeft((v) => !v)}
+            aria-label="Toggle Projects and Sessions sidebar"
             title="Projects & Sessions (Cmd/Ctrl+B)"
           >
             <FolderTree size={16} />
@@ -909,6 +915,7 @@ export function App() {
             type="button"
             className={`rail-btn ${showCmdPalette ? "active" : ""}`}
             onClick={() => setShowCmdPalette(true)}
+            aria-label="Open Command Palette"
             title="Command Palette (Cmd/Ctrl+K)"
           >
             <Search size={16} />
@@ -920,6 +927,7 @@ export function App() {
               setShowRight(true);
               setRightRequestedTab({ tab: "git", seq: Date.now() });
             }}
+            aria-label="Inspect Git Changes"
             title="Inspect Git Changes"
           >
             <GitBranch size={16} />
@@ -935,6 +943,7 @@ export function App() {
                 setShowAddModal(true);
               }
             }}
+            aria-label={activeProject ? `Quick New Session in ${activeProject.name}` : "Quick Create Project"}
             title={activeProject ? `Quick New Session in ${activeProject.name}` : "Quick Create Project"}
           >
             <Plus size={16} />
@@ -944,6 +953,7 @@ export function App() {
             type="button"
             className={`rail-btn ${showSettings ? "active" : ""}`}
             onClick={() => setShowSettings(true)}
+            aria-label="Appearance, Nerd Fonts and Zoom Settings"
             title="Appearance, Nerd Fonts & Zoom (Cmd/Ctrl+,)"
           >
             <Settings size={16} />
@@ -1138,7 +1148,7 @@ export function App() {
           >
             <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
             {health
-              ? `daemon v${health.version} · ${sessions.length} session`
+              ? `daemon v${health.version} · ${sessions.length} ${sessions.length === 1 ? "session" : "sessions"}`
               : "daemon offline"}
           </div>
           {focusedSession && (
@@ -1237,10 +1247,6 @@ export function App() {
             onSubmit={handleCreateProject}
           >
             <h2>Create Project</h2>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              A Project is an abstract group holding Sessions on Local folders, SSH targets, or remote{" "}
-              <code>harbor-daemon --mode node</code> hosts.
-            </div>
             <div className="seg-tabs" style={{ margin: "2px 0" }}>
               <button
                 type="button"
@@ -1376,13 +1382,11 @@ export function App() {
                       title={loc.root_path}
                     >
                       <span>{loc.label}</span>
-                      <span className="tag">
-                        {loc.node.kind === "ssh"
-                          ? `ssh:${loc.node.ssh_host}`
-                          : loc.node.kind === "remote_daemon"
-                            ? "node"
-                            : "local"}
-                      </span>
+                      {(loc.node.kind === "ssh" || loc.node.kind === "remote_daemon") && (
+                        <span className="tag">
+                          {loc.node.kind === "ssh" ? `ssh:${loc.node.ssh_host}` : "node"}
+                        </span>
+                      )}
                     </button>
                   ))}
                 </div>

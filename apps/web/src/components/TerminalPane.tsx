@@ -254,36 +254,39 @@ export function TerminalPane({
       data-session-state={session.state}
       onMouseDown={onFocus}
     >
-      <div className="terminal-pane-meta">
-        <span className="terminal-pane-meta-left">
-          <span className={`dot ${sessionDotClass(session.state)}`} />
-          <span className="terminal-pane-title">{session.title}</span>
-          {session.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
-          {session.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
-          <span className="term-muted terminal-pane-cmd" title={session.command}>
-            {session.command}
+      {Boolean(splitRole) && (
+        <div className="terminal-pane-meta">
+          <span className="terminal-pane-meta-left">
+            <span className={`dot ${sessionDotClass(session.state)}`} />
+            <span className="terminal-pane-title">{session.title}</span>
+            {session.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
+            {session.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
+            <span className="term-muted terminal-pane-cmd" title={session.command}>
+              {session.command}
+            </span>
           </span>
-        </span>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <span className="term-muted terminal-pane-cwd" title={session.cwd}>
-            {session.cwd}
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <span className="term-muted terminal-pane-cwd" title={session.cwd}>
+              {session.cwd}
+            </span>
+            {isLive && (
+              <button
+                className="icon-btn"
+                style={{ padding: "1px 6px", fontSize: 11.5 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStop(session.id);
+                }}
+                aria-label={`Stop ${session.title}`}
+                title="Stop process (keep session)"
+              >
+                <Square size={9} fill="currentColor" />
+                Stop
+              </button>
+            )}
           </span>
-          {isLive && (
-            <button
-              className="icon-btn"
-              style={{ padding: "1px 6px", fontSize: 11.5 }}
-              onClick={(e) => {
-                e.stopPropagation();
-                onStop(session.id);
-              }}
-              title="Stop process (keep session)"
-            >
-              <Square size={10} />
-              Stop
-            </button>
-          )}
-        </span>
-      </div>
+        </div>
+      )}
 
       <div ref={containerRef} className="xterm-host" />
 
@@ -291,7 +294,7 @@ export function TerminalPane({
         <div className="exited-banner">
           <span>
             {session.state === "stopped"
-              ? "Session stopped — directory & Git remain browsable in Explorer."
+              ? "Session stopped"
               : `Process exited${session.exit_code !== null ? ` (code ${session.exit_code})` : ""}.`}
           </span>
           <div style={{ display: "flex", gap: 6 }}>

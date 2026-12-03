@@ -317,6 +317,7 @@ export function RightSidebar({
               <button
                 className="tree-quick-send"
                 onClick={() => onQuickPasteRef(entry.rel_path)}
+                aria-label={`Paste @${entry.rel_path} to active TUI`}
                 title={`Paste @${entry.rel_path} to active TUI`}
               >
                 <Send size={10} />
@@ -348,6 +349,7 @@ export function RightSidebar({
                 refreshFiles();
               }
             }}
+            aria-label="Refresh Explorer"
             title="Refresh"
           >
             <RefreshCw size={12} />
@@ -357,8 +359,8 @@ export function RightSidebar({
 
       {!session ? (
         <div className="empty-state">
-          <div>Select or create a Session to inspect its files, Git, and commands.</div>
-          <button className="btn-primary" onClick={onOpenNewSession}>
+          <div>No active session</div>
+          <button className="btn-ghost" onClick={onOpenNewSession}>
             <Plus size={13} />
             New Session
           </button>
@@ -374,19 +376,19 @@ export function RightSidebar({
                   ) : session.node.kind === "remote_daemon" ? (
                     <Cpu size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
                   ) : (
-                    <FolderGit2 size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+                    <FolderGit2 size={12} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
                   )}
                   <span className="tree-name" style={{ fontWeight: 500, fontSize: 12 }}>
                     {session.title}
                   </span>
                 </span>
-                <span className="tag">
-                  {session.node.kind === "ssh"
-                    ? `ssh · ${session.node.ssh_host}`
-                    : session.node.kind === "remote_daemon"
-                      ? `node · ${session.node.endpoint.replace(/^https?:\/\//, "")}`
-                      : "local"}
-                </span>
+                {(session.node.kind === "ssh" || session.node.kind === "remote_daemon") && (
+                  <span className="tag">
+                    {session.node.kind === "ssh"
+                      ? `ssh · ${session.node.ssh_host}`
+                      : `node · ${session.node.endpoint.replace(/^https?:\/\//, "")}`}
+                  </span>
+                )}
               </div>
               <div className="project-path">
                 {session.node.kind === "ssh"
@@ -447,9 +449,7 @@ export function RightSidebar({
               <>
                 {session.node.kind === "ssh" ? (
                   <div style={{ padding: 10, color: "var(--text-muted)", fontSize: 12 }}>
-                    Multi-repo Git status is available on Local and Harbor Node sessions. Use the
-                    SSH terminal on <code>{session.node.ssh_host}</code> or run a remote{" "}
-                    <code>harbor-daemon --mode node</code> for native Git integration.
+                    Git panel requires Local or Harbor Node.
                   </div>
                 ) : gitError ? (
                   <div className="error-banner">{gitError}</div>
@@ -474,7 +474,7 @@ export function RightSidebar({
                             minWidth: 0,
                           }}
                         >
-                          <GitBranch size={13} color="var(--accent)" />
+                          <GitBranch size={13} color="var(--text-secondary)" />
                           <span className="tree-name">{repo.name}</span>
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
@@ -483,7 +483,7 @@ export function RightSidebar({
                               ↑{repo.ahead} ↓{repo.behind}
                             </span>
                           )}
-                          <span className="tag tag-accent">{repo.branch ?? "detached"}</span>
+                          <span className="tag">{repo.branch ?? "detached"}</span>
                         </div>
                       </div>
 
@@ -554,11 +554,10 @@ export function RightSidebar({
                   <div style={{ padding: 6, fontSize: 12, color: "var(--text-muted)" }}>
                     {session.node.kind === "local" ? (
                       <>
-                        Define <code>[[commands]]</code> in <code>.harbor.toml</code> for one-click
-                        scripts in this directory.
+                        No commands in <code>.harbor.toml</code>
                       </>
                     ) : (
-                      "No commands configured for this target."
+                      "No commands configured"
                     )}
                   </div>
                 ) : (
@@ -573,7 +572,7 @@ export function RightSidebar({
                     >
                       <div className="project-row">
                         <span style={{ fontWeight: 500 }}>{c.name}</span>
-                        <Play size={12} color="var(--accent)" />
+                        <Play size={12} color="var(--text-muted)" />
                       </div>
                       <div className="project-path">{c.cmd}</div>
                     </button>
@@ -592,7 +591,7 @@ export function RightSidebar({
                     )}
                     {session.forwards.length === 0 ? (
                       <div style={{ padding: 6, fontSize: 12, color: "var(--text-muted)" }}>
-                        No port forwards configured in <code>.harbor.toml</code>.
+                        No port forwards
                       </div>
                     ) : (
                       session.forwards.map((spec) => {
@@ -609,8 +608,8 @@ export function RightSidebar({
                                 <span style={{ fontWeight: 500 }}>{spec.name}</span>
                               </span>
                               <button
-                                className={`icon-btn ${active ? "active" : ""}`}
-                                style={{ padding: "2px 6px", fontSize: 11 }}
+                                className="icon-btn"
+                                style={{ padding: "2px 6px", fontSize: 11.5 }}
                                 disabled={busy}
                                 onClick={() =>
                                   void handleToggleForward(

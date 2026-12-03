@@ -228,7 +228,7 @@ test.describe("Harbor Web Workbench", () => {
 
     // Soft-stop the session -> remains persisted & browsable in Explorer, then Restart under same ID
     const pane = page.locator(`.terminal-pane-wrap[data-session-id="${sessionId}"]`);
-    await pane.locator('button[title="Stop process (keep session)"]').click();
+    await page.locator('.pane-agent button[title="Stop process (keep session)"]').first().click();
     await expect(sidebarRow).toHaveAttribute("data-session-state", "stopped");
     await expect(pane).toContainText("Session stopped");
 

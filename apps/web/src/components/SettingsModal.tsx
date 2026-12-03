@@ -173,17 +173,17 @@ export function SettingsModal({
                   type="button"
                   className={`seg-tab ${appearance.terminalRenderer === mode ? "active" : ""}`}
                   onClick={() => setPatch({ terminalRenderer: mode })}
+                  title={
+                    mode === "auto"
+                      ? "Uses DOM fallback when hardware WebGL is unavailable"
+                      : undefined
+                  }
                 >
                   {label}
                 </button>
               ))}
             </div>
           </div>
-        </div>
-
-        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-          Auto renderer uses crisp DOM rendering when Linux Mesa DRI hardware WebGL is unavailable,
-          preventing blank terminal frames.
         </div>
 
         <div className="modal-actions" style={{ justifyContent: "space-between" }}>
