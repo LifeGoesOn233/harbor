@@ -15,7 +15,7 @@ During real-world dogfooding on Ubuntu 22.04 (X11 + NVIDIA RTX 4090) and reviewi
 
 ## Decision
 
-Supersede the Tauri v2 shell with a **thin Electron (Chromium) desktop shell** in `apps/desktop/electron/`, while preserving the decoupled `harbor-daemon` + `apps/web` architecture defined in ADR 0001.
+Supersede the Tauri v2 shell with a **thin Electron (Chromium) desktop shell** in `apps/desktop/electron/`, while preserving the decoupled `harbor-daemon` + `apps/web` architecture defined in ADR 0001. Frameless window chrome, zoom IPC (`webFrame.setZoomFactor`), Linux 1x subpixel crispness, and WebGL/DOM fallback rules are further specified in [ADR 0003](0003-warm-obsidian-islands-ui-and-desktop-rendering.md).
 
 ## Consequences
 

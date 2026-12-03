@@ -82,10 +82,10 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 - [ ] **富媒体渲染**：支持 Markdown 排版渲染（含表格 / 代码块 / Mermaid 图表）、图片 / SVG / JSON 树预览。
 - [ ] **代码审阅闭环**：Diff 支持 Unified / Side-by-Side 切换、对选中改动行/Hunk 添加文字批注并一键打包发送回活跃 TUI；支持基础 `git add`（Stage / Unstage）操作。
 
-#### 1.5 前端视觉重塑与性能收口
-- [ ] **视觉体系升级**：重塑视觉层级、留白节奏、配色对比与窄屏（`1024×640`）响应式排版。
-- [ ] **命令面板与快捷键**：全局 `Cmd/Ctrl+K` 命令面板覆盖所有核心动作（切项目、建/切 Session、开预览、切分屏、跳转审批）。
-- [ ] **构建体积与出图验收**：按需拆包控制首屏 JS 体积；每次前端改动以 `pnpm capture:ui` 导出 8 态画廊目视校验后再交付。
+#### 1.5 前端视觉重塑与兼容性收口
+- [x] **C3 暖炭浮岛视觉体系与桌面兼容性基线**（见 [DESIGN.md](DESIGN.md) 与 [ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)）：完成无边框一体化顶栏（去除 GNOME 原生标题栏）、`40px` Activity Rail、`24px` 底部状态栏、Linux 1x 次像素渲染修复、UI 缩放（`Cmd/Ctrl + = / - / 0`）、自定义 Nerd Font（自动优先 `Maple Mono NF CN`）以及全屏 TUI（Codex/Claude）Alt-Screen 还原与 WebGL 安全降级。
+- [x] **全局命令面板与快捷键**：`Cmd/Ctrl+K` 命令面板支持跨 Project/Session 跳转、设置弹窗（`Cmd/Ctrl+,`）、分屏、预览与缩放调节。
+- [ ] **构建体积与持续目视验收**：按需拆包控制首屏 JS 体积；每次前端改动以 `pnpm capture:ui` 导出 8 态画廊目视校验后再交付。
 
 ---
 

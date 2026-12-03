@@ -7,11 +7,12 @@ It puts TUI coding agents (`claude`, `codex`, `agy`, and any CLI harness) at the
 ## What Works Today (v0.2 · Protocol v3)
 
 - **Hub + Node Rust Daemon (`harbor-daemon`)**: A single binary supporting `--mode hub` (control plane, SQLite state, local PTYs, SSH/SFTP, deduplicated node clients) and `--mode node` (stateless remote worker). Owns POSIX PTYs (`portable-pty`) with a 2 MiB scrollback buffer, 4 ms / 64 KiB output coalescing, Binary WebSocket multiplexing, and Hub-restart session continuity — closing or reloading the UI never interrupts running TUI agents.
-- **2-Level `Project → Session` Four-Pane Workbench (`apps/web` + Thin Electron Shell `apps/desktop`)**:
-  1. **Left Sidebar** (`Cmd/Ctrl+B`): Logical `Project` groups (supporting optional initial local/SSH/Node directory or abstract grouping) and persisted nested `Sessions`, each bound directly to `<NodeRef, root_path>` with live status lights, `Stop / Restart / Resume / Delete`, and quick launch.
-  2. **Agent TUI Stage**: Live `@xterm/xterm` (WebGL LRU context pool + automatic DOM fallback), Keep-Alive across project switches, multi-tab & side-by-side split view, and sub-repo `cwd` picker for multi-repo directories.
-  3. **Toggleable Preview Stage** (`Cmd/Ctrl+E`): Syntax-highlighted code viewer (`highlight.js`) with UTF-8-safe 512 KiB preview capping, clickable line-range selection (`@file#L10-L25`) + **Bracketed Paste** straight into your focused TUI session, and unified multi-repo Git diff viewer (Unstaged / Staged toggle).
-  4. **Right Sidebar** (`Cmd/Ctrl+J`): Session-bound Context Explorer automatically following the focused Session (`Files`, `Git`, `Run` commands, and deduplicated SSH `Port Forwards` — remaining browsable even when a Session is `stopped`).
+- **2-Level `Project → Session` C3 Warm Obsidian Workbench (`apps/web` + Thin Frameless Electron Shell `apps/desktop`)**:
+  1. **Frameless Shell, Activity Rail & Command Palette** (`Cmd/Ctrl+K` / `Cmd/Ctrl+,`): Integrated borderless titlebar (`frame: false` on Linux/Win, `hiddenInset` on macOS), `40px` Activity Rail, `24px` bottom Status Bar, UI Zoom (`Cmd/Ctrl + =/-/0`), and customizable Nerd Fonts via `GET /api/fonts` (`Maple Mono NF CN` prioritized) with crisp Linux 96 DPI subpixel rendering.
+  2. **Left Sidebar** (`Cmd/Ctrl+B`): Logical `Project` groups and persisted nested `Sessions`, each bound directly to `<NodeRef, root_path>` with live status lights, `Stop / Restart / Resume / Delete`, and quick launch.
+  3. **Agent TUI Stage**: Live `@xterm/xterm` (Safe WebGL hardware probing + automatic crisp DOM fallback + Alt-Screen `SIGWINCH` repaint on reattach), Keep-Alive across project switches, multi-tab & side-by-side split view, and sub-repo `cwd` picker for multi-repo directories.
+  4. **Toggleable Preview Stage** (`Cmd/Ctrl+E`): Warm-themed syntax-highlighted code viewer (`highlight.js`) with UTF-8-safe 512 KiB preview capping, clickable line-range selection (`@file#L10-L25`) + **Bracketed Paste** straight into your focused TUI session, and unified multi-repo Git diff viewer (Unstaged / Staged toggle).
+  5. **Right Sidebar** (`Cmd/Ctrl+J`): Session-bound Context Explorer automatically following the focused Session (`Files`, `Git`, `Run` commands, and deduplicated SSH `Port Forwards` — remaining browsable even when a Session is `stopped`).
 - **Seamless Local + Remote Targets (SSH/SFTP + Harbor Node)**: OpenSSH config host discovery (`~/.ssh/config` or `$HARBOR_SSH_CONFIG`), SFTP file browsing (`russh-sftp` over `ssh -T -s sftp` + `ControlMaster`), interactive SSH PTYs, target-deduplicated `ssh -N -L` port forwards, and persistent remote `harbor-daemon --mode node` workers.
 - **Three-Layer Agent State Machine & Native Notifications**: L1 `harbor hook <working|waiting_approval|idle|done>` (`$HARBOR_SESSION_ID` / `$HARBOR_HOOK_URL`), L2 streaming `vte` bypass parser (`OSC 7501` / `OSC 9` / `OSC 777;notify`), L3 3s idle watchdog + exit code, surfaced as sidebar/tab status dots and click-to-focus Electron desktop notifications.
 - **Zero-Drift Type Contract (`harbor-protocol`)**: Rust structs auto-export TypeScript definitions via `ts-rs`.
@@ -20,10 +21,13 @@ It puts TUI coding agents (`claude`, `codex`, `agy`, and any CLI harness) at the
 ## Documentation
 
 - [Product Roadmap & Multi-Machine Domain Model](docs/roadmap.md)
+- [Visual & Desktop Design System (C3 Warm Obsidian Islands)](docs/DESIGN.md)
 - [Architecture & Product Design](docs/architecture.md)
 - [Daemon RPC & Binary WebSocket Protocol](docs/protocol.md)
+- [Local Handoff Guide](docs/HANDOFF.md)
 - [ADR 0001: Daemon & UI Decoupling](docs/adr/0001-daemon-ui-decoupling.md)
 - [ADR 0002: Thin Electron Desktop Shell](docs/adr/0002-electron-desktop-shell.md)
+- [ADR 0003: Warm Obsidian Islands UI & Desktop Rendering](docs/adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)
 - [Changelog](CHANGELOG.md)
 
 ## Quick Start

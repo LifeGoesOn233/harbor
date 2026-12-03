@@ -253,14 +253,14 @@ flowchart TB
 | 层级 | 选型 | 理由 |
 | :--- | :--- | :--- |
 | **后端运行时** | Rust（Edition 2024）+ `tokio` + `axum` | 高并发、低内存、强类型、Linux/macOS 单二进制分发 |
-| **PTY & 终端解析** | `portable-pty` + `vte` | POSIX PTY 稳定控制 + 轻量 OSC 旁路解析 |
+| **PTY & 终端解析** | `portable-pty` + `vte` | POSIX PTY 稳定控制（含 Alt-Screen `SIGWINCH` 重绘）+ 轻量 OSC 旁路解析 |
 | **零侵入 SSH/SFTP** | `ssh` (`ControlMaster`) + `russh-sftp` | 零入侵完整继承用户 OpenSSH `ProxyJump`/Agent/密钥配置 + SFTP 通道封装 |
 | **本地存储与搜索** | `rusqlite` + `toml` +（Phase 3 引入 `notify` / `grep-searcher`） | 本地优先、零外部数据库依赖、ripgrep 级搜索速度 |
 | **跨语言类型桥** | `ts-rs` | Rust `#[derive(TS)]` 自动生成 TS 类型，前后端零漂移 |
-| **桌面壳** | 极薄 Electron（Chromium + V8） | 跨 Linux/macOS 一致 GPU 渲染，零 `node-pty` 原生插件，规避 Linux WebKitGTK 渲染短板 |
-| **前端框架** | React 19 + TypeScript + Vite + Vanilla CSS 设计系统 | 迭代速度最快、零冗余 CSS 依赖、AI 辅助编码准确率高 |
-| **前端终端渲染** | `@xterm/xterm`（WebGL 优先 + LRU 上下文池；后续可评估 `ghostty-web` WASM） | Chromium 下满血 GPU 加速，兼顾平滑迁移路径 |
-| **代码与 Diff 预览** | `highlight.js` + 统一 Diff 视图（后续可升级 CodeMirror 6 / Monaco + `@pierre/diffs`） | 启动快、体积小、平滑演进到行级 Diff 批注 |
+| **桌面壳** | 极薄无边框 Electron（Chromium + V8） | Linux/Windows 无边框自绘标题栏 + macOS `hiddenInset` + `webFrame` 缩放，规避 Linux WebKitGTK 渲染短板（见 [ADR 0002](adr/0002-electron-desktop-shell.md) 与 [ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)） |
+| **前端框架** | React 19 + TypeScript + Vite + **C3 暖炭浮岛设计系统** | 统一遵循 [DESIGN.md](DESIGN.md)（40px Activity Rail + 24px 状态栏 + `Cmd/Ctrl+K` 命令面板 + 96 DPI 清晰度修正） |
+| **前端终端渲染** | `@xterm/xterm`（Safe WebGL 探测 + DOM 自动降级 + 自定义 Nerd Font） | 优先 `Maple Mono NF CN` 与硬件 WebGL，探测到软件/沙盒故障时无缝切回清晰 DOM 渲染 |
+| **代码与 Diff 预览** | `highlight.js`（暖炭语法主题）+ 统一 Diff 视图（后续可升级 CodeMirror 6 + `@pierre/diffs`） | 启动快、体积小、平滑演进到行级 Diff 批注 |
 
 ---
 
@@ -275,9 +275,11 @@ harbor/
 ├── justfile                      # 统一开发命令 (dev / typegen / build / test)
 ├── docs/
 │   ├── architecture.md           # 本架构设计文档
+│   ├── DESIGN.md                 # C3 暖炭浮岛视觉规范与字体/窗口标准
 │   ├── protocol.md               # HTTP REST + Binary WS 协议规范
+│   ├── roadmap.md                # 三阶段需求清单与 Hub/Node 演进路线
 │   ├── HANDOFF.md                # 交接与本地续作指南
-│   └── adr/                      # 架构决策记录 (ADR)
+│   └── adr/                      # 架构决策记录 (ADR 0001–0003)
 ├── crates/
 │   ├── harbor-protocol/          # 共享 DTO / 事件类型 + ts-rs 导出工具
 │   ├── harbor-core/              # 纯领域逻辑: Project 探测 / Git / Fs Trait / Presets / .harbor.toml

@@ -31,6 +31,7 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Daemon health, version, PID, uptime, `protocol_version: 3`, `mode` (`hub` \| `node`) |
+| `GET` | `/api/fonts` | Local installed font families (`fc-list`, prioritizing Nerd Font / monospace faces) |
 | `GET` | `/api/presets` | Built-in and configured TUI agent presets (`claude-code`, `codex`, `agy`, `shell`) |
 | `GET` | `/api/ssh/hosts` | Concrete host aliases discovered from `~/.ssh/config` |
 | `GET` | `/api/projects` | List logical Projects with remembered quick `locations` |
