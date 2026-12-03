@@ -52,6 +52,8 @@ struct SessionMeta {
     created_at: String,
     last_output_at: Instant,
     hook_pinned_until: Option<Instant>,
+    last_size: (u16, u16),
+    in_alt_screen: bool,
 }
 
 struct ManagedSession {
@@ -344,6 +346,8 @@ impl PtyManager {
                 created_at,
                 last_output_at: Instant::now(),
                 hook_pinned_until: None,
+                last_size: (cols, rows),
+                in_alt_screen: false,
             }),
             master: Mutex::new(pair.master),
             writer: Mutex::new(writer),
@@ -388,10 +392,14 @@ impl PtyManager {
                             }
 
                             let osc_events = osc_scanner.advance(&buf[..n]);
+                            let alt_transition = detect_alt_screen_transition(&buf[..n]);
 
                             if !reader_session.killed_explicitly.load(Ordering::SeqCst) {
                                 let became_working = {
                                     let mut m = reader_session.meta.lock().expect("meta lock");
+                                    if let Some(in_alt) = alt_transition {
+                                        m.in_alt_screen = in_alt;
+                                    }
                                     let now = Instant::now();
                                     m.last_output_at = now;
                                     let pinned = m.hook_pinned_until.is_some_and(|until| now < until);
@@ -565,11 +573,29 @@ impl PtyManager {
                 .cloned()
                 .ok_or_else(|| format!("session '{id}' not found"))?
         };
+        let cols = cols.max(10);
+        let rows = rows.max(2);
+        let (prev_size, in_alt) = {
+            let mut m = session.meta.lock().expect("meta lock");
+            let prev = m.last_size;
+            m.last_size = (cols, rows);
+            (prev, m.in_alt_screen)
+        };
         let master = session.master.lock().expect("master lock");
+        // Full-screen alt-screen TUIs (e.g., Codex/Claude) only repaint on SIGWINCH; when a new
+        // client reattaches at identical dimensions, briefly step rows - 1 to force a repaint.
+        if in_alt && prev_size == (cols, rows) && rows > 3 {
+            let _ = master.resize(PtySize {
+                rows: rows - 1,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
         master
             .resize(PtySize {
-                rows: rows.max(2),
-                cols: cols.max(10),
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -736,4 +762,44 @@ fn resolve_cwd(project_root: &Path, cwd_rel: Option<&str>) -> Result<PathBuf, St
         return Err(format!("cwd '{}' is not a directory", full.display()));
     }
     Ok(full)
+}
+
+fn find_last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+}
+
+fn detect_alt_screen_transition(bytes: &[u8]) -> Option<bool> {
+    let enter_seqs: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?47h", b"\x1b[?1047h"];
+    let leave_seqs: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?47l", b"\x1b[?1047l"];
+
+    let last_enter = enter_seqs
+        .iter()
+        .filter_map(|seq| find_last_subslice(bytes, seq))
+        .max();
+    let last_leave = leave_seqs
+        .iter()
+        .filter_map(|seq| find_last_subslice(bytes, seq))
+        .max();
+
+    match (last_enter, last_leave) {
+        (Some(e), Some(l)) => Some(e > l),
+        (Some(_), None) => Some(true),
+        (None, Some(_)) => Some(false),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_alt_screen_transition;
+
+    #[test]
+    fn detects_alt_screen_enter_and_leave() {
+        assert_eq!(detect_alt_screen_transition(b"hello \x1b[?1049hworld"), Some(true));
+        assert_eq!(detect_alt_screen_transition(b"\x1b[?1049hfoo\x1b[?1049l"), Some(false));
+        assert_eq!(detect_alt_screen_transition(b"\x1b[?47l\x1b[?1049h"), Some(true));
+        assert_eq!(detect_alt_screen_transition(b"plain terminal output"), None);
+    }
 }

@@ -39,6 +39,7 @@ const PTY_MAX_FRAME_BYTES: usize = 64 * 1024;
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/fonts", get(list_system_fonts))
         .route("/api/presets", get(list_presets))
         .route("/api/ssh/hosts", get(list_ssh_hosts))
         .route("/api/projects", get(list_projects).post(register_project))
@@ -96,6 +97,65 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 async fn list_presets() -> Json<Vec<AgentPreset>> {
     Json(builtin_presets())
+}
+
+async fn list_system_fonts() -> Json<Vec<String>> {
+    let fonts = tokio::task::spawn_blocking(discover_system_fonts)
+        .await
+        .unwrap_or_default();
+    Json(fonts)
+}
+
+fn discover_system_fonts() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("fc-list")
+        .args([":", "family"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut seen = std::collections::HashSet::new();
+    let mut fonts = Vec::new();
+    for line in stdout.lines() {
+        for part in line.split(',') {
+            let name = part.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if seen.insert(name.to_lowercase()) {
+                fonts.push(name.to_string());
+            }
+        }
+    }
+    fn rank(name: &str) -> (u8, String) {
+        let lower = name.to_lowercase();
+        let is_maple_nf = lower.contains("maple") && lower.contains("nf");
+        let is_nerd = lower.contains("nerd") || lower.contains(" nf");
+        let is_mono = lower.contains("mono")
+            || lower.contains("code")
+            || lower.contains("consolas")
+            || lower.contains("menlo")
+            || lower.contains("iosevka")
+            || lower.contains("fira")
+            || lower.contains("meslo")
+            || lower.contains("hack")
+            || lower.contains("sarasa");
+        let bucket = if is_maple_nf {
+            0
+        } else if is_nerd {
+            1
+        } else if is_mono {
+            2
+        } else {
+            3
+        };
+        (bucket, lower)
+    }
+    fonts.sort_by_key(|a| rank(a));
+    fonts
 }
 
 async fn list_ssh_hosts() -> Json<Vec<SshHostEntry>> {
