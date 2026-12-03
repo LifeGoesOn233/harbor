@@ -1,5 +1,6 @@
 import { WebglAddon } from "@xterm/addon-webgl";
 import type { Terminal } from "@xterm/xterm";
+import type { TerminalRendererMode } from "../utils/appearance";
 
 export const MAX_WEBGL_CONTEXTS = 6;
 
@@ -10,6 +11,50 @@ interface WebglLease {
 }
 
 const leases = new Map<string, WebglLease>();
+let cachedHardwareSafe: boolean | null = null;
+
+/**
+ * Probes whether hardware-backed WebGL2 is healthy. On Linux hosts where Mesa DRI
+ * drivers fail to load inside a GPU sandbox, Chromium may expose a broken/SwiftShader
+ * WebGL context that renders blank black terminal canvases in xterm-addon-webgl.
+ */
+export function isHardwareWebglSafe(): boolean {
+  if (cachedHardwareSafe !== null) {
+    return cachedHardwareSafe;
+  }
+  if (typeof document === "undefined") {
+    cachedHardwareSafe = false;
+    return false;
+  }
+
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 4;
+    canvas.height = 4;
+    const gl = canvas.getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+    if (!gl) {
+      cachedHardwareSafe = false;
+      return false;
+    }
+
+    const debugInfo = gl.getExtension("WEBGL_debug_renderer_info");
+    if (debugInfo) {
+      const renderer = String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) ?? "");
+      if (/swiftshader|llvmpipe|softpipe|software|mesa offscreen|disabled/i.test(renderer)) {
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+        cachedHardwareSafe = false;
+        return false;
+      }
+    }
+
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    cachedHardwareSafe = true;
+    return true;
+  } catch {
+    cachedHardwareSafe = false;
+    return false;
+  }
+}
 
 function disposeLease(sessionId: string, lease: WebglLease) {
   leases.delete(sessionId);
@@ -20,7 +65,17 @@ function disposeLease(sessionId: string, lease: WebglLease) {
   }
 }
 
-export function acquireWebgl(sessionId: string, term: Terminal): void {
+export function acquireWebgl(
+  sessionId: string,
+  term: Terminal,
+  mode: TerminalRendererMode = "auto",
+): void {
+  const shouldUseWebgl = mode === "webgl" || (mode === "auto" && isHardwareWebglSafe());
+  if (!shouldUseWebgl) {
+    releaseWebgl(sessionId);
+    return;
+  }
+
   const existing = leases.get(sessionId);
   if (existing) {
     existing.visible = true;
@@ -38,7 +93,6 @@ export function acquireWebgl(sessionId: string, term: Terminal): void {
       }
     }
     if (!victimId || !victimLease) {
-      // All leased contexts are currently visible; let this pane use the DOM renderer
       return;
     }
     disposeLease(victimId, victimLease);

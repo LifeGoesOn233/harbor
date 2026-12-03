@@ -1,6 +1,7 @@
 import { Columns2, Cpu, FolderGit2, Plus, Server, Square, Terminal, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AgentPreset, Project, SessionLocation, SessionSummary } from "../generated";
+import type { AppearanceSettings } from "../utils/appearance";
 import { sessionDotClass } from "../utils/sessionUi";
 import { TerminalPane } from "./TerminalPane";
 
@@ -11,6 +12,7 @@ interface AgentStageProps {
   secondarySessionId: string | null;
   focusedSessionId: string | null;
   splitMode: boolean;
+  appearance: AppearanceSettings;
   presets: AgentPreset[];
   spawnError: string | null;
   onSelectSession: (id: string) => void;
@@ -37,6 +39,7 @@ export function AgentStage({
   secondarySessionId,
   focusedSessionId,
   splitMode,
+  appearance,
   presets,
   spawnError,
   onSelectSession,
@@ -332,6 +335,7 @@ export function AgentStage({
                 key={s.id}
                 session={s}
                 visible={visible}
+                appearance={appearance}
                 order={order}
                 splitRole={splitRole}
                 canResume={canResume}

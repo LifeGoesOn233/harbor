@@ -7,12 +7,14 @@ import { useCallback, useEffect, useRef } from "react";
 import { harborWs } from "../api/client";
 import { acquireWebgl, markWebglHidden, releaseWebgl } from "../api/webglPool";
 import type { SessionSummary } from "../generated";
+import type { AppearanceSettings } from "../utils/appearance";
 import { sessionDotClass } from "../utils/sessionUi";
 
 interface TerminalPaneProps {
   session: SessionSummary;
   visible: boolean;
   focused: boolean;
+  appearance: AppearanceSettings;
   canResume?: boolean;
   order?: number;
   splitRole?: "left" | "right" | null;
@@ -22,10 +24,38 @@ interface TerminalPaneProps {
   onDelete: (sessionId: string) => void;
 }
 
+const WARM_OBSIDIAN_XTERM_THEME = {
+  background: "#131210",
+  foreground: "#ede9e2",
+  cursor: "#d98a54",
+  cursorAccent: "#18130f",
+  selectionBackground: "rgba(217, 138, 84, 0.28)",
+  black: "#1a1816",
+  red: "#e06c6c",
+  green: "#6bc48c",
+  yellow: "#e8b35a",
+  blue: "#7aa8e8",
+  magenta: "#c696d4",
+  cyan: "#6cb8b4",
+  white: "#dbd4ca",
+  brightBlack: "#6d655b",
+  brightRed: "#ee8282",
+  brightGreen: "#83d6a2",
+  brightYellow: "#f2c574",
+  brightBlue: "#93bbf0",
+  brightMagenta: "#d6ade2",
+  brightCyan: "#84cbc7",
+  brightWhite: "#f7f4ee",
+};
+
+// Matches terminal query responses auto-emitted during buffered replay (e.g. DSR ESC[6n -> ESC[row;colR)
+const TERMINAL_QUERY_REPLY_RE = /^\x1b(\[[?>0-9;]*[cRn]|\](10|11);)/;
+
 export function TerminalPane({
   session,
   visible,
   focused,
+  appearance,
   canResume,
   order,
   splitRole,
@@ -39,14 +69,19 @@ export function TerminalPane({
   const fitRef = useRef<FitAddon | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+
   const isStopped = session.state === "stopped";
   const isLive = !isStopped && session.state !== "exited";
 
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
+  const unsubRef = useRef<(() => void) | null>(null);
+  const replayGuardUntilRef = useRef(0);
 
   const fitAndResize = useCallback(
-    (forceRefresh = false) => {
+    (forceRefresh = false, forceSendResize = false) => {
       const el = containerRef.current;
       const fit = fitRef.current;
       const term = termRef.current;
@@ -56,7 +91,7 @@ export function TerminalPane({
       try {
         fit.fit();
         const last = lastSentSizeRef.current;
-        if (!last || last.cols !== term.cols || last.rows !== term.rows) {
+        if (forceSendResize || !last || last.cols !== term.cols || last.rows !== term.rows) {
           lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
           harborWs.sendPtyResize(session.id, term.cols, term.rows);
         }
@@ -70,42 +105,31 @@ export function TerminalPane({
     [session.id],
   );
 
+  const ensureSubscribed = useCallback(() => {
+    const term = termRef.current;
+    if (isStopped || !term || unsubRef.current !== null) return;
+    replayGuardUntilRef.current = Date.now() + 450;
+    unsubRef.current = harborWs.subscribeSession(session.id, (chunk) => {
+      term.write(chunk);
+    });
+  }, [session.id, isStopped]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
+    const app = appearanceRef.current;
     const term = new Terminal({
       cursorBlink: true,
       cursorStyle: "bar",
-      fontFamily: '"JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
-      fontSize: 13,
-      lineHeight: 1.32,
+      fontFamily: app.terminalFontFamily,
+      fontSize: app.terminalFontSize,
+      lineHeight: app.terminalLineHeight,
       scrollback: 10000,
       macOptionIsMeta: true,
+      customGlyphs: true,
       allowProposedApi: true,
-      theme: {
-        background: "#10141a",
-        foreground: "#dce4ee",
-        cursor: "#38bdd4",
-        cursorAccent: "#10141a",
-        selectionBackground: "rgba(56, 189, 212, 0.28)",
-        black: "#181e27",
-        red: "#e06c75",
-        green: "#47c48c",
-        yellow: "#e5b567",
-        blue: "#5ea1ff",
-        magenta: "#c689d9",
-        cyan: "#38bdd4",
-        white: "#cfd8e3",
-        brightBlack: "#5b6778",
-        brightRed: "#f07c86",
-        brightGreen: "#5fd9a0",
-        brightYellow: "#f0c97e",
-        brightBlue: "#7ab4ff",
-        brightMagenta: "#d8a0e8",
-        brightCyan: "#58d1e6",
-        brightWhite: "#eef3f8",
-      },
+      theme: WARM_OBSIDIAN_XTERM_THEME,
     });
 
     const fit = new FitAddon();
@@ -131,16 +155,12 @@ export function TerminalPane({
     });
 
     const dataDisposable = term.onData((input) => {
-      if (!isStopped) {
-        harborWs.sendPtyInput(session.id, input);
+      if (isStopped) return;
+      if (Date.now() < replayGuardUntilRef.current && TERMINAL_QUERY_REPLY_RE.test(input)) {
+        return;
       }
+      harborWs.sendPtyInput(session.id, input);
     });
-
-    const unsubscribe = isStopped
-      ? () => {}
-      : harborWs.subscribeSession(session.id, (chunk) => {
-          term.write(chunk);
-        });
 
     const ro = new ResizeObserver(() => {
       if (!visibleRef.current) return;
@@ -149,7 +169,7 @@ export function TerminalPane({
       }
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null;
-        fitAndResize(false);
+        fitAndResize(false, false);
       }, 100);
     });
     ro.observe(el);
@@ -162,7 +182,8 @@ export function TerminalPane({
       readers.delete(session.id);
       releaseWebgl(session.id);
       ro.disconnect();
-      unsubscribe();
+      unsubRef.current?.();
+      unsubRef.current = null;
       dataDisposable.dispose();
       term.dispose();
       termRef.current = null;
@@ -171,7 +192,7 @@ export function TerminalPane({
     };
   }, [session.id, isStopped, fitAndResize]);
 
-  // Manage WebGL lease, fit/refresh, and focus when visibility or focus changes
+  // Fit BEFORE subscribing on first visibility so alt-screen TUIs (codex/claude) replay & SIGWINCH cleanly
   useEffect(() => {
     if (!visible) {
       markWebglHidden(session.id);
@@ -179,20 +200,51 @@ export function TerminalPane({
     }
 
     if (termRef.current) {
-      acquireWebgl(session.id, termRef.current);
+      acquireWebgl(session.id, termRef.current, appearanceRef.current.terminalRenderer);
     }
 
-    const rafId = window.requestAnimationFrame(() => {
-      fitAndResize(true);
+    const attachAndFocus = () => {
+      const firstAttach = unsubRef.current === null;
+      fitAndResize(true, firstAttach);
+      ensureSubscribed();
       if (focused) {
         termRef.current?.focus();
       }
+    };
+
+    const el = containerRef.current;
+    if (el && el.offsetWidth > 0 && el.offsetHeight > 0) {
+      attachAndFocus();
+    }
+
+    const rafId = window.requestAnimationFrame(() => {
+      attachAndFocus();
     });
 
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [visible, focused, session.id, fitAndResize]);
+  }, [visible, focused, session.id, fitAndResize, ensureSubscribed]);
+
+  // Live-update font / size / lineHeight / renderer without dropping PTY scrollback
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.fontFamily = appearance.terminalFontFamily;
+    term.options.fontSize = appearance.terminalFontSize;
+    term.options.lineHeight = appearance.terminalLineHeight;
+    if (visibleRef.current) {
+      acquireWebgl(session.id, term, appearance.terminalRenderer);
+      fitAndResize(true, false);
+    }
+  }, [
+    session.id,
+    appearance.terminalFontFamily,
+    appearance.terminalFontSize,
+    appearance.terminalLineHeight,
+    appearance.terminalRenderer,
+    fitAndResize,
+  ]);
 
   return (
     <div
@@ -219,7 +271,7 @@ export function TerminalPane({
           {isLive && (
             <button
               className="icon-btn"
-              style={{ padding: "1px 5px", fontSize: 10.5 }}
+              style={{ padding: "1px 6px", fontSize: 11.5 }}
               onClick={(e) => {
                 e.stopPropagation();
                 onStop(session.id);
@@ -245,7 +297,7 @@ export function TerminalPane({
           <div style={{ display: "flex", gap: 6 }}>
             <button
               className="btn-primary"
-              style={{ padding: "3px 8px", fontSize: 11.5 }}
+              style={{ padding: "3px 9px", fontSize: 12 }}
               onClick={() => onRestart(session, false)}
             >
               <RotateCcw size={12} />
@@ -254,7 +306,7 @@ export function TerminalPane({
             {canResume && (
               <button
                 className="btn-ghost"
-                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                style={{ padding: "3px 9px", fontSize: 12 }}
                 onClick={() => onRestart(session, true)}
               >
                 <Play size={12} />
@@ -263,7 +315,7 @@ export function TerminalPane({
             )}
             <button
               className="btn-ghost"
-              style={{ padding: "3px 8px", fontSize: 11.5 }}
+              style={{ padding: "3px 9px", fontSize: 12 }}
               onClick={() => onDelete(session.id)}
             >
               <Trash2 size={12} />

@@ -39,6 +39,7 @@ interface RightSidebarProps {
   session: SessionSummary | null;
   activeFilePath: string | null;
   forwardsRevision: number;
+  requestedTab?: { tab: RightTab; seq: number } | null;
   onOpenNewSession: () => void;
   onSelectFile: (relPath: string) => void;
   onSelectDiff: (repoRelPath: string, filePath?: string, staged?: boolean) => void;
@@ -67,6 +68,7 @@ export function RightSidebar({
   session,
   activeFilePath,
   forwardsRevision,
+  requestedTab,
   onOpenNewSession,
   onSelectFile,
   onSelectDiff,
@@ -96,6 +98,7 @@ export function RightSidebar({
 
   const activeContextRef = useRef<string | null>(sessionId);
   activeContextRef.current = sessionId;
+  const lastRequestedTabSeqRef = useRef(0);
 
   const updateCache = useCallback((key: string, patch: Partial<ExplorerCacheEntry>) => {
     const prev = cacheRef.current[key] ?? {
@@ -223,6 +226,15 @@ export function RightSidebar({
       void loadForwards();
     }
   }, [isSsh, tab, forwardsRevision, loadForwards]);
+
+  useEffect(() => {
+    if (!requestedTab || requestedTab.seq === lastRequestedTabSeqRef.current) return;
+    lastRequestedTabSeqRef.current = requestedTab.seq;
+    setTab(requestedTab.tab);
+    if (requestedTab.tab === "git" && supportsGit) {
+      void loadGitStatus({ silent: true });
+    }
+  }, [requestedTab, supportsGit, loadGitStatus]);
 
   const toggleDir = (relPath: string) => {
     if (!sessionId) return;

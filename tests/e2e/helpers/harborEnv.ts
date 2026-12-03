@@ -236,6 +236,7 @@ export async function startIsolatedVite(opts: {
         ...process.env,
         HARBOR_DAEMON_URL: opts.daemonUrl,
         HARBOR_WEB_PORT: String(opts.webPort),
+        HARBOR_E2E: "1",
       },
       stdio: ["ignore", "pipe", "pipe"],
     },

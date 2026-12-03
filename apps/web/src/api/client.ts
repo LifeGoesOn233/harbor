@@ -26,16 +26,47 @@ export interface DesktopNotificationPayload {
 
 interface HarborDesktopBridge {
   runtime?: string;
+  platform?: string;
   daemonUrl?: string;
   notify?: (payload: DesktopNotificationPayload) => void;
   onNotificationClick?: (
     cb: (payload: { projectId?: string; sessionId?: string }) => void,
   ) => () => void;
+  windowControls?: {
+    minimize: () => void;
+    toggleMaximize: () => void;
+    close: () => void;
+    isMaximized: () => Promise<boolean>;
+    onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
+  };
+  zoom?: {
+    getFactor: () => number;
+    setFactor: (factor: number) => void;
+  };
 }
 
 function getDesktopBridge(): HarborDesktopBridge | undefined {
   if (typeof window === "undefined") return undefined;
   return (window as Window & { __HARBOR_DESKTOP__?: HarborDesktopBridge }).__HARBOR_DESKTOP__;
+}
+
+export function getDesktopRuntime(): string | undefined {
+  return getDesktopBridge()?.runtime;
+}
+
+export function getDesktopPlatform(): string | undefined {
+  return getDesktopBridge()?.platform;
+}
+
+export function getDesktopWindowControls() {
+  return getDesktopBridge()?.windowControls;
+}
+
+export function applyDesktopZoom(percent: number): boolean {
+  const zoomApi = getDesktopBridge()?.zoom;
+  if (!zoomApi) return false;
+  zoomApi.setFactor(percent / 100);
+  return true;
 }
 
 export function sendDesktopNotification(payload: DesktopNotificationPayload): void {
@@ -148,6 +179,7 @@ class HarborWsManager {
   private controlListeners = new Set<ControlListener>();
   private statusListeners = new Set<StatusListener>();
   private ptyListeners = new Map<string, Set<PtyOutputListener>>();
+  private lastPtySize = new Map<string, { cols: number; rows: number }>();
 
   ensureConnected() {
     if (
@@ -165,8 +197,12 @@ class HarborWsManager {
     ws.onopen = () => {
       this.connected = true;
       for (const cb of this.statusListeners) cb(true);
-      // Re-subscribe all mounted terminals after reconnect
+      // Re-subscribe all mounted terminals after reconnect (flush latest dimensions first)
       for (const sessionId of this.ptyListeners.keys()) {
+        const size = this.lastPtySize.get(sessionId);
+        if (size) {
+          this.sendPtyResizeFrame(sessionId, size.cols, size.rows);
+        }
         this.sendControl({ type: "subscribe_session", session_id: sessionId });
       }
     };
@@ -244,6 +280,7 @@ class HarborWsManager {
       current.delete(cb);
       if (current.size === 0) {
         this.ptyListeners.delete(sessionId);
+        this.lastPtySize.delete(sessionId);
         this.sendControl({ type: "unsubscribe_session", session_id: sessionId });
       }
     };
@@ -267,7 +304,7 @@ class HarborWsManager {
     this.socket.send(frame.buffer);
   }
 
-  sendPtyResize(sessionId: string, cols: number, rows: number) {
+  private sendPtyResizeFrame(sessionId: string, cols: number, rows: number) {
     if (this.socket?.readyState !== WebSocket.OPEN) return;
     const frame = new Uint8Array(1 + 16 + 4);
     frame[0] = FRAME_PTY_RESIZE;
@@ -277,6 +314,11 @@ class HarborWsManager {
     dv.setUint16(19, Math.max(2, rows), false);
     this.socket.send(frame.buffer);
   }
+
+  sendPtyResize(sessionId: string, cols: number, rows: number) {
+    this.lastPtySize.set(sessionId, { cols, rows });
+    this.sendPtyResizeFrame(sessionId, cols, rows);
+  }
 }
 
 export const harborWs = new HarborWsManager();
@@ -285,6 +327,8 @@ export const harborApi = {
   baseUrl: DAEMON_BASE,
 
   health: () => requestJson<HealthResponse>("/api/health"),
+
+  listFonts: () => requestJson<string[]>("/api/fonts"),
 
   listPresets: () => requestJson<AgentPreset[]>("/api/presets"),
 

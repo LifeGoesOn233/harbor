@@ -1,15 +1,32 @@
-import { Columns2, PanelLeft, PanelRight } from "lucide-react";
+import {
+  Columns2,
+  FolderTree,
+  GitBranch,
+  Minus,
+  PanelLeft,
+  PanelRight,
+  Plus,
+  Search,
+  Settings,
+  Square,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  getDesktopPlatform,
+  getDesktopRuntime,
+  getDesktopWindowControls,
   harborApi,
   harborWs,
   onDesktopNotificationClick,
   sendDesktopNotification,
 } from "./api/client";
 import { AgentStage } from "./components/AgentStage";
+import { CommandPalette } from "./components/CommandPalette";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { PreviewStage, type PreviewTarget } from "./components/PreviewStage";
 import { RightSidebar } from "./components/RightSidebar";
+import { SettingsModal } from "./components/SettingsModal";
 import type {
   AgentPreset,
   CommandSpec,
@@ -20,6 +37,14 @@ import type {
   SessionSummary,
   SshHostEntry,
 } from "./generated";
+import {
+  applyAppearanceToDocument,
+  loadAppearanceSettings,
+  normalizeAppearance,
+  saveAppearanceSettings,
+  shortFontLabel,
+  type AppearanceSettings,
+} from "./utils/appearance";
 
 interface ProjectViewState {
   activeSessionId: string | null;
@@ -95,6 +120,17 @@ export function App() {
   const [previewError, setPreviewError] = useState<string | null>(null);
   const lastPreviewSignatureRef = useRef<string | null>(null);
 
+  // Appearance, Fonts, Command Palette & Desktop Window State
+  const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearanceSettings());
+  const [systemFonts, setSystemFonts] = useState<string[]>([]);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showCmdPalette, setShowCmdPalette] = useState(false);
+  const [rightRequestedTab, setRightRequestedTab] = useState<{
+    tab: "files" | "git" | "run";
+    seq: number;
+  } | null>(null);
+  const [winMaximized, setWinMaximized] = useState(false);
+
   // Create Project modal
   const [showAddModal, setShowAddModal] = useState(false);
   const [newProjMode, setNewProjMode] = useState<ProjectInitMode>("local");
@@ -131,18 +167,20 @@ export function App() {
 
   const refreshData = useCallback(async () => {
     try {
-      const [h, ps, prs, ss, hosts] = await Promise.all([
+      const [h, ps, prs, ss, hosts, fonts] = await Promise.all([
         harborApi.health(),
         harborApi.listProjects(),
         harborApi.listPresets(),
         harborApi.listSessions(),
         harborApi.listSshHosts().catch(() => [] as SshHostEntry[]),
+        harborApi.listFonts().catch(() => [] as string[]),
       ]);
       setHealth(h);
       setProjects(ps);
       setPresets(prs);
       setSessions(ss);
       setSshHosts(hosts);
+      setSystemFonts(fonts);
       setActiveProjectId((curr) => {
         if (curr && ps.some((p) => p.id === curr)) return curr;
         return ps[0]?.id ?? null;
@@ -219,6 +257,18 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    saveAppearanceSettings(appearance);
+    applyAppearanceToDocument(appearance);
+  }, [appearance]);
+
+  useEffect(() => {
+    const wc = getDesktopWindowControls();
+    if (!wc) return;
+    void wc.isMaximized().then(setWinMaximized).catch(() => {});
+    return wc.onMaximizedChange(setWinMaximized);
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
@@ -231,6 +281,25 @@ export function App() {
       } else if (key === "j") {
         e.preventDefault();
         setShowRight((v) => !v);
+      } else if (key === "k") {
+        e.preventDefault();
+        setShowCmdPalette((v) => !v);
+      } else if (key === ",") {
+        e.preventDefault();
+        setShowSettings((v) => !v);
+      } else if (key === "=" || key === "+") {
+        e.preventDefault();
+        setAppearance((prev) =>
+          normalizeAppearance({ ...prev, uiZoom: Math.min(150, prev.uiZoom + 10) }),
+        );
+      } else if (key === "-") {
+        e.preventDefault();
+        setAppearance((prev) =>
+          normalizeAppearance({ ...prev, uiZoom: Math.max(80, prev.uiZoom - 10) }),
+        );
+      } else if (key === "0") {
+        e.preventDefault();
+        setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: 100 }));
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -663,7 +732,7 @@ export function App() {
       const resizerCount = (showLeft ? 1 : 0) + (showPreview ? 1 : 0) + (showRight ? 1 : 0);
       const viewportLimit = Math.max(
         min,
-        window.innerWidth - 260 - otherSideWidths - resizerCount * 4,
+        window.innerWidth - 260 - 46 - 12 - otherSideWidths - resizerCount * 6,
       );
       const effectiveMax = Math.min(max, viewportLimit);
 
@@ -699,8 +768,12 @@ export function App() {
   const rawPreview = showPreview ? previewWidth : 0;
   const rawRight = showRight ? rightWidth : 0;
   const resizerAllowance =
-    ((showLeft ? 1 : 0) + (showPreview ? 1 : 0) + (showRight ? 1 : 0)) * 4;
-  const maxSideBudget = Math.max(240, viewportWidth - 260 - resizerAllowance);
+    ((showLeft ? 1 : 0) + (showPreview ? 1 : 0) + (showRight ? 1 : 0)) * 6;
+  const railAndGutterAllowance = 46 + 12; // 40px activity rail + 6px gap + 12px outer padding
+  const maxSideBudget = Math.max(
+    240,
+    viewportWidth - 260 - railAndGutterAllowance - resizerAllowance,
+  );
   const totalSide = rawLeft + rawPreview + rawRight;
   const scale = totalSide > maxSideBudget ? maxSideBudget / totalSide : 1;
 
@@ -708,12 +781,19 @@ export function App() {
   const displayPreviewWidth = Math.round(rawPreview * scale);
   const displayRightWidth = Math.round(rawRight * scale);
 
+  const windowControls = getDesktopWindowControls();
+  const isElectron = getDesktopRuntime() === "electron";
+  const isMacDesktop = isElectron && getDesktopPlatform() === "darwin";
+
   const modalProject =
     projects.find((p) => p.id === (sessionModalProjectId ?? activeProjectId)) ?? activeProject;
 
   return (
     <div className="harbor-shell">
-      <header className="topbar">
+      <header
+        className={`topbar ${isMacDesktop ? "mac-inset" : ""}`}
+        onDoubleClick={() => windowControls?.toggleMaximize()}
+      >
         <div className="topbar-left">
           <div className="brand">
             <span className="brand-mark">H</span>
@@ -746,19 +826,18 @@ export function App() {
           </div>
         </div>
 
+        <button
+          type="button"
+          className="cmd-trigger"
+          onClick={() => setShowCmdPalette(true)}
+          title="Command Palette (Cmd/Ctrl+K)"
+        >
+          <Search size={12} />
+          <span className="tree-name">Jump to project, session, command…</span>
+          <span className="kbd">Ctrl K</span>
+        </button>
+
         <div className="topbar-right">
-          <div
-            className="daemon-pill"
-            title={`Daemon endpoint: ${harborApi.baseUrl || window.location.origin}`}
-          >
-            <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
-            {health
-              ? `daemon v${health.version} · ${sessions.length} session`
-              : "daemon offline"}
-          </div>
-
-          <span className="divider-v" />
-
           <button
             className={`icon-btn ${showLeft ? "active" : ""}`}
             onClick={() => setShowLeft((v) => !v)}
@@ -781,10 +860,95 @@ export function App() {
           >
             <PanelRight size={14} />
           </button>
+
+          {windowControls && !isMacDesktop && (
+            <>
+              <span className="divider-v" />
+              <div className="win-controls">
+                <button
+                  type="button"
+                  className="win-btn"
+                  onClick={() => windowControls.minimize()}
+                  title="Minimize"
+                >
+                  <Minus size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="win-btn"
+                  onClick={() => windowControls.toggleMaximize()}
+                  title={winMaximized ? "Restore" : "Maximize"}
+                >
+                  <Square size={10} />
+                </button>
+                <button
+                  type="button"
+                  className="win-btn close"
+                  onClick={() => windowControls.close()}
+                  title="Close"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 
       <div className="panes">
+        <nav className="activity-rail" aria-label="Workspace Rail">
+          <button
+            type="button"
+            className={`rail-btn ${showLeft ? "active" : ""}`}
+            onClick={() => setShowLeft((v) => !v)}
+            title="Projects & Sessions (Cmd/Ctrl+B)"
+          >
+            <FolderTree size={16} />
+          </button>
+          <button
+            type="button"
+            className={`rail-btn ${showCmdPalette ? "active" : ""}`}
+            onClick={() => setShowCmdPalette(true)}
+            title="Command Palette (Cmd/Ctrl+K)"
+          >
+            <Search size={16} />
+          </button>
+          <button
+            type="button"
+            className={`rail-btn ${showRight && rightRequestedTab?.tab === "git" ? "active" : ""}`}
+            onClick={() => {
+              setShowRight(true);
+              setRightRequestedTab({ tab: "git", seq: Date.now() });
+            }}
+            title="Inspect Git Changes"
+          >
+            <GitBranch size={16} />
+          </button>
+          <button
+            type="button"
+            className="rail-btn"
+            onClick={() => {
+              if (activeProject) {
+                openNewSessionModal(activeProject.id);
+              } else {
+                setAddError(null);
+                setShowAddModal(true);
+              }
+            }}
+            title={activeProject ? `Quick New Session in ${activeProject.name}` : "Quick Create Project"}
+          >
+            <Plus size={16} />
+          </button>
+          <div className="rail-spacer" />
+          <button
+            type="button"
+            className={`rail-btn ${showSettings ? "active" : ""}`}
+            onClick={() => setShowSettings(true)}
+            title="Appearance, Nerd Fonts & Zoom (Cmd/Ctrl+,)"
+          >
+            <Settings size={16} />
+          </button>
+        </nav>
         {showLeft && (
           <>
             <div
@@ -837,6 +1001,7 @@ export function App() {
           secondarySessionId={secondarySessionId}
           focusedSessionId={focusedSessionId}
           splitMode={splitMode}
+          appearance={appearance}
           presets={presets}
           spawnError={spawnError}
           onSelectSession={(id) => {
@@ -944,6 +1109,7 @@ export function App() {
                   previewTarget?.kind === "file" ? previewTarget.data.rel_path : null
                 }
                 forwardsRevision={forwardsRevision}
+                requestedTab={rightRequestedTab}
                 onOpenNewSession={() => {
                   if (activeProject) {
                     openNewSessionModal(activeProject.id);
@@ -963,6 +1129,97 @@ export function App() {
           </>
         )}
       </div>
+
+      <footer className="statusbar">
+        <div className="statusbar-group">
+          <div
+            className="daemon-pill"
+            title={`Daemon endpoint: ${harborApi.baseUrl || window.location.origin}`}
+          >
+            <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
+            {health
+              ? `daemon v${health.version} · ${sessions.length} session`
+              : "daemon offline"}
+          </div>
+          {focusedSession && (
+            <span className="status-item" title={focusedSession.root_path}>
+              {focusedSession.node.kind === "remote_daemon"
+                ? `node · ${focusedSession.node.endpoint.replace(/^https?:\/\//, "")}`
+                : focusedSession.node.kind === "ssh"
+                  ? `ssh · ${focusedSession.node.ssh_host}`
+                  : focusedSession.repos[0]?.branch
+                    ? `git:${focusedSession.repos[0].branch}`
+                    : "local"}
+            </span>
+          )}
+        </div>
+
+        <div className="statusbar-group">
+          <button
+            type="button"
+            className="status-btn"
+            onClick={() => setShowSettings(true)}
+            title="Configure terminal Nerd Font & size"
+          >
+            {shortFontLabel(appearance.terminalFontFamily)} · {appearance.terminalFontSize}px
+          </button>
+          <button
+            type="button"
+            className="status-btn"
+            onClick={() => setShowSettings(true)}
+            title="UI Zoom (Ctrl/Cmd +/-/0)"
+          >
+            {appearance.uiZoom}%
+          </button>
+        </div>
+      </footer>
+
+      <CommandPalette
+        open={showCmdPalette}
+        projects={projects}
+        sessions={sessions}
+        onClose={() => setShowCmdPalette(false)}
+        onSelectProject={(projectId) => handleSelectProject(projectId)}
+        onSelectSession={(projectId, sessionId) => {
+          if (projectId !== activeProjectId) {
+            setActiveProjectId(projectId);
+          }
+          updateProjectView(projectId, (prev) => ({
+            ...prev,
+            activeSessionId: sessionId,
+            focusedSessionId: sessionId,
+          }));
+        }}
+        onOpenAddProject={() => {
+          setAddError(null);
+          setShowAddModal(true);
+        }}
+        onOpenNewSession={() => {
+          if (activeProject) {
+            openNewSessionModal(activeProject.id);
+          } else {
+            setAddError(null);
+            setShowAddModal(true);
+          }
+        }}
+        onOpenSettings={() => setShowSettings(true)}
+        onToggleLeft={() => setShowLeft((v) => !v)}
+        onTogglePreview={() => setShowPreview((v) => !v)}
+        onToggleRight={() => setShowRight((v) => !v)}
+        onToggleSplit={handleToggleSplit}
+        onZoomDelta={(delta) =>
+          setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: prev.uiZoom + delta }))
+        }
+        onZoomReset={() => setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: 100 }))}
+      />
+
+      <SettingsModal
+        open={showSettings}
+        appearance={appearance}
+        systemFonts={systemFonts}
+        onChange={(next) => setAppearance(normalizeAppearance(next))}
+        onClose={() => setShowSettings(false)}
+      />
 
       <datalist id="harbor-ssh-hosts">
         {sshHosts.map((h) => (

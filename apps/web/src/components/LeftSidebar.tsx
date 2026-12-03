@@ -41,7 +41,7 @@ function sessionLocationMeta(s: SessionSummary): { badge: string | null; label: 
     const ep = s.node.endpoint.replace(/^https?:\/\//, "");
     return { badge: "NODE", label: `${ep}:${shortPath(s.root_path)}` };
   }
-  return { badge: null, label: `local · ${shortPath(s.root_path)}` };
+  return { badge: null, label: shortPath(s.root_path) };
 }
 
 export function LeftSidebar({
@@ -125,7 +125,7 @@ export function LeftSidebar({
                       />
                       <span className="tree-name">{project.name}</span>
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                    <div className="row-actions">
                       <span
                         className={`tag ${liveCount > 0 ? "tag-accent" : ""}`}
                         title={`${liveCount} live / ${projectSessions.length} total session(s)`}
@@ -133,7 +133,7 @@ export function LeftSidebar({
                         {projectSessions.length}
                       </span>
                       <button
-                        className="icon-btn"
+                        className="icon-btn row-action-btn"
                         style={{ padding: 2 }}
                         title={isSelected ? "New Session" : `New Session in ${project.name}`}
                         onClick={(e) => {
@@ -144,7 +144,7 @@ export function LeftSidebar({
                         <Plus size={12} />
                       </button>
                       <button
-                        className="icon-btn"
+                        className="icon-btn row-action-btn"
                         style={{ padding: 2 }}
                         title="Delete project"
                         onClick={(e) => {
@@ -186,17 +186,10 @@ export function LeftSidebar({
                               <span className="tree-name">{s.title}</span>
                               {locMeta.badge && <span className="kbd">{locMeta.badge}</span>}
                             </span>
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 2,
-                                flexShrink: 0,
-                              }}
-                            >
+                            <span className="row-actions">
                               {isStopped && (
                                 <button
-                                  className="icon-btn"
+                                  className="icon-btn row-action-btn"
                                   style={{ padding: 2 }}
                                   title="Restart session"
                                   onClick={(e) => {
@@ -208,7 +201,7 @@ export function LeftSidebar({
                                 </button>
                               )}
                               <button
-                                className="icon-btn"
+                                className="icon-btn row-action-btn"
                                 style={{ padding: 2 }}
                                 title="New session in same directory"
                                 onClick={(e) => {
@@ -219,7 +212,7 @@ export function LeftSidebar({
                                 <Plus size={11} />
                               </button>
                               <button
-                                className="icon-btn"
+                                className="icon-btn row-action-btn"
                                 style={{ padding: 2 }}
                                 title="Delete session"
                                 onClick={(e) => {
