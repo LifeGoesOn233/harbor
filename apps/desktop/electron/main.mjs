@@ -86,13 +86,16 @@ let mainWindow = null;
 
 function createWindow() {
   const iconPath = path.resolve(__dirname, "../icons/128x128.png");
+  const isMac = process.platform === "darwin";
   const win = new BrowserWindow({
     width: 1480,
     height: 920,
     minWidth: 1024,
     minHeight: 640,
     title: "Harbor — Agent Development Environment",
-    backgroundColor: "#11151b",
+    backgroundColor: "#0d0c0b",
+    frame: isMac ? true : false,
+    titleBarStyle: isMac ? "hiddenInset" : "hidden",
     autoHideMenuBar: true,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
@@ -101,6 +104,13 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  win.on("maximize", () => {
+    win.webContents.send("harbor:win-maximized", true);
+  });
+  win.on("unmaximize", () => {
+    win.webContents.send("harbor:win-maximized", false);
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -173,6 +183,22 @@ if (!gotLock) {
       });
       notification.show();
     });
+
+    ipcMain.on("harbor:win-minimize", () => {
+      mainWindow?.minimize();
+    });
+    ipcMain.on("harbor:win-toggle-maximize", () => {
+      if (!mainWindow) return;
+      if (mainWindow.isMaximized()) {
+        mainWindow.unmaximize();
+      } else {
+        mainWindow.maximize();
+      }
+    });
+    ipcMain.on("harbor:win-close", () => {
+      mainWindow?.close();
+    });
+    ipcMain.handle("harbor:win-is-maximized", () => Boolean(mainWindow?.isMaximized()));
 
     configureMenu();
     await ensureDaemonRunning();

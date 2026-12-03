@@ -1,10 +1,11 @@
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webFrame } = require("electron");
 
 const host = process.env.HARBOR_HOST || "127.0.0.1";
 const port = Number(process.env.HARBOR_PORT || 4747);
 
 contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
   runtime: "electron",
+  platform: process.platform,
   daemonUrl: `http://${host}:${port}`,
   notify: (payload) => {
     ipcRenderer.send("harbor:notify", payload);
@@ -13,5 +14,23 @@ contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
     const handler = (_event, payload) => cb(payload);
     ipcRenderer.on("harbor:focus-session", handler);
     return () => ipcRenderer.removeListener("harbor:focus-session", handler);
+  },
+  windowControls: {
+    minimize: () => ipcRenderer.send("harbor:win-minimize"),
+    toggleMaximize: () => ipcRenderer.send("harbor:win-toggle-maximize"),
+    close: () => ipcRenderer.send("harbor:win-close"),
+    isMaximized: () => ipcRenderer.invoke("harbor:win-is-maximized"),
+    onMaximizedChange: (cb) => {
+      const handler = (_event, maximized) => cb(Boolean(maximized));
+      ipcRenderer.on("harbor:win-maximized", handler);
+      return () => ipcRenderer.removeListener("harbor:win-maximized", handler);
+    },
+  },
+  zoom: {
+    getFactor: () => webFrame.getZoomFactor(),
+    setFactor: (factor) => {
+      const clamped = Math.max(0.75, Math.min(1.6, Number(factor) || 1));
+      webFrame.setZoomFactor(clamped);
+    },
   },
 });
