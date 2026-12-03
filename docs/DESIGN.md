@@ -6,23 +6,27 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 
 ---
 
-## 1. Core Principles (Operate Mode)
+## 1. Core Principles (5 Non-Negotiable Rules · Operate Mode)
 
-1. **Minimal Chrome, Maximum Canvas**：The tool disappears into the work. Remove redundant card-in-card wrappers; separate work areas cleanly using deep trough gutters (`6px`) and restrained 1px warm hairlines.
-2. **Unified Frameless Topbar (≤ 2 Top Chrome Layers)**：
-   - **Desktop (`@harbor/desktop`)** removes native GNOME/GTK titlebars (`frame: false` on Linux/Windows; `titleBarStyle: "hiddenInset"` on macOS) and embeds brand context, centered `Ctrl/Cmd+K` Command Palette trigger, pane toggles, and custom window controls (`─ □ ×`) into one `38px` integrated titlebar.
-   - Center stage pairs the `32px` Tab Strip (`+ Shell`, `Session`, `◫ Split`, multi-repo `cwd`) with a compact `26px` per-pane meta strip (`.terminal-pane-meta`) for split-view focus identification and per-pane `■ Stop`.
-3. **Concentric Warm Geometry**：
-   - Main Window: `12px` (`--radius-win`)
-   - Floating Islands (`ActivityRail`, `LeftSidebar`, `AgentStage`, `PreviewStage`, `RightSidebar`): `10px` (`--radius-island`) with `6px` trough gutters (`--island-gap`)
-   - Controls, Tabs, List Rows, Modals: `7px` (`--radius-md`)
-   - Badges, Tags, Inline Diff Lines: `4px` (`--radius-sm`)
-4. **Restrained Semantic Palette**：Primary terracotta amber (`#d98a54`) marks active focus, primary CTAs, and active selection only. Status lights (`#6bc48c` OK / `#e8b35a` Approval / `#e06c6c` Error / `#d98a54` Done) carry clear semantic meaning without competing with TUI ANSI output.
-5. **Quiet Secondary Actions & Complete States**：Tree row actions (`+`, `Stop`, `×`, quick `@path` paste) reveal cleanly on hover/focus-visible. Redundant `local` badges are omitted in favor of `NODE` / `SSH` remote indicators only.
+1. **工具退后，TUI 与代码做主角（Minimal Chrome, Maximum Canvas）**：
+   - The tool disappears into the work. Remove redundant card-in-card bordered boxes inside islands (`.project-card`, `.sidebar-session-row`, `.session-context-pill`, `.repo-card`); separate regions using restrained 3-step tonal elevation, `6px` trough gutters (`--island-gap`), and `1px` warm hairline dividers (`--border-hairline: rgba(237, 233, 226, 0.06)`).
+2. **顶栏一体化（最多两层横向 Chrome）**：
+   - **Desktop (`@harbor/desktop`)** removes native GNOME/GTK titlebars (`frame: false` on Linux/Windows; `titleBarStyle: "hiddenInset"` on macOS) and merges brand context, centered `Cmd/Ctrl+K` Command Palette trigger, panel toggles, and custom window controls (`─ □ ×`) into one `38px` integrated titlebar.
+   - Center stage merges controls cleanly into the `34px` Tab Strip (container-query responsive down to `1024×640` with zero tab clipping). Single-pane mode keeps **≤ 2 top horizontal chrome layers** by placing the single-pane `Stop` action directly in the `34px` Tab Strip (leaving the terminal canvas 100% unobstructed); the compact `25px` per-pane `.terminal-pane-meta` header renders inline only in Split View.
+3. **语义色克制（Restrained Semantic Palette）**：
+   - Terracotta amber (`#d98a54`) is reserved strictly for active focus indicators (`2px` accent strips), the single primary CTA per surface, and semantic `Done` state.
+   - Passive toggles (topbar sidebar/preview/split buttons, Activity Rail buttons, session counters, Git branch tags) remain quiet neutral ivory/stone, and redundant `local` badges are omitted so Chrome never competes with `claude` / `codex` ANSI output.
+4. **排版清晰 + 用户可控（Clear Typography & User Control）**：
+   - Reject mechanical ALL-CAPS headings; use sentence case with compact scale contrast, WCAG AA muted text (`--text-muted: #8c8378`, ≥ 4.7:1 on `#1a1816`), `tabular-nums` on line numbers/counters/status bar, and deliberate `::selection` highlights.
+   - Omit didactic explanations, filler tutorials, and roadmap teasers from empty states and modals; keep copy strictly action- and state-focused.
+   - Terminal & code monospace font (Nerd Font / `Maple Mono NF CN`), font size, line height, and UI zoom (`webFrame.setZoomFactor`) are exposed as first-class persisted user settings.
+5. **所有交互态完整且安静（Quiet Secondary Actions, Complete States & Motion Discipline）**：
+   - Secondary and destructive row actions (`+`, `Stop`, `×`, quick `@path` paste) reveal smoothly on hover/focus-within, with explicit destructive hover tint (`--status-err`).
+   - Every interactive control defines complete `default / hover (@media (hover: hover)) / focus-visible / :not(:disabled):active (scale 0.96) / disabled` states, `140–170ms cubic-bezier(0.2, 0, 0, 1)` named-property transitions, `@media (prefers-reduced-motion: reduce)` fallback, `overscroll-behavior: contain` on scrollable panels/overlays, and full keyboard reachability (`tabIndex={0}` + `aria-label`).
 
 ---
 
-## 2. Color Tokens (Warm Obsidian)
+## 2. Color Tokens & Concentric Geometry (Warm Obsidian)
 
 | Role | Token | Hex / Value |
 | :--- | :--- | :--- |
@@ -35,15 +39,17 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 | **Hover Tint** | `--bg-hover` | `rgba(237, 233, 226, 0.055)` |
 | **Primary Ivory Text** | `--text-primary` | `#ede9e2` |
 | **Secondary Text** | `--text-secondary` | `#a89f93` |
-| **Muted Text / Line Numbers** | `--text-muted` | `#7c7368` |
+| **Muted Text / Line Numbers (AA ≥ 4.7:1)** | `--text-muted` | `#8c8378` |
 | **Terracotta Amber Accent** | `--accent` | `#d98a54` |
 | **On-Accent Foreground** | `--accent-fg` | `#18130f` |
 | **Accent Soft Fill** | `--accent-soft` | `rgba(217, 138, 84, 0.15)` |
 | **Accent Border** | `--accent-border` | `rgba(217, 138, 84, 0.36)` |
-| **Hairline Border (Subtle / Strong)** | `--border-subtle` / `--border-strong` | `rgba(237, 233, 226, 0.08)` / `rgba(237, 233, 226, 0.16)` |
+| **Hairline Divider** | `--border-hairline` | `rgba(237, 233, 226, 0.06)` |
+| **Border (Subtle / Strong)** | `--border-subtle` / `--border-strong` | `rgba(237, 233, 226, 0.065)` / `rgba(237, 233, 226, 0.14)` |
 | **Working / OK** | `--status-ok` | `#6bc48c` |
 | **Waiting Approval / Modified** | `--status-warn` | `#e8b35a` |
 | **Error / Exited** | `--status-err` | `#e06c6c` |
+| **Concentric Radii** | `--radius-{modal,island,md,sm}` | `12px` modal · `10px` island · `6px` row/ctrl (`padding: 5px` inside island) · `4px` badge |
 
 ---
 
