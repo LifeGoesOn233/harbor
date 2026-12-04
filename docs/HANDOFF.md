@@ -4,17 +4,17 @@
 
 ---
 
-## 1. 当前进度（`v0.2` 架构收敛 & C3 桌面视觉定型）
+## 1. 当前进度（`v0.2.0` · Phase 1 & 1.5 收官里程碑）
 
 | 模块 | 路径 | 已实现能力 |
 | :--- | :--- | :--- |
-| **共享协议 & TS 生成** | `crates/harbor-protocol/` | 33 个 Rust DTO/事件类型（`PROTOCOL_VERSION = 3`）+ `export-ts` 二进制（`ts-rs 12` 自动输出到 `apps/web/src/generated/`）+ Binary WS 帧常量（`0x01`/`0x02`/`0x03`） |
-| **核心领域引擎** | `crates/harbor-core/` | 零约束目录自动探测（0 / 单仓 / 多仓 / Bare Repo Pool Worktree，解析 `.git` 与 `commondir`）、`.harbor.toml` 配置解析、OpenSSH config 主机发现（支持 `HARBOR_SSH_CONFIG` 隔离）、`WorkspaceFs` Trait + `LocalWorkspaceFs`、并发多仓 `git status --porcelain=v2` 与 `git diff`（含 untracked 合成 unified diff）、内置预设（`claude-code` / `codex` / `agy` / `shell`） |
-| **常驻 Rust 后端** | `crates/harbor-daemon/` | 单二进制支持 `--mode hub\|node`：Hub 维护 SQLite（`projects` / `project_locations` / `sessions` 含旧库幂等迁移）、按 `node_ref` 去重的远端 Node 客户端、POSIX PTY 托管与 2 MiB 回放（含 `in_alt_screen` 同尺寸 `SIGWINCH` 重绘与 `Stop`/`Restart`/`Resume`）、三层 Agent 状态机（L1/L2 OSC/L3 看门狗）、零侵入 SFTP 与按 `ssh_host:root_path` 去重的 `ssh -N -L` 端口转发、`GET /api/fonts` 本机 Nerd Font 发现 |
+| **共享协议 & TS 生成** | `crates/harbor-protocol/` | Rust DTO/事件类型（`PROTOCOL_VERSION = 3`，含 Git 结构化 Diff / 行变更、项目与会话归档、跨仓 Quick Open/搜索、`fs/write`、`fs/paste-image`、`ssh/hosts` 等）+ `export-ts` 二进制（`ts-rs 12` 自动输出到 `apps/web/src/generated/`）+ Binary WS 帧常量（`0x01`/`0x02`/`0x03`） |
+| **核心领域引擎** | `crates/harbor-core/` | 零约束目录自动探测（0 / 单仓 / 多仓 / Bare Repo Pool Worktree）、`.harbor.toml` 配置解析、OpenSSH config 主机解析与保存（`HARBOR_SSH_CONFIG` 隔离）、`WorkspaceFs` Trait、`rg`/Rust 工作区搜索、并发多仓 `git status` / `git diff` / Stage / Unstage / Discard / Commit / Branch / Sync / Log、内置预设（`claude-code` / `codex` / `agy` / `shell`） |
+| **常驻 Rust 后端** | `crates/harbor-daemon/` | 单二进制支持 `--mode hub\|node`：Hub 维护 SQLite（`projects` / `project_locations` / `sessions` 含归档迁移）、按 `node_ref` 去重的远端 Node 客户端（含文件编辑/搜索/结构化 Diff 代理）、POSIX PTY 托管与 2 MiB 回放（含 `in_alt_screen` 重绘、远端 `OSC` 自动重命名、`Stop`/`Restart`/`Resume`）、三层 Agent 状态机、零侵入 SFTP 与端口转发、`GET /api/fonts` 本机 Nerd Font 发现 |
 | **CLI 客户端** | `crates/harbor-cli/` | `harbor status`、`harbor projects ls/add/rm`、`harbor sessions ls/new [--node|--host|--endpoint] [--path]`、`harbor hook <working\|waiting_approval\|idle\|done>` |
-| **C3 暖炭浮岛工作台** | `apps/web/` | React 19 + TS + Vite + **C3 暖炭浮岛设计系统**（见 [DESIGN.md](DESIGN.md)）：居中 `Ctrl/Cmd+K` 命令面板、`40px` Activity Rail、`24px` 底部状态栏、两层 `Project → Session` 左栏、`@xterm/xterm`（Safe WebGL 探测 + DOM 清晰降级 + 先 `fit` 后订阅防 DSR 回声 + 支持自定义 `Maple Mono NF CN` 与缩放）、Session 绑定的预览与右栏探索器（支持 `stopped` 会话继续浏览文件/Diff） |
-| **无边框 Electron 桌面壳** | `apps/desktop/` | 极薄 Linux/macOS Electron 壳（Linux/Win `frame: false` 自绘控制键，macOS `hiddenInset`），自动 detached 拉起 `harbor-daemon`、`webFrame` 原生缩放 IPC、系统通知点击聚焦指定 Session |
-| **测试与视觉验证** | `tests/` | Playwright 全套（Web / Docker Fake SSH / Docker Fake Node / Electron / 可选 `real-agents` GLM 验收）+ `pnpm capture:ui` 8 态 PNG 画廊 |
+| **C3 暖炭浮岛统一工作台** | `apps/web/` | React 19 + TS + Vite（`manualChunks` 拆包）+ **C3 暖炭浮岛**：按项目隔离的统一多 Tab/四向拖拽分屏工作台（Portal 保活 + 关闭 Tab 不毁 Session + 类 VS Code 单击预览/双击常驻）、顶栏合并 Preview 操作栏（`To TUI` / `Edit` / `Annotate`）、CodeMirror 6 编辑与 `@codemirror/merge` 结构化 Diff（含 Git gutter 标注）、`Files / Git / TODO` 右栏与状态栏 `Commands` 弹出层、`Ctrl+K` / `Ctrl+P` / `Ctrl+Shift+P` |
+| **无边框 Electron 桌面壳** | `apps/desktop/` | 极薄 Linux/macOS Electron 壳（Linux/Win `frame: false` 自绘控制键，macOS `hiddenInset`），自动 detached 拉起 `harbor-daemon`、原生目录选择弹窗、`webFrame` 原生缩放 IPC、系统通知点击聚焦、Linux `.desktop` 安装脚本（`scripts/install-desktop-linux.sh`） |
+| **测试与视觉验证** | `tests/` & `docker/` | Playwright 全套（Web / Docker Fake SSH / Docker Fake Node / Electron / 可选 `real-agents` GLM 验收）、`docker/dev-remote/` 常驻远程测试容器、以及 `pnpm capture:ui` 8 态 PNG 画廊 |
 | **架构与设计文档** | `docs/` | [architecture.md](architecture.md)、[DESIGN.md](DESIGN.md)、[protocol.md](protocol.md)、[roadmap.md](roadmap.md)、[ADR 0001](adr/0001-daemon-ui-decoupling.md)、[ADR 0002](adr/0002-electron-desktop-shell.md)、[ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md) |
 
 ---
@@ -63,7 +63,8 @@ pnpm --filter @harbor/desktop dev
 
 ---
 
-## 4. 下一步重点方向（详见 [roadmap.md](roadmap.md)）
+## 4. 下一步重点方向（Phase 2 · 详见 [roadmap.md](roadmap.md)）
 
-1. **Phase 1.1–1.4 体验深化**：Electron 原生目录选择弹窗、Session 终端内搜索（`Cmd/Ctrl+F`）与轻量 Git Worktree 派生、L1 Hook 一键配置向导、终端路径点击跳 Preview、CodeMirror 6 编辑器替换与 Diff 行级批注回传。
-2. **Phase 2 零侵入 Agent 互联中枢**：`harbor msg send` / `harbor mcp` 消息信箱、父子会话任务派发（`harbor spawn --role ...`）与调度总览面板。
+1. **轻量 Agent CLI Hook 与精确 Resume**：区分 `shell` 与 `agent_cli`，接入无感会话级 `harbor hook --ingest` + `agent_session_id` 动态追踪（覆盖 `/clear`、`/resume` 切换与一键精确 Resume）。
+2. **编辑器深度打磨与性能优化**：继续完善多语言 CodeMirror 6 高亮/编辑辅助与超大分屏下终端流畅度。
+3. **零侵入 Daemon 调度总线（CLI + MCP）**：落地 `harbor msg send` / `harbor spawn` / `harbor mcp` 本地 MCP Server、父子会话调度面板、远端 Node 一键部署及按需 Git Worktree 隔离派生。

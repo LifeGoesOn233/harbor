@@ -2,6 +2,29 @@
 
 All notable changes to Harbor are documented in this file.
 
+## [0.2.0] - 2026-12-04
+
+**Phase 1 & Phase 1.5 Milestone (`v0.2.0` · Protocol v3)** — converges Harbor onto the 2-level `Project → Session` + `Hub / Node` architecture, upgrades the IDE/Git/terminal workbench for daily high-intensity workflows, and delivers unified per-project multi-tab / multi-split panes.
+
+### Highlights
+
+- **Unified Per-Project Workbench (`WorkbenchStage`) & VS Code Preview Tabs**:
+  - Merged terminal sessions and file/Diff previews into a uniform split-tree workbench (`harbor.workbenchLayouts.v3`) per project with horizontal & vertical 4-way drag-and-drop splits (`.wb-drop-catch-layer` above Portaled terminals), `Split Right` / `Split Down` actions, and Portal terminal pooling (moving/splitting/closing tabs never unmounts running xterm instances or stops backend sessions).
+  - VS Code-style **single-click preview / double-click pinned (`isPreview`)** tabs for both files/Diffs and sessions, plus auto-pinning on terminal key input, edits, annotations, `To TUI`, `Ctrl+P`, or drag-and-drop.
+  - Eliminated the redundant secondary Preview toolbar row by lifting `Preview | Source`, `Tree | Source`, `Unstaged | Staged`, `Unified | Split`, `Edit`, `Annotate`, `To TUI`, and `Copy` directly into `.wb-pane-header` (with container-query compacting for narrow split panes).
+- **Zed / VS Code CodeMirror 6 Diff, Editor & Review Loop (`PreviewStage`)**:
+  - Added `GET /api/sessions/{id}/git/structured-diff` and `/git/file-changes` (Local + Remote Node); replaced raw `diff --git` text dumps with `@codemirror/merge` per-file collapsible diffs (`Unified | Split` & unchanged folding) and added Git gutter markers (`added` / `modified` / `deleted`) in both Source view and `CodeMirrorEditor` (`POST /api/sessions/{id}/fs/write`).
+  - Added multi-tab preview state persistence (`harbor.sessionPreviews.v1`), Markdown GFM + lightbox/local `/fs/raw` image rendering, `JsonTreeView`, `SVG Preview | Source`, inline line/Diff annotations with `Send Review (N) to TUI`, and deduplicated `Ctrl/Cmd+Click` file links.
+- **Quick Open, Workspace Search, Git Operations & Right Explorer Decluttering**:
+  - Cross-repo `Ctrl/Cmd+P` Quick Open (`GET /api/sessions/{id}/fs/files`) and `Ctrl/Cmd+Shift+P` full-text search (`GET /api/sessions/{id}/fs/search`, `rg`-accelerated with Rust fallback).
+  - Full multi-repo Git workflow: two-line repo header, Stage / Unstage / Discard / Commit, branch switch & create, commit history Diff inspection, and Fetch / Pull / Push sync.
+  - Replaced the standalone `Run` tab with `TodoPanel` (`TODO.md` discovery, inline `[ ]`/`[x]` toggles, line jump, `To TUI`), moving `.harbor.toml` commands, SSH port forwards, and `tail -f` into footer `StatusRunPopover`.
+- **Sidebar State Views, Project/Session Archive & Terminal Polish**:
+  - Clickable fold-only project cards, `Projects | States | Archived` tabs, project & session archiving (`Project.archived` + `PATCH /api/projects/{id}` & `/api/sessions/{id}`), project Pin/Rename/Reorder, and remote `OSC 0/2` session auto-rename on `RemoteNodePty` / `RemoteSshShell`.
+  - Per-session isolated Find in Terminal, 10 terminal themes + custom colors, `Ligatures (DOM)` toggle, cursor & spacing settings, clipboard image paste (`/fs/paste-image`), session `.log` export, and Vite `manualChunks` (`xterm`, `codemirror`, `markdown`) + Rollup `@xterm/xterm@6.0.0` `requestMode` fix.
+- **Electron Desktop, SSH Target Picker & Docker Dev-Remote Harness**:
+  - Frameless integrated titlebar, native directory picker, `Cmd/Ctrl + =/-/0` zoom, Linux desktop entry installer (`scripts/install-desktop-linux.sh`), SSH command parser (`SshTargetPicker`), `docker/dev-remote/` persistent test environment, and expanded Playwright E2E + UI snapshot suites.
+
 ## [0.1.0] - 2026-12-02
 
 Initial **MVP (`v0.1.0`)** release of Harbor — Agent-First ADE (Agent Development Environment) for Linux and macOS.

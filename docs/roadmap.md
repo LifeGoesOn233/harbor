@@ -54,45 +54,52 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 
 ## 3. 分阶段需求清单
 
-### Phase 1（当前主攻 — v0.2）：高集成度单人 ADE 与无缝多机工作台
+### Phase 1 & Phase 1.5（`v0.2.0` 收官）：高集成度单人 ADE、统一可拖拽工作台与无缝多机
 
 目标：打磨每天高强度使用的交互细节，使 Harbor 在“抽象 Project + 绑目录 Session + 本地/远端同步开发 + TUI 深度联动”上真正顺手高效。
 
 #### 1.1 领域模型收敛与 Project / Session 管理
 - [x] **两层模型彻底收敛（`Project → Session` + `Hub / Node`）**：去除冗余的 `Workspace` 层，落地 `protocol_version: 3`、Session SQLite 持久化与 `Stop / Restart / Delete` 生命周期、`/api/sessions/{id}/{fs,git,forwards}` 统一路由、旧 `state.db` 幂等迁移、`--mode node` 无状态节点与 Docker E2E 验证。
-- [ ] **项目与目录全生命周期**：接入 Electron 原生系统目录选择弹窗（`dialog.showOpenDialog`）、项目置顶（Pin，复用 SQLite `pinned` 字段）、重命名、一键刷新/重载 `.harbor.toml`、外部编辑器/文件管理器打开逃生舱。
-- [ ] **可视化 Location 与 Remote 配置完善**：支持在界面内完整增删改记忆位置及 `Commands` / `Port Forwards`，无需手写 `.harbor.toml`；在“新建 Session”内提供轻量 Git Worktree 派生选项。
-- [ ] **全局快速定位**：支持跨仓文件名快搜 Quick Open（`Cmd/Ctrl+P`）与基于 `grep-searcher`（ripgrep 内核）的跨仓正文全文搜索。
+- [x] **项目与目录日常管理**：接入 Electron 原生系统目录选择弹窗（`dialog.showOpenDialog`）、外部文件管理器打开（`shell.openPath`）、项目置顶（Pin）/ 重命名（`PATCH /api/projects/{id}`）与拖拽排序（`POST /api/projects/reorder`）。
+- [x] **侧边栏交互与按状态整理**：点击有活跃会话的 Project 仅展开/折叠、点击 Session 才切换工作区焦点；支持 `Projects | States | Archived` 按状态分类查看（`Needs Input`、`Working`、`Done`、`Idle / Stopped`）与一键归档（`Archive` / `Unarchive`）。
+- [x] **多仓 Git 管理可用化**：两行式仓库头彻底解决长分支名对仓库名的挤压截断，补全 Stage / Unstage / Discard / Commit、分支列表切换与新建、Commit 记录查看 Diff 及 Fetch / Pull / Push 同步能力。
+- [ ] **全局快搜已落地，`.harbor.toml` 界面内编辑待后续按需补齐**：
+  - [x] 支持跨仓 Quick Open（`Cmd/Ctrl+P`）与跨仓正文全文搜索（`Cmd/Ctrl+Shift+P`，`rg` 优先 + 纯 Rust 回退）。
+  - [ ] 在界面内直接增删改记忆位置及 `.harbor.toml` `Commands` / `Port Forwards` 并一键重载（Run Tab 已支持自定义命令与 `tail -f`）。
 
 #### 1.2 Local + Remote 多 Session 终端掌控
-- [ ] **会话操作增强**：会话 Tab 重命名、拖拽排序、**水平/垂直自由分屏**与单面板临时最大化切换、终端内容搜索（`Cmd/Ctrl+F`，`@xterm/addon-search`）、清屏与导出会话日志。
-- [x] **无痛恢复与续接（Restart / Resume）基础闭环**：接入 `POST /api/sessions/{id}/stop` 与 `POST /api/sessions/{id}/restart`（支持传递 `resume: true` 追加 `preset.resume_args`，完整保留原 `<node, root_path>` 与全局 `session_id`）。
-- [ ] **Remote 体验拉齐**：支持一键在远端节点直接拉起远端 TUI Agent；Port Forward 启动后显示可点击快捷 URL 按钮；SFTP 断线显示清晰错误与一键重连；支持远端日志 `tail -f` 实时流预览。
+- [x] **会话日常操作增强**：会话 Tab 与侧边栏行内重命名（`PATCH /api/sessions/{id}`）、**水平/垂直自由分屏**与单面板临时最大化切换（`Ctrl+Shift+M`）、终端内容搜索（`Cmd+F` / `Ctrl+Shift+F`，`@xterm/addon-search`）、10 套终端配色预设 + 自定义背景/光标颜色、只写 OSC 52 与基础超链接跳转。
+- [x] **终端美观度与实用高级特性**：提供连字（Ligatures，自动 DOM 渲染）开关、光标样式与闪烁/字距/内边距设置；补全右键菜单（复制/粘贴/清屏/搜索/分屏/导出 `.log`）、选中自动复制（Copy on Select）、剪贴板截图落盘注入、文件拖拽路径注入与 Tab 拖拽排序。
+- [x] **基础重启闭环**：接入 `POST /api/sessions/{id}/stop` 与 `POST /api/sessions/{id}/restart`（带 ID 的精确 Agent 会话跟踪与轻量 Hook 自动 Resume 已整体调整至 Phase 2）。
+- [x] **Remote 体验与常驻测试环境**：在新建入口提供类似 VS Code Remote-SSH 的「已保存 `~/.ssh/config` Host **或** 直接输入/粘贴 `ssh` 命令」双模式并支持一键保存；提供 Docker Compose 常驻远程测试容器（`docker/dev-remote/`）；支持 Port Forward 快捷 `Open` 链接、SSH 断线/exit 255 提示与一键重连及 `tail -f` 日志跟踪。
 
-#### 1.3 深度 Agent TUI 集成
-- [ ] **Hook 一键向导**：自动探测本机 `claude` / `codex` / `agy` 安装状态，在设置/侧边栏提供一键生成与校验 Hook 模板，确保 L1 精准状态灯开箱可用。
-- [ ] **驾驶舱信息密度**：左侧与 Tab 展示最近一条状态摘要（如 `Waiting approval: cargo test`）、运行时长与未读完成徽章；提供快捷键直接跳转到**下一个等待人工审批的 Agent**。
-- [ ] **TUI ↔ Preview 双向直通**：
-  - Preview → TUI：文件引用、行区间引用、Diff 批注通过 Bracketed Paste 注入；
-  - TUI → Preview：识别终端输出里的路径与行号（如 `src/ssh.rs:142`），点击直开 Preview 并滚到对应行；
-  - **富媒体/文件拖入**：支持剪贴板截图粘贴（自动存临时图片并把路径送入 TUI）与系统文件拖拽路径注入。
+#### 1.3 Agent 状态感知与 TUI ↔ Preview 联动
+- [x] **审批直达跳转与桌面注册**：底部状态栏与 `Cmd/Ctrl+K` 命令面板支持 `Alt+A` 一键跳转到等待人工审批的 Session；完成 Linux `.desktop` 桌面应用注册与生产包稳定性修复（外部 Agent CLI 侵入式 Hook / 会话 ID 追踪调整至 Phase 2）。
+- [x] **TUI ↔ Preview 双向直通（Bug 修复与增强）**：
+  - Preview → TUI：文件引用、行区间引用、Review 行级批注打包（`Send Review (N) to TUI`）通过 Bracketed Paste 注入；
+  - TUI → Preview：修复 `Ctrl/Cmd+Click` 超链接触发两次的重复激活问题（`claimLinkEvent` 去重），完善路径/行号识别并滚到对应行。
 
 #### 1.4 高质量文件与 Diff 预览（PreviewStage）
-- [ ] **多 Tab 预览与 CodeMirror 6 升级**：支持打开多个预览 Tab，使用 CodeMirror 6 替代全量 `highlight.js` DOM 渲染以彻底解决大文件卡顿，支持预览内查找与按需轻量编辑保存。
-- [ ] **富媒体渲染**：支持 Markdown 排版渲染（含表格 / 代码块 / Mermaid 图表）、图片 / SVG / JSON 树预览。
-- [ ] **代码审阅闭环**：Diff 支持 Unified / Side-by-Side 切换、对选中改动行/Hunk 添加文字批注并一键打包发送回活跃 TUI；支持基础 `git add`（Stage / Unstage）操作。
+- [x] **状态记忆与 Markdown 初步渲染**：完成按 Session 记忆预览文件/Diff、行选区、`Preview | Source` 模式与滚动高度并跨刷新持久化，以及基于 `marked` + `dompurify` 的 GFM Markdown 排版预览。
+- [x] **Markdown 图片体验修复与富媒体扩展**：限制 Markdown 内嵌图片最大尺寸（支持灯箱缩放预览）并支持工作区/本地路径图片安全加载（`/fs/raw`）；扩展 SVG `Preview | Source` 与 JSON `Tree | Source` 专有视图。
+- [x] **多 Tab 预览与 CodeMirror 6 / 审阅闭环**：支持多预览 Tab 栏与独立视角持久化、CodeMirror 6 轻量编辑保存（`/fs/write`）、Diff `Unified | Split` 并排切换，以及行级/Diff Review 批注回传 TUI。
 
 #### 1.5 前端视觉重塑与兼容性收口
 - [x] **C3 暖炭浮岛视觉体系与桌面兼容性基线**（见 [DESIGN.md](DESIGN.md) 与 [ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)）：完成无边框一体化顶栏（去除 GNOME 原生标题栏）、`40px` Activity Rail、`24px` 底部状态栏、Linux 1x 次像素渲染修复、UI 缩放（`Cmd/Ctrl + = / - / 0`）、自定义 Nerd Font（自动优先 `Maple Mono NF CN`）以及全屏 TUI（Codex/Claude）Alt-Screen 还原与 WebGL 安全降级。
-- [x] **全局命令面板与快捷键**：`Cmd/Ctrl+K` 命令面板支持跨 Project/Session 跳转、设置弹窗（`Cmd/Ctrl+,`）、分屏、预览与缩放调节。
-- [ ] **构建体积与持续目视验收**：按需拆包控制首屏 JS 体积；每次前端改动以 `pnpm capture:ui` 导出 8 态画廊目视校验后再交付。
+- [x] **全局命令面板与快捷键**：`Cmd/Ctrl+K` 命令面板与 `Cmd/Ctrl+P` / `Cmd/Ctrl+Shift+P` 快搜支持跨 Project/Session 跳转、设置弹窗（`Cmd/Ctrl+,`）、分屏、预览与缩放调节。
+- [x] **前端拆包优化与持续目视验收**：
+  - [x] 每次前端改动以 `pnpm capture:ui` 导出 8 态画廊目视校验后再交付；
+  - [x] 通过 `apps/web/vite.config.ts` `manualChunks` 拆分 `xterm`、`codemirror` 与 `markdown` 独立 chunk，优化前端打包结构。
 
 ---
 
-### Phase 2（v0.3）：零侵入 Daemon 调度中枢 & 工作区编排
+### Phase 2（v0.3）：零侵入 Daemon 调度中枢 · Agent Hook / 精确 Resume 与编排
 
-目标：让 `harbor-daemon` 成为跨本地/远端 Agent 的零侵入控制总线，使 Agent 之间无需改造源码即可互发消息、派生子任务与隔离工作区。
+目标：在保持克制、不破坏外部终端体验的前提下，引入轻量 Hook 与 `agent_session_id` 追踪，同时让 `harbor-daemon` 成为跨本地/远端 Agent 的控制总线，支持互发消息、派生子任务与隔离工作区。
 
+- [ ] **轻量 Agent CLI Hook 集成与 `agent_session_id` 动态追踪 / 精确 Resume**
+  - 区分 `shell` 与 `agent_cli` Session 类型，持久化外部 Agent CLI 自身的 `agent_session_id`。
+  - 提供一键 Hook 探测/模板向导与统一入口 `harbor hook --ingest`（优先会话级注入，结合 `/proc/<pid>/fd` 与 `OSC 7501` 感知 `/clear`、`/resume` 导致的会话切换），实现带 ID 的精确自动 Resume。
 - [ ] **零侵入 Agent 互联总线（CLI + MCP）**
   - 为 `harbor` CLI 新增通信与发现命令：`harbor sessions ls`、`harbor sessions tail <id>`、`harbor msg send <target_session_id> "..."`、`harbor task create/update`。
   - 新增 `harbor mcp` 本地 MCP Server 模式，供 `claude` / `codex` / `agy` 作为标准 MCP 工具调用。
