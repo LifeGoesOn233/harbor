@@ -78,7 +78,7 @@ test.describe("Harbor Docker remote-node workbench", () => {
       await typeInActiveTerminal(page, 'echo "LOCAL_PWD:$PWD"', localSessionId);
       await waitForTerminalText(page, localSessionId, `LOCAL_PWD:${fixtures.alphaPath}`);
 
-      await page.locator('button[title="New Session"]').click();
+      await page.locator('button[aria-label^="Quick New Session"]').click();
       await page.locator(".modal .seg-tab", { hasText: "Harbor Node" }).click();
       await page.locator(".modal .location-chip", { hasText: /^Shell$/ }).click();
       await page.locator("#session-node-endpoint").fill(fakeNode.endpoint);
@@ -90,19 +90,27 @@ test.describe("Harbor Docker remote-node workbench", () => {
       await typeInActiveTerminal(page, 'echo "REMOTE_PWD:$PWD"', remoteSessionId);
       await waitForTerminalText(page, remoteSessionId, `REMOTE_PWD:${fakeNode.remotePath}`);
 
-      // 3. Toggle Split View and verify RightSidebar Explorer strictly follows the focused pane
-      await page.locator('button[title="Toggle Split TUI View (2 agents side by side)"]').click();
-      await expect(page.locator(".terminal-grid.split")).toBeVisible();
+      // 3. Split Right and verify RightSidebar Explorer strictly follows the focused pane
+      await page.locator('button[aria-label="Split Right"]').first().click();
+      await expect(
+        page.locator('.wb-split[data-split-direction="horizontal"]').first(),
+      ).toBeVisible();
 
       const localPane = page.locator(`.terminal-pane-wrap[data-session-id="${localSessionId}"]`);
       const remotePane = page.locator(`.terminal-pane-wrap[data-session-id="${remoteSessionId}"]`);
 
       await localPane.locator(".xterm-host").click();
-      await expect(page.locator(".session-context-pill")).toContainText(fixtures.alphaPath);
+      await expect(page.locator(".statusbar .status-item")).toHaveAttribute(
+        "title",
+        fixtures.alphaPath,
+      );
       await expect(page.locator(".tree-row", { hasText: "repo-core" })).toBeVisible();
 
       await remotePane.locator(".xterm-host").click();
-      await expect(page.locator(".session-context-pill")).toContainText(fakeNode.remotePath);
+      await expect(page.locator(".statusbar .status-item")).toHaveAttribute(
+        "title",
+        fakeNode.remotePath,
+      );
       await page.locator(".tree-row", { hasText: "README.md" }).first().click();
       await expect(preview).toContainText("Harbor Remote Node Fixture");
 
@@ -155,7 +163,7 @@ test.describe("Harbor Docker remote-node workbench", () => {
       await typeInActiveTerminal(page, "echo LOCAL_BEFORE_HUB_RESTART", localSessionId);
       await waitForTerminalText(page, localSessionId, "LOCAL_BEFORE_HUB_RESTART");
 
-      await page.locator('button[title="New Session"]').click();
+      await page.locator('button[aria-label^="Quick New Session"]').click();
       await page.locator(".modal .seg-tab", { hasText: "Harbor Node" }).click();
       await page.locator(".modal .location-chip", { hasText: /^Shell$/ }).click();
       await page.locator("#session-node-endpoint").fill(fakeNode.endpoint);

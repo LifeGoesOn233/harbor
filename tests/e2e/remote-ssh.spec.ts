@@ -71,15 +71,17 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     await gotoHarbor(page, vite.url);
 
     // Launch an SSH session on Fake GPU from New Session modal
-    await page.locator('button[title="New Session"]').click();
+    await page.locator('button[aria-label^="Quick New Session"]').click();
     await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
     await launchSessionAndWait(page, () =>
       page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
     );
 
-    await expect(
-      page.locator(".session-context-pill", { hasText: "fake-gpu:/home/harbor/workspace" }),
-    ).toBeVisible();
+    await expect(page.locator(".statusbar .status-item")).toContainText("ssh · fake-gpu");
+    await expect(page.locator(".statusbar .status-item")).toHaveAttribute(
+      "title",
+      "/home/harbor/workspace",
+    );
 
     // Root SFTP entries should render
     await expect(page.locator(".tree-row", { hasText: "README.md" })).toBeVisible();
@@ -115,7 +117,7 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     await gotoHarbor(page, vite.url);
 
     // Launch a fresh SSH PTY via New Session modal using remembered Fake GPU location
-    await page.locator('button[title="New Session"]').click();
+    await page.locator('button[aria-label^="Quick New Session"]').click();
     await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
     const sshSessionId = await launchSessionAndWait(page, () =>
       page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
@@ -125,11 +127,11 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     await waitForTerminalText(page, sshSessionId, "REMOTE_SSH_PTY_OK");
     await waitForTerminalText(page, sshSessionId, "/home/harbor/workspace");
 
-    // Run tab displays remote commands & port forwards for the focused SSH session
-    await page.locator(".seg-tabs button", { hasText: /^Run$/ }).click();
+    // Statusbar Forwards & Run popover displays remote commands & port forwards for the focused SSH session
+    await page.locator(".statusbar button.status-btn", { hasText: /^Forwards & Run$/ }).click();
 
     const cmdSessionId = await launchSessionAndWait(page, () =>
-      page.locator(".repo-card", { hasText: "Remote Whoami" }).click(),
+      page.locator(".status-popover .repo-card", { hasText: "Remote Whoami" }).click(),
     );
     const cmdTab = page.locator(`.tab-btn[data-session-id="${cmdSessionId}"]`);
     await expect(cmdTab).toContainText("Remote Whoami");
@@ -137,7 +139,8 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     await waitForTerminalText(page, cmdSessionId, "/home/harbor/workspace");
 
     // Start SSH Port Forward (127.0.0.1:localForwardPort -> container 127.0.0.1:8080)
-    const fwdCard = page.locator(".repo-card", { hasText: "Test API" });
+    await page.locator(".statusbar button.status-btn", { hasText: /^Forwards & Run$/ }).click();
+    const fwdCard = page.locator(".status-popover .repo-card", { hasText: "Test API" });
     await expect(fwdCard).toBeVisible();
     await fwdCard.getByRole("button", { name: "Start" }).click();
     await expect(fwdCard.getByRole("button", { name: "Stop" })).toBeVisible();
