@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use chrono::Utc;
 use harbor_core::preset::builtin_presets;
+use harbor_core::ssh_config::{parse_ssh_target, ssh_target_cli_args};
 use harbor_protocol::{
     CommandSpec, CreateSessionRequest, GitRepoRef, NodeRef, PortForwardSpec, SessionKind,
     SessionState, SessionSummary, WsServerEvent,
@@ -29,6 +30,7 @@ pub struct SpawnSessionTarget {
     pub node: NodeRef,
     pub root_path: String,
     pub is_node_runtime: bool,
+    pub title_locked: bool,
     pub repos: Vec<GitRepoRef>,
     pub commands: Vec<CommandSpec>,
     pub forwards: Vec<PortForwardSpec>,
@@ -37,6 +39,7 @@ pub struct SpawnSessionTarget {
 struct SessionMeta {
     project_id: String,
     title: String,
+    title_locked: bool,
     kind: SessionKind,
     node: NodeRef,
     root_path: String,
@@ -86,6 +89,7 @@ impl ManagedSession {
             repos: m.repos.clone(),
             commands: m.commands.clone(),
             forwards: m.forwards.clone(),
+            archived: false,
             created_at: m.created_at.clone(),
         }
     }
@@ -195,8 +199,18 @@ impl PtyManager {
 
                 let mut ssh_args = vec!["-tt".to_string(), "-o".to_string(), "ServerAliveInterval=30".to_string()];
                 ssh_args.extend(ssh_control_args());
-                ssh_args.push(ssh_host.clone());
+                ssh_args.extend(ssh_target_cli_args(&ssh_host));
                 ssh_args.push(remote_cmd);
+
+                let short_host = parse_ssh_target(&ssh_host)
+                    .map(|p| {
+                        if let Some(u) = p.user {
+                            format!("{u}@{}", p.host)
+                        } else {
+                            p.host
+                        }
+                    })
+                    .unwrap_or_else(|_| ssh_host.clone());
 
                 let (summary_cmd, summary_preset) = match raw_cmd_opt {
                     Some(raw) => (raw, None),
@@ -207,7 +221,7 @@ impl PtyManager {
                 (
                     "ssh".to_string(),
                     ssh_args,
-                    format!("SSH · {ssh_host}"),
+                    format!("SSH · {short_host}"),
                     SessionKind::RemoteSshShell,
                     fallback_cwd,
                     format!("{ssh_host}:{}", target.root_path),
@@ -331,6 +345,7 @@ impl PtyManager {
             meta: Mutex::new(SessionMeta {
                 project_id: req.project_id.clone(),
                 title,
+                title_locked: target.title_locked,
                 kind,
                 node: target.node,
                 root_path: target.root_path,
@@ -459,6 +474,7 @@ impl PtyManager {
         id: Uuid,
         state: SessionState,
         message: Option<String>,
+        title: Option<String>,
     ) -> Result<(), String> {
         let session = {
             let map = self.sessions.lock().expect("sessions map lock");
@@ -467,14 +483,29 @@ impl PtyManager {
                 .ok_or_else(|| format!("session '{id}' not found"))?
         };
 
-        let (project_id, title, state_changed) = {
+        let (project_id, session_title, state_changed, title_changed) = {
             let mut m = session.meta.lock().expect("meta lock");
             if m.state == SessionState::Exited {
                 return Ok(());
             }
             let changed = apply_pinned_state(&mut m, state);
-            (m.project_id.clone(), m.title.clone(), changed)
+            let mut title_updated = None;
+            if let Some(raw_title) = title {
+                let clean = raw_title.trim().to_string();
+                if !clean.is_empty() && !m.title_locked && m.title != clean {
+                    m.title = clean.clone();
+                    title_updated = Some(clean);
+                }
+            }
+            (m.project_id.clone(), m.title.clone(), changed, title_updated)
         };
+
+        if let Some(new_title) = title_changed {
+            let _ = self.events_tx.send(WsServerEvent::SessionTitleChanged {
+                session_id: id.to_string(),
+                title: new_title,
+            });
+        }
 
         if state_changed {
             let _ = self.events_tx.send(WsServerEvent::SessionStateChanged {
@@ -491,7 +522,7 @@ impl PtyManager {
                 _ => String::new(),
             };
             let body = message.filter(|s| !s.trim().is_empty()).unwrap_or(default_body);
-            emit_session_notification(&self.events_tx, id, project_id, title, body, state);
+            emit_session_notification(&self.events_tx, id, project_id, session_title, body, state);
         }
 
         Ok(())
@@ -600,6 +631,30 @@ impl PtyManager {
                 pixel_height: 0,
             })
             .map_err(|e| format!("PTY resize failed: {e}"))
+    }
+
+    pub fn rename_session(
+        &self,
+        id: Uuid,
+        title: String,
+        lock_title: bool,
+    ) -> Option<SessionSummary> {
+        let session = {
+            let map = self.sessions.lock().expect("sessions map lock");
+            map.get(&id).cloned()?
+        };
+        {
+            let mut m = session.meta.lock().expect("meta lock");
+            m.title = title.clone();
+            if lock_title {
+                m.title_locked = true;
+            }
+        }
+        let _ = self.events_tx.send(WsServerEvent::SessionTitleChanged {
+            session_id: id.to_string(),
+            title,
+        });
+        Some(session.summary())
     }
 
     pub fn kill_session(&self, id: Uuid) -> Result<bool, String> {
@@ -740,7 +795,42 @@ fn dispatch_osc_event(
                 effective_state,
             );
         }
+        OscEvent::Title {
+            title: new_title,
+            explicit,
+        } => {
+            let changed = {
+                let mut m = session.meta.lock().expect("meta lock");
+                let allowed_source =
+                    osc_title_allowed(m.kind, m.preset_id.as_deref(), explicit);
+                if !allowed_source
+                    || m.state == SessionState::Exited
+                    || m.title_locked
+                    || m.title == new_title
+                {
+                    false
+                } else {
+                    m.title = new_title.clone();
+                    true
+                }
+            };
+            if changed {
+                let _ = events_tx.send(WsServerEvent::SessionTitleChanged {
+                    session_id: session.id.to_string(),
+                    title: new_title,
+                });
+            }
+        }
     }
+}
+
+fn osc_title_allowed(kind: SessionKind, preset_id: Option<&str>, explicit: bool) -> bool {
+    explicit
+        || kind == SessionKind::LocalAgentTui
+        || (matches!(
+            kind,
+            SessionKind::RemoteNodePty | SessionKind::RemoteSshShell
+        ) && preset_id != Some("shell"))
 }
 
 fn resolve_cwd(project_root: &Path, cwd_rel: Option<&str>) -> Result<PathBuf, String> {
@@ -793,7 +883,9 @@ fn detect_alt_screen_transition(bytes: &[u8]) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_alt_screen_transition;
+    use harbor_protocol::SessionKind;
+
+    use super::{detect_alt_screen_transition, osc_title_allowed};
 
     #[test]
     fn detects_alt_screen_enter_and_leave() {
@@ -801,5 +893,29 @@ mod tests {
         assert_eq!(detect_alt_screen_transition(b"\x1b[?1049hfoo\x1b[?1049l"), Some(false));
         assert_eq!(detect_alt_screen_transition(b"\x1b[?47l\x1b[?1049h"), Some(true));
         assert_eq!(detect_alt_screen_transition(b"plain terminal output"), None);
+    }
+
+    #[test]
+    fn allows_implicit_osc_titles_for_remote_agent_sessions() {
+        assert!(osc_title_allowed(
+            SessionKind::RemoteNodePty,
+            Some("claude-code"),
+            false
+        ));
+        assert!(osc_title_allowed(
+            SessionKind::RemoteSshShell,
+            Some("codex"),
+            false
+        ));
+        assert!(!osc_title_allowed(
+            SessionKind::RemoteNodePty,
+            Some("shell"),
+            false
+        ));
+        assert!(osc_title_allowed(
+            SessionKind::RemoteNodePty,
+            Some("shell"),
+            true
+        ));
     }
 }

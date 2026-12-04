@@ -2,26 +2,37 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use harbor_core::config::load_project_config;
 use harbor_core::discovery::discover_project_repos;
-use harbor_core::fs::{LocalWorkspaceFs, WorkspaceFs};
-use harbor_core::git::{collect_project_git_status, get_repo_diff};
+use harbor_core::fs::{
+    LocalWorkspaceFs, MAX_RAW_FILE_BYTES, MAX_WRITE_FILE_BYTES, WorkspaceFs, save_pasted_image,
+};
+use harbor_core::git::{
+    checkout_repo_branch, collect_project_git_status, commit_repo, discard_repo_file,
+    get_commit_diff, get_file_line_changes, get_repo_diff, get_repo_log, get_structured_diff,
+    list_repo_branches, stage_repo_paths, sync_repo, unstage_repo_paths,
+};
 use harbor_core::preset::builtin_presets;
-use harbor_core::ssh_config::discover_ssh_hosts;
+use harbor_core::search::{quick_open_files, search_workspace_text};
+use harbor_core::ssh_config::{discover_ssh_hosts, resolve_ssh_config_path, save_ssh_host_to};
 use harbor_protocol::{
     AgentHookRequest, AgentPreset, ApiError, CreateSessionRequest, FRAME_PTY_INPUT,
-    FRAME_PTY_OUTPUT, FRAME_PTY_RESIZE, FsListResponse, FsReadResponse, GitDiffResponse,
-    HealthResponse, NodeCreateSessionRequest, NodeRef, PROTOCOL_VERSION, PasteSessionRequest,
-    PortForwardStatus, Project, ProjectGitStatusResponse, RegisterProjectRequest,
-    RestartSessionRequest, SessionState, SessionSummary, SshHostEntry, WsClientEvent,
-    WsServerEvent,
+    FRAME_PTY_OUTPUT, FRAME_PTY_RESIZE, FsListResponse, FsPasteImageResponse, FsQuickOpenResponse,
+    FsReadResponse, FsSearchResponse, FsWriteRequest, FsWriteResponse, GitActionResponse,
+    GitBranchesResponse, GitCheckoutRequest, GitCommitRequest, GitDiffResponse, GitDiscardRequest,
+    GitFileLineChangesResponse, GitLogResponse, GitStageRequest, GitStructuredDiffResponse,
+    GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeRef, PROTOCOL_VERSION,
+    PasteSessionRequest, PortForwardStatus, Project, ProjectGitStatusResponse,
+    RegisterProjectRequest, ReorderProjectsRequest, RestartSessionRequest, SaveSshHostRequest,
+    SessionState, SessionSummary, SshHostEntry, UpdateProjectRequest, UpdateSessionRequest,
+    WsClientEvent, WsServerEvent,
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast, mpsc};
@@ -41,18 +52,50 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/fonts", get(list_system_fonts))
         .route("/api/presets", get(list_presets))
-        .route("/api/ssh/hosts", get(list_ssh_hosts))
+        .route("/api/ssh/hosts", get(list_ssh_hosts).post(save_ssh_host))
         .route("/api/projects", get(list_projects).post(register_project))
-        .route("/api/projects/{id}", delete(delete_project))
+        .route("/api/projects/reorder", post(reorder_projects))
+        .route("/api/projects/{id}", patch(update_project).delete(delete_project))
         .route("/api/sessions", get(list_sessions).post(create_session))
-        .route("/api/sessions/{id}", delete(delete_session))
+        .route("/api/sessions/{id}", patch(update_session).delete(delete_session))
         .route("/api/sessions/{id}/stop", post(stop_session))
         .route("/api/sessions/{id}/restart", post(restart_session))
         .route("/api/sessions/{id}/paste", post(paste_session))
         .route("/api/sessions/{id}/fs/list", get(list_session_files))
         .route("/api/sessions/{id}/fs/read", get(read_session_file))
+        .route("/api/sessions/{id}/fs/raw", get(read_session_raw_file))
+        .route("/api/sessions/{id}/fs/files", get(quick_open_session_files))
+        .route("/api/sessions/{id}/fs/search", get(search_session_files))
+        .route(
+            "/api/sessions/{id}/fs/write",
+            post(write_session_file).layer(DefaultBodyLimit::max(MAX_WRITE_FILE_BYTES + 4096)),
+        )
+        .route(
+            "/api/sessions/{id}/fs/paste-image",
+            post(paste_session_image).layer(DefaultBodyLimit::max(MAX_RAW_FILE_BYTES + 4096)),
+        )
         .route("/api/sessions/{id}/git/status", get(session_git_status))
         .route("/api/sessions/{id}/git/diff", get(session_git_diff))
+        .route(
+            "/api/sessions/{id}/git/structured-diff",
+            get(session_git_structured_diff),
+        )
+        .route(
+            "/api/sessions/{id}/git/file-changes",
+            get(session_git_file_changes),
+        )
+        .route("/api/sessions/{id}/git/log", get(session_git_log))
+        .route(
+            "/api/sessions/{id}/git/commit-diff",
+            get(session_git_commit_diff),
+        )
+        .route("/api/sessions/{id}/git/branches", get(session_git_branches))
+        .route("/api/sessions/{id}/git/stage", post(session_git_stage))
+        .route("/api/sessions/{id}/git/unstage", post(session_git_unstage))
+        .route("/api/sessions/{id}/git/discard", post(session_git_discard))
+        .route("/api/sessions/{id}/git/commit", post(session_git_commit))
+        .route("/api/sessions/{id}/git/checkout", post(session_git_checkout))
+        .route("/api/sessions/{id}/git/sync", post(session_git_sync))
         .route("/api/sessions/{id}/forwards", get(list_session_forwards))
         .route(
             "/api/sessions/{id}/forwards/{name}/start",
@@ -165,6 +208,23 @@ async fn list_ssh_hosts() -> Json<Vec<SshHostEntry>> {
     Json(hosts)
 }
 
+async fn save_ssh_host(
+    Json(req): Json<SaveSshHostRequest>,
+) -> Result<(StatusCode, Json<SshHostEntry>), (StatusCode, Json<ApiError>)> {
+    let Some(cfg_path) = resolve_ssh_config_path() else {
+        return Err(api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ssh_config_missing",
+            "Unable to locate ~/.ssh/config",
+        ));
+    };
+    tokio::task::spawn_blocking(move || save_ssh_host_to(&cfg_path, &req))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))?
+        .map(|entry| (StatusCode::CREATED, Json(entry)))
+        .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "ssh_config_error", msg))
+}
+
 async fn list_projects(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Project>>, (StatusCode, Json<ApiError>)> {
@@ -187,6 +247,36 @@ async fn register_project(
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
             api_err(status, "register_failed", msg)
         })
+}
+
+async fn reorder_projects(
+    State(state): State<AppState>,
+    Json(req): Json<ReorderProjectsRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    state
+        .reorder_projects(&req.project_ids)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateProjectRequest>,
+) -> Result<Json<Project>, (StatusCode, Json<ApiError>)> {
+    match state.update_project(&id, req).await {
+        Ok(Some(project)) => Ok(Json(project)),
+        Ok(None) => Err(api_err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Project '{id}' not found"),
+        )),
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
+            Err(api_err(status, "update_failed", msg))
+        }
+    }
 }
 
 async fn delete_project(
@@ -235,6 +325,7 @@ async fn list_sessions(
                 if merged.repos.is_empty() {
                     merged.repos = prev.repos.clone();
                 }
+                merged.archived = prev.archived;
                 *prev = merged;
             })
             .or_insert(live);
@@ -243,6 +334,7 @@ async fn list_sessions(
     let endpoints = state.remote_node_endpoints();
     if !endpoints.is_empty() {
         let remote_sessions = state.nodes.sync_sessions(&endpoints).await;
+        let mut unlocked_titles: Vec<(String, String)> = Vec::new();
         for live in remote_sessions {
             if query
                 .project_id
@@ -251,10 +343,18 @@ async fn list_sessions(
             {
                 continue;
             }
+            let title_locked = state.is_session_title_locked(&live.id);
             by_id
                 .entry(live.id.clone())
                 .and_modify(|prev| {
                     let mut merged = live.clone();
+                    if title_locked || live.title.trim().is_empty() {
+                        if !prev.title.is_empty() {
+                            merged.title = prev.title.clone();
+                        }
+                    } else if live.title != prev.title {
+                        unlocked_titles.push((live.id.clone(), live.title.clone()));
+                    }
                     if merged.commands.is_empty() {
                         merged.commands = prev.commands.clone();
                     }
@@ -264,9 +364,13 @@ async fn list_sessions(
                     if merged.repos.is_empty() {
                         merged.repos = prev.repos.clone();
                     }
+                    merged.archived = prev.archived;
                     *prev = merged;
                 })
                 .or_insert(live);
+        }
+        for (sid, next_title) in unlocked_titles {
+            let _ = state.update_session_title(&sid, &next_title, false);
         }
     }
 
@@ -282,12 +386,15 @@ async fn resolve_session_summary(
     state: &AppState,
     id: &str,
 ) -> Result<SessionSummary, (StatusCode, Json<ApiError>)> {
-    if let Some(live) = state
+    if let Some(mut live) = state
         .pty
         .list_sessions(None)
         .into_iter()
         .find(|s| s.id == id)
     {
+        if let Ok(Some(stored)) = state.get_stored_session(id) {
+            live.archived = stored.archived;
+        }
         return Ok(state.hydrate_session(live).await);
     }
 
@@ -388,6 +495,9 @@ async fn spawn_resolved_session(
                 node: NodeRef::Local,
                 root_path: canonical_str.clone(),
                 is_node_runtime: false,
+                title_locked: forced_id
+                    .map(|id| state.is_session_title_locked(&id.to_string()))
+                    .unwrap_or(false),
                 repos,
                 commands: commands.clone(),
                 forwards: forwards.clone(),
@@ -414,6 +524,9 @@ async fn spawn_resolved_session(
                 node: ssh_node.clone(),
                 root_path: raw_path.clone(),
                 is_node_runtime: false,
+                title_locked: forced_id
+                    .map(|id| state.is_session_title_locked(&id.to_string()))
+                    .unwrap_or(false),
                 repos: Vec::new(),
                 commands: commands.clone(),
                 forwards: forwards.clone(),
@@ -617,6 +730,64 @@ async fn restart_session(
     Ok(Json(restarted))
 }
 
+async fn update_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateSessionRequest>,
+) -> Result<Json<SessionSummary>, (StatusCode, Json<ApiError>)> {
+    if req.title.is_none() && req.archived.is_none() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_update",
+            "Expected at least one field (`title` or `archived`)",
+        ));
+    }
+
+    let mut summary = resolve_session_summary(&state, &id).await?;
+
+    if let Some(raw_title) = req.title.as_deref() {
+        let title = raw_title.trim();
+        if title.is_empty() {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_title",
+                "Session title cannot be empty",
+            ));
+        }
+        let title = title.to_string();
+        let _ = state
+            .update_session_title(&id, &title, true)
+            .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
+        if let Ok(uuid) = Uuid::parse_str(&id) {
+            let _ = state.pty.rename_session(uuid, title.clone(), true);
+        }
+        summary.title = title;
+    }
+
+    if let Some(archived) = req.archived {
+        let _ = state.upsert_session(&summary);
+        if archived && let Ok(uuid) = Uuid::parse_str(&id) {
+            let _ = kill_live_session(&state, uuid).await?;
+            summary.state = SessionState::Stopped;
+            summary.exit_code = None;
+            let _ = state.events_tx.send(WsServerEvent::SessionStateChanged {
+                session_id: id.clone(),
+                state: SessionState::Stopped,
+                exit_code: None,
+            });
+        }
+        let _ = state
+            .set_session_archived(&id, archived)
+            .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
+        summary.archived = archived;
+    }
+
+    let _ = state.events_tx.send(WsServerEvent::SessionsChanged {
+        project_id: summary.project_id.clone(),
+    });
+    Ok(Json(summary))
+}
+
 async fn delete_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -711,6 +882,199 @@ async fn read_session_file(
     }
 }
 
+async fn read_session_raw_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<FsPathQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&session.root_path));
+            let (bytes, mime) = fs_driver
+                .read_file_raw(&query.path)
+                .await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))?;
+            Ok((
+                [
+                    (header::CONTENT_TYPE, mime.to_string()),
+                    (header::CACHE_CONTROL, "no-cache".to_string()),
+                ],
+                bytes,
+            ))
+        }
+        NodeRef::RemoteDaemon { endpoint } => {
+            let client = state.nodes.client_for(endpoint);
+            let (bytes, mime) = client
+                .read_file_raw(&session.root_path, &query.path)
+                .await
+                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg))?;
+            Ok((
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, "no-cache".to_string()),
+                ],
+                bytes.to_vec(),
+            ))
+        }
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "raw_fs_unavailable",
+            "Raw file preview is unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn paste_session_image(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<FsPasteImageResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/png")
+        .to_string();
+
+    match &session.node {
+        NodeRef::Local => {
+            let path = save_pasted_image(&session.id, &content_type, &body)
+                .await
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "paste_image_error", e.to_string()))?;
+            Ok(Json(FsPasteImageResponse { path }))
+        }
+        NodeRef::RemoteDaemon { endpoint } => {
+            let client = state.nodes.client_for(endpoint);
+            client
+                .paste_image(&session.id, &content_type, body)
+                .await
+                .map(Json)
+                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_paste_image_error", msg))
+        }
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "paste_image_unavailable",
+            "Screenshot upload is unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FsQuickOpenQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn quick_open_session_files(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<FsQuickOpenQuery>,
+) -> Result<Json<FsQuickOpenResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    let limit = query.limit.unwrap_or(80);
+    match &session.node {
+        NodeRef::Local => quick_open_files(Path::new(&session.root_path), &query.q, limit)
+            .await
+            .map(Json)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_search_error", e.to_string())),
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .quick_open_files(&session.root_path, &query.q, limit)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "fs_search_unavailable",
+            "Quick Open across workspace requires Local or Harbor Node",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FsSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    case_sensitive: bool,
+    #[serde(default)]
+    regex: bool,
+    limit: Option<usize>,
+}
+
+async fn search_session_files(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<FsSearchQuery>,
+) -> Result<Json<FsSearchResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    let limit = query.limit.unwrap_or(100);
+    match &session.node {
+        NodeRef::Local => search_workspace_text(
+            Path::new(&session.root_path),
+            &query.q,
+            query.case_sensitive,
+            query.regex,
+            limit,
+        )
+        .await
+        .map(Json)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_search_error", e.to_string())),
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .search_workspace_text(
+                &session.root_path,
+                &query.q,
+                query.case_sensitive,
+                query.regex,
+                limit,
+            )
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "fs_search_unavailable",
+            "Full-text workspace search requires Local or Harbor Node",
+        )),
+    }
+}
+
+async fn write_session_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<FsWriteRequest>,
+) -> Result<Json<FsWriteResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&session.root_path));
+            fs_driver
+                .write_file(&req.path, &req.content)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_write_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .write_file(&session.root_path, &req)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "fs_write_unavailable",
+            "Inline file editing is available on Local and Harbor Node sessions",
+        )),
+    }
+}
+
 async fn session_git_status(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -792,6 +1156,372 @@ async fn session_git_diff(
             StatusCode::BAD_REQUEST,
             "git_unavailable",
             "Git diff via HTTP is unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitStructuredDiffQuery {
+    #[serde(default = "default_repo")]
+    repo: String,
+    file: Option<String>,
+    #[serde(default)]
+    staged: bool,
+    commit: Option<String>,
+}
+
+async fn session_git_structured_diff(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<GitStructuredDiffQuery>,
+) -> Result<Json<GitStructuredDiffResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            get_structured_diff(
+                &root,
+                &query.repo,
+                query.file.as_deref(),
+                query.staged,
+                query.commit.as_deref(),
+            )
+            .await
+            .map(Json)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_structured_diff(
+                &session.root_path,
+                &query.repo,
+                query.file.as_deref(),
+                query.staged,
+                query.commit.as_deref(),
+            )
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git diff via HTTP is unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitFileChangesQuery {
+    path: String,
+}
+
+async fn session_git_file_changes(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<GitFileChangesQuery>,
+) -> Result<Json<GitFileLineChangesResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            get_file_line_changes(&root, &query.path)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_file_line_changes(&session.root_path, &query.path)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Ok(Json(GitFileLineChangesResponse {
+            rel_path: query.path,
+            repo_rel_path: None,
+            added: Vec::new(),
+            modified: Vec::new(),
+            deleted_after: Vec::new(),
+        })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitRepoQuery {
+    #[serde(default = "default_repo")]
+    repo: String,
+    limit: Option<usize>,
+}
+
+async fn session_git_log(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<GitRepoQuery>,
+) -> Result<Json<GitLogResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    let limit = query.limit.unwrap_or(15);
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            get_repo_log(&root, &query.repo, limit)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => {
+            let client = state.nodes.client_for(endpoint);
+            client
+                .git_log(&session.root_path, &query.repo, limit)
+                .await
+                .map(Json)
+                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg))
+        }
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitCommitDiffQuery {
+    #[serde(default = "default_repo")]
+    repo: String,
+    commit: String,
+}
+
+async fn session_git_commit_diff(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<GitCommitDiffQuery>,
+) -> Result<Json<GitDiffResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            get_commit_diff(&root, &query.repo, &query.commit)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => {
+            let client = state.nodes.client_for(endpoint);
+            client
+                .git_commit_diff(&session.root_path, &query.repo, &query.commit)
+                .await
+                .map(Json)
+                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg))
+        }
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn session_git_branches(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<GitRepoQuery>,
+) -> Result<Json<GitBranchesResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            list_repo_branches(&root, &query.repo)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => {
+            let client = state.nodes.client_for(endpoint);
+            client
+                .git_branches(&session.root_path, &query.repo)
+                .await
+                .map(Json)
+                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg))
+        }
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn session_git_stage(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<GitStageRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            stage_repo_paths(&root, &req.repo_rel_path, &req.paths)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_action(&session.root_path, "stage", &req)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn session_git_unstage(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<GitStageRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            unstage_repo_paths(&root, &req.repo_rel_path, &req.paths)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_action(&session.root_path, "unstage", &req)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn session_git_discard(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<GitDiscardRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            discard_repo_file(&root, &req.repo_rel_path, &req.path, req.untracked)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_action(&session.root_path, "discard", &req)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn session_git_commit(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<GitCommitRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            commit_repo(&root, &req.repo_rel_path, &req.message, req.stage_all)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_action(&session.root_path, "commit", &req)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn session_git_checkout(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<GitCheckoutRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            checkout_repo_branch(&root, &req.repo_rel_path, &req.branch, req.create)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_action(&session.root_path, "checkout", &req)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
+        )),
+    }
+}
+
+async fn session_git_sync(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<GitSyncRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let session = resolve_session_summary(&state, &id).await?;
+    match &session.node {
+        NodeRef::Local => {
+            let root = PathBuf::from(&session.root_path);
+            sync_repo(&root, &req.repo_rel_path, req.action)
+                .await
+                .map(Json)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+        }
+        NodeRef::RemoteDaemon { endpoint } => state
+            .nodes
+            .client_for(endpoint)
+            .git_action(&session.root_path, "sync", &req)
+            .await
+            .map(Json)
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
+        NodeRef::Ssh { .. } => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "git_unavailable",
+            "Git operations via HTTP are unavailable on L1 SSH sessions",
         )),
     }
 }
@@ -915,7 +1645,7 @@ async fn agent_hook(
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     if state
         .pty
-        .apply_hook_state(uuid, req.state, req.message.clone())
+        .apply_hook_state(uuid, req.state, req.message.clone(), req.title.clone())
         .is_ok()
     {
         return Ok(StatusCode::NO_CONTENT);

@@ -3,11 +3,18 @@ use std::path::PathBuf;
 
 use harbor_protocol::{
     AgentHookRequest, AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry,
-    FsListResponse, FsReadResponse, GitDiffResponse, GitFileChange, GitFileStatusKind, GitRepoRef,
-    HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse, NodeRef, PasteSessionRequest,
-    PortForwardSpec, PortForwardStatus, Project, ProjectGitStatusResponse, ProjectLayoutKind,
-    RegisterProjectRequest, RemoteTarget, RepoGitStatus, RestartSessionRequest, SessionKind,
-    SessionLocation, SessionState, SessionSummary, SshHostEntry, WsClientEvent, WsServerEvent,
+    FsListResponse, FsPasteImageResponse, FsQuickOpenResponse, FsReadResponse, FsSearchMatch,
+    FsSearchResponse, FsWriteRequest, FsWriteResponse, GitActionResponse, GitBranchEntry,
+    GitBranchesResponse,
+    GitCheckoutRequest, GitCommitEntry, GitCommitRequest, GitDiffResponse, GitDiscardRequest,
+    GitFileChange, GitFileDiffEntry, GitFileLineChangesResponse, GitFileStatusKind, GitLogResponse,
+    GitRepoRef, GitStageRequest, GitStructuredDiffResponse, GitSyncAction,
+    GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse, NodeRef,
+    PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project, ProjectGitStatusResponse,
+    ProjectLayoutKind, RegisterProjectRequest, RemoteTarget, ReorderProjectsRequest, RepoGitStatus,
+    RestartSessionRequest, SaveSshHostRequest, SessionKind, SessionLocation, SessionState,
+    SessionSummary, SshHostEntry, UpdateProjectRequest, UpdateSessionRequest, WsClientEvent,
+    WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -26,14 +33,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     CommandSpec::export_all(&cfg)?;
     RemoteTarget::export_all(&cfg)?;
     SshHostEntry::export_all(&cfg)?;
+    SaveSshHostRequest::export_all(&cfg)?;
     ProjectLayoutKind::export_all(&cfg)?;
     SessionLocation::export_all(&cfg)?;
     Project::export_all(&cfg)?;
     RegisterProjectRequest::export_all(&cfg)?;
+    UpdateProjectRequest::export_all(&cfg)?;
+    ReorderProjectsRequest::export_all(&cfg)?;
     SessionKind::export_all(&cfg)?;
     SessionState::export_all(&cfg)?;
     SessionSummary::export_all(&cfg)?;
     CreateSessionRequest::export_all(&cfg)?;
+    UpdateSessionRequest::export_all(&cfg)?;
     RestartSessionRequest::export_all(&cfg)?;
     NodeDiscoverResponse::export_all(&cfg)?;
     NodeCreateSessionRequest::export_all(&cfg)?;
@@ -43,11 +54,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     FsEntry::export_all(&cfg)?;
     FsListResponse::export_all(&cfg)?;
     FsReadResponse::export_all(&cfg)?;
+    FsPasteImageResponse::export_all(&cfg)?;
+    FsQuickOpenResponse::export_all(&cfg)?;
+    FsSearchMatch::export_all(&cfg)?;
+    FsSearchResponse::export_all(&cfg)?;
+    FsWriteRequest::export_all(&cfg)?;
+    FsWriteResponse::export_all(&cfg)?;
     GitFileStatusKind::export_all(&cfg)?;
     GitFileChange::export_all(&cfg)?;
     RepoGitStatus::export_all(&cfg)?;
     ProjectGitStatusResponse::export_all(&cfg)?;
     GitDiffResponse::export_all(&cfg)?;
+    GitFileDiffEntry::export_all(&cfg)?;
+    GitStructuredDiffResponse::export_all(&cfg)?;
+    GitFileLineChangesResponse::export_all(&cfg)?;
+    GitCommitEntry::export_all(&cfg)?;
+    GitLogResponse::export_all(&cfg)?;
+    GitBranchEntry::export_all(&cfg)?;
+    GitBranchesResponse::export_all(&cfg)?;
+    GitStageRequest::export_all(&cfg)?;
+    GitDiscardRequest::export_all(&cfg)?;
+    GitCommitRequest::export_all(&cfg)?;
+    GitCheckoutRequest::export_all(&cfg)?;
+    GitSyncAction::export_all(&cfg)?;
+    GitSyncRequest::export_all(&cfg)?;
+    GitActionResponse::export_all(&cfg)?;
     ApiError::export_all(&cfg)?;
     WsServerEvent::export_all(&cfg)?;
     WsClientEvent::export_all(&cfg)?;

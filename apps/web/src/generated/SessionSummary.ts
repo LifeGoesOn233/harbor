@@ -9,4 +9,4 @@ import type { SessionState } from "./SessionState";
 /**
  * A managed TUI Agent or Shell session persisted by Hub and executed on a Node.
  */
-export type SessionSummary = { id: string, project_id: string, title: string, kind: SessionKind, node: NodeRef, root_path: string, preset_id: string | null, command: string, args: Array<string>, cwd: string, state: SessionState, exit_code: number | null, repos: Array<GitRepoRef>, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, created_at: string, };
+export type SessionSummary = { id: string, project_id: string, title: string, kind: SessionKind, node: NodeRef, root_path: string, preset_id: string | null, command: string, args: Array<string>, cwd: string, state: SessionState, exit_code: number | null, repos: Array<GitRepoRef>, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, archived: boolean, created_at: string, };

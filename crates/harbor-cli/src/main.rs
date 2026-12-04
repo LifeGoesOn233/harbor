@@ -43,6 +43,8 @@ enum Commands {
         session: String,
         #[arg(long)]
         message: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
     },
 }
 
@@ -259,6 +261,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             state,
             session,
             message,
+            title,
         } => {
             let parsed_state = match state.to_ascii_lowercase().as_str() {
                 "working" => SessionState::Working,
@@ -280,6 +283,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     session_id: session,
                     state: parsed_state,
                     message,
+                    title,
                 })
                 .send()
                 .await?

@@ -3,6 +3,7 @@ pub mod discovery;
 pub mod fs;
 pub mod git;
 pub mod preset;
+pub mod search;
 pub mod ssh_config;
 
 use thiserror::Error;
@@ -17,6 +18,8 @@ pub enum CoreError {
     PathEscape(String),
     #[error("failed to parse .harbor.toml: {0}")]
     ConfigParse(#[from] toml::de::Error),
+    #[error("git error: {0}")]
+    Git(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

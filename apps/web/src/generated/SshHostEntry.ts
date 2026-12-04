@@ -3,4 +3,4 @@
 /**
  * Discovered host entry from `~/.ssh/config`.
  */
-export type SshHostEntry = { host: string, host_name: string | null, user: string | null, port: number | null, };
+export type SshHostEntry = { host: string, host_name: string | null, user: string | null, port: number | null, identity_file: string | null, };

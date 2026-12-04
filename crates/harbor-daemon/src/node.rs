@@ -4,23 +4,33 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use harbor_core::discovery::discover_project_repos;
-use harbor_core::fs::{LocalWorkspaceFs, WorkspaceFs};
-use harbor_core::git::{collect_project_git_status, get_repo_diff};
-use harbor_protocol::{
-    AgentHookRequest, ApiError, CreateSessionRequest, FsListResponse, FsReadResponse,
-    GitDiffResponse, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse, NodeRef,
-    PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse, SessionSummary,
-    WsClientEvent, WsServerEvent,
+use harbor_core::fs::{
+    LocalWorkspaceFs, MAX_RAW_FILE_BYTES, MAX_WRITE_FILE_BYTES, WorkspaceFs, save_pasted_image,
 };
-use serde::Deserialize;
+use harbor_core::git::{
+    checkout_repo_branch, collect_project_git_status, commit_repo, discard_repo_file,
+    get_commit_diff, get_file_line_changes, get_repo_diff, get_repo_log, get_structured_diff,
+    list_repo_branches, stage_repo_paths, sync_repo, unstage_repo_paths,
+};
+use harbor_core::search::{quick_open_files, search_workspace_text};
+use harbor_protocol::{
+    AgentHookRequest, ApiError, CreateSessionRequest, FsListResponse, FsPasteImageResponse,
+    FsQuickOpenResponse, FsReadResponse, FsSearchResponse, FsWriteRequest, FsWriteResponse,
+    GitActionResponse, GitBranchesResponse, GitCheckoutRequest, GitCommitRequest, GitDiffResponse,
+    GitDiscardRequest, GitFileLineChangesResponse, GitLogResponse, GitStageRequest,
+    GitStructuredDiffResponse, GitSyncRequest, HealthResponse, NodeCreateSessionRequest,
+    NodeDiscoverResponse, NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse,
+    SessionSummary, WsClientEvent, WsServerEvent,
+};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
@@ -65,8 +75,30 @@ pub fn build_node_router(state: NodeRuntime) -> Router {
         .route("/node/discover", get(node_discover))
         .route("/node/fs/list", get(node_fs_list))
         .route("/node/fs/read", get(node_fs_read))
+        .route("/node/fs/raw", get(node_fs_raw))
+        .route("/node/fs/files", get(node_fs_files))
+        .route("/node/fs/search", get(node_fs_search))
+        .route(
+            "/node/fs/write",
+            post(node_fs_write).layer(DefaultBodyLimit::max(MAX_WRITE_FILE_BYTES + 4096)),
+        )
+        .route(
+            "/node/fs/paste-image",
+            post(node_fs_paste_image).layer(DefaultBodyLimit::max(MAX_RAW_FILE_BYTES + 4096)),
+        )
         .route("/node/git/status", get(node_git_status))
         .route("/node/git/diff", get(node_git_diff))
+        .route("/node/git/structured-diff", get(node_git_structured_diff))
+        .route("/node/git/file-changes", get(node_git_file_changes))
+        .route("/node/git/log", get(node_git_log))
+        .route("/node/git/commit-diff", get(node_git_commit_diff))
+        .route("/node/git/branches", get(node_git_branches))
+        .route("/node/git/stage", post(node_git_stage))
+        .route("/node/git/unstage", post(node_git_unstage))
+        .route("/node/git/discard", post(node_git_discard))
+        .route("/node/git/commit", post(node_git_commit))
+        .route("/node/git/checkout", post(node_git_checkout))
+        .route("/node/git/sync", post(node_git_sync))
         .route(
             "/node/sessions",
             get(node_list_sessions).post(node_create_session),
@@ -154,6 +186,103 @@ async fn node_fs_read(
         .map_err(|e| node_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))
 }
 
+async fn node_fs_raw(
+    Query(q): Query<NodeFsQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
+    let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&q.root_path));
+    let (bytes, mime) = fs_driver
+        .read_file_raw(&q.path)
+        .await
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CACHE_CONTROL, "no-cache".to_string()),
+        ],
+        bytes,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodePasteImageQuery {
+    session_id: String,
+}
+
+async fn node_fs_paste_image(
+    Query(q): Query<NodePasteImageQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<FsPasteImageResponse>, (StatusCode, Json<ApiError>)> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/png");
+    let path = save_pasted_image(&q.session_id, content_type, &body)
+        .await
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "paste_image_error", e.to_string()))?;
+    Ok(Json(FsPasteImageResponse { path }))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeFsFilesQuery {
+    root_path: String,
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn node_fs_files(
+    Query(q): Query<NodeFsFilesQuery>,
+) -> Result<Json<FsQuickOpenResponse>, (StatusCode, Json<ApiError>)> {
+    quick_open_files(
+        std::path::Path::new(&q.root_path),
+        &q.q,
+        q.limit.unwrap_or(80),
+    )
+    .await
+    .map(Json)
+    .map_err(|e| node_err(StatusCode::BAD_REQUEST, "fs_search_error", e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeFsSearchQuery {
+    root_path: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    case_sensitive: bool,
+    #[serde(default)]
+    regex: bool,
+    limit: Option<usize>,
+}
+
+async fn node_fs_search(
+    Query(q): Query<NodeFsSearchQuery>,
+) -> Result<Json<FsSearchResponse>, (StatusCode, Json<ApiError>)> {
+    search_workspace_text(
+        std::path::Path::new(&q.root_path),
+        &q.q,
+        q.case_sensitive,
+        q.regex,
+        q.limit.unwrap_or(100),
+    )
+    .await
+    .map(Json)
+    .map_err(|e| node_err(StatusCode::BAD_REQUEST, "fs_search_error", e.to_string()))
+}
+
+async fn node_fs_write(
+    Query(q): Query<RootPathQuery>,
+    Json(req): Json<FsWriteRequest>,
+) -> Result<Json<FsWriteResponse>, (StatusCode, Json<ApiError>)> {
+    let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&q.root_path));
+    fs_driver
+        .write_file(&req.path, &req.content)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "fs_write_error", e.to_string()))
+}
+
 #[derive(Debug, Deserialize)]
 struct NodeGitStatusQuery {
     root_path: String,
@@ -203,6 +332,161 @@ async fn node_git_diff(
         .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
 }
 
+#[derive(Debug, Deserialize)]
+struct NodeGitStructuredDiffQuery {
+    root_path: String,
+    #[serde(default = "default_dot")]
+    repo: String,
+    file: Option<String>,
+    #[serde(default)]
+    staged: bool,
+    commit: Option<String>,
+}
+
+async fn node_git_structured_diff(
+    Query(q): Query<NodeGitStructuredDiffQuery>,
+) -> Result<Json<GitStructuredDiffResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    get_structured_diff(
+        &root,
+        &q.repo,
+        q.file.as_deref(),
+        q.staged,
+        q.commit.as_deref(),
+    )
+    .await
+    .map(Json)
+    .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeGitFileChangesQuery {
+    root_path: String,
+    path: String,
+}
+
+async fn node_git_file_changes(
+    Query(q): Query<NodeGitFileChangesQuery>,
+) -> Result<Json<GitFileLineChangesResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    get_file_line_changes(&root, &q.path)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeGitRepoQuery {
+    root_path: String,
+    #[serde(default = "default_dot")]
+    repo: String,
+    limit: Option<usize>,
+}
+
+async fn node_git_log(
+    Query(q): Query<NodeGitRepoQuery>,
+) -> Result<Json<GitLogResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    get_repo_log(&root, &q.repo, q.limit.unwrap_or(15))
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeGitCommitDiffQuery {
+    root_path: String,
+    #[serde(default = "default_dot")]
+    repo: String,
+    commit: String,
+}
+
+async fn node_git_commit_diff(
+    Query(q): Query<NodeGitCommitDiffQuery>,
+) -> Result<Json<GitDiffResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    get_commit_diff(&root, &q.repo, &q.commit)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+async fn node_git_branches(
+    Query(q): Query<NodeGitRepoQuery>,
+) -> Result<Json<GitBranchesResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    list_repo_branches(&root, &q.repo)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+async fn node_git_stage(
+    Query(q): Query<RootPathQuery>,
+    Json(req): Json<GitStageRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    stage_repo_paths(&root, &req.repo_rel_path, &req.paths)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+async fn node_git_unstage(
+    Query(q): Query<RootPathQuery>,
+    Json(req): Json<GitStageRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    unstage_repo_paths(&root, &req.repo_rel_path, &req.paths)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+async fn node_git_discard(
+    Query(q): Query<RootPathQuery>,
+    Json(req): Json<GitDiscardRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    discard_repo_file(&root, &req.repo_rel_path, &req.path, req.untracked)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+async fn node_git_commit(
+    Query(q): Query<RootPathQuery>,
+    Json(req): Json<GitCommitRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    commit_repo(&root, &req.repo_rel_path, &req.message, req.stage_all)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+async fn node_git_checkout(
+    Query(q): Query<RootPathQuery>,
+    Json(req): Json<GitCheckoutRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    checkout_repo_branch(&root, &req.repo_rel_path, &req.branch, req.create)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
+async fn node_git_sync(
+    Query(q): Query<RootPathQuery>,
+    Json(req): Json<GitSyncRequest>,
+) -> Result<Json<GitActionResponse>, (StatusCode, Json<ApiError>)> {
+    let root = PathBuf::from(&q.root_path);
+    sync_repo(&root, &req.repo_rel_path, req.action)
+        .await
+        .map(Json)
+        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+}
+
 async fn node_list_sessions(State(state): State<NodeRuntime>) -> Json<Vec<SessionSummary>> {
     Json(state.pty.list_sessions(None))
 }
@@ -230,6 +514,7 @@ async fn node_create_session(
         node: NodeRef::Local,
         root_path: req.root_path.clone(),
         is_node_runtime: true,
+        title_locked: false,
         repos,
         commands: Vec::new(),
         forwards: Vec::new(),
@@ -295,7 +580,7 @@ async fn node_agent_hook(
         .map_err(|_| node_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     state
         .pty
-        .apply_hook_state(uuid, req.state, req.message)
+        .apply_hook_state(uuid, req.state, req.message, req.title)
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|msg| node_err(StatusCode::NOT_FOUND, "not_found", msg))
 }
@@ -372,6 +657,7 @@ impl RemoteNodeClient {
                                         match evt {
                                             WsServerEvent::SessionsChanged { .. }
                                             | WsServerEvent::SessionStateChanged { .. }
+                                            | WsServerEvent::SessionTitleChanged { .. }
                                             | WsServerEvent::SessionNotification { .. } => {
                                                 let _ = events_tx.send(evt);
                                             }
@@ -462,6 +748,132 @@ impl RemoteNodeClient {
             .map_err(|e| format!("Invalid fs/read response: {e}"))
     }
 
+    pub async fn read_file_raw(
+        &self,
+        root_path: &str,
+        rel_path: &str,
+    ) -> Result<(Bytes, String), String> {
+        let res = self
+            .http
+            .get(format!("{}/node/fs/raw", self.endpoint))
+            .query(&[("root_path", root_path), ("path", rel_path)])
+            .send()
+            .await
+            .map_err(|e| format!("Node fs/raw failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        let mime = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading raw node bytes: {e}"))?;
+        Ok((bytes, mime))
+    }
+
+    pub async fn paste_image(
+        &self,
+        session_id: &str,
+        content_type: &str,
+        bytes: Bytes,
+    ) -> Result<FsPasteImageResponse, String> {
+        let res = self
+            .http
+            .post(format!("{}/node/fs/paste-image", self.endpoint))
+            .query(&[("session_id", session_id)])
+            .header(header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| format!("Node fs/paste-image failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<FsPasteImageResponse>()
+            .await
+            .map_err(|e| format!("Invalid fs/paste-image response: {e}"))
+    }
+
+    pub async fn quick_open_files(
+        &self,
+        root_path: &str,
+        q: &str,
+        limit: usize,
+    ) -> Result<FsQuickOpenResponse, String> {
+        let limit_str = limit.to_string();
+        let res = self
+            .http
+            .get(format!("{}/node/fs/files", self.endpoint))
+            .query(&[("root_path", root_path), ("q", q), ("limit", &limit_str)])
+            .send()
+            .await
+            .map_err(|e| format!("Node fs/files failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<FsQuickOpenResponse>()
+            .await
+            .map_err(|e| format!("Invalid fs/files response: {e}"))
+    }
+
+    pub async fn search_workspace_text(
+        &self,
+        root_path: &str,
+        q: &str,
+        case_sensitive: bool,
+        regex: bool,
+        limit: usize,
+    ) -> Result<FsSearchResponse, String> {
+        let limit_str = limit.to_string();
+        let cs_str = if case_sensitive { "true" } else { "false" };
+        let rx_str = if regex { "true" } else { "false" };
+        let res = self
+            .http
+            .get(format!("{}/node/fs/search", self.endpoint))
+            .query(&[
+                ("root_path", root_path),
+                ("q", q),
+                ("case_sensitive", cs_str),
+                ("regex", rx_str),
+                ("limit", &limit_str),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Node fs/search failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<FsSearchResponse>()
+            .await
+            .map_err(|e| format!("Invalid fs/search response: {e}"))
+    }
+
+    pub async fn write_file(
+        &self,
+        root_path: &str,
+        req: &FsWriteRequest,
+    ) -> Result<FsWriteResponse, String> {
+        let res = self
+            .http
+            .post(format!("{}/node/fs/write", self.endpoint))
+            .query(&[("root_path", root_path)])
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("Node fs/write failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<FsWriteResponse>()
+            .await
+            .map_err(|e| format!("Invalid fs/write response: {e}"))
+    }
+
     pub async fn git_status(
         &self,
         project_id: &str,
@@ -516,6 +928,150 @@ impl RemoteNodeClient {
         res.json::<GitDiffResponse>()
             .await
             .map_err(|e| format!("Invalid git/diff response: {e}"))
+    }
+
+    pub async fn git_structured_diff(
+        &self,
+        root_path: &str,
+        repo: &str,
+        file: Option<&str>,
+        staged: bool,
+        commit: Option<&str>,
+    ) -> Result<GitStructuredDiffResponse, String> {
+        let staged_str = if staged { "true" } else { "false" };
+        let mut params = vec![
+            ("root_path", root_path),
+            ("repo", repo),
+            ("staged", staged_str),
+        ];
+        if let Some(f) = file {
+            params.push(("file", f));
+        }
+        if let Some(c) = commit {
+            params.push(("commit", c));
+        }
+        let res = self
+            .http
+            .get(format!("{}/node/git/structured-diff", self.endpoint))
+            .query(&params)
+            .send()
+            .await
+            .map_err(|e| format!("Node git/structured-diff failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<GitStructuredDiffResponse>()
+            .await
+            .map_err(|e| format!("Invalid git/structured-diff response: {e}"))
+    }
+
+    pub async fn git_file_line_changes(
+        &self,
+        root_path: &str,
+        rel_path: &str,
+    ) -> Result<GitFileLineChangesResponse, String> {
+        let res = self
+            .http
+            .get(format!("{}/node/git/file-changes", self.endpoint))
+            .query(&[("root_path", root_path), ("path", rel_path)])
+            .send()
+            .await
+            .map_err(|e| format!("Node git/file-changes failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<GitFileLineChangesResponse>()
+            .await
+            .map_err(|e| format!("Invalid git/file-changes response: {e}"))
+    }
+
+    pub async fn git_log(
+        &self,
+        root_path: &str,
+        repo: &str,
+        limit: usize,
+    ) -> Result<GitLogResponse, String> {
+        let limit_str = limit.to_string();
+        let res = self
+            .http
+            .get(format!("{}/node/git/log", self.endpoint))
+            .query(&[
+                ("root_path", root_path),
+                ("repo", repo),
+                ("limit", limit_str.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| format!("Node git/log failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<GitLogResponse>()
+            .await
+            .map_err(|e| format!("Invalid git/log response: {e}"))
+    }
+
+    pub async fn git_commit_diff(
+        &self,
+        root_path: &str,
+        repo: &str,
+        commit: &str,
+    ) -> Result<GitDiffResponse, String> {
+        let res = self
+            .http
+            .get(format!("{}/node/git/commit-diff", self.endpoint))
+            .query(&[("root_path", root_path), ("repo", repo), ("commit", commit)])
+            .send()
+            .await
+            .map_err(|e| format!("Node git/commit-diff failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<GitDiffResponse>()
+            .await
+            .map_err(|e| format!("Invalid git/commit-diff response: {e}"))
+    }
+
+    pub async fn git_branches(
+        &self,
+        root_path: &str,
+        repo: &str,
+    ) -> Result<GitBranchesResponse, String> {
+        let res = self
+            .http
+            .get(format!("{}/node/git/branches", self.endpoint))
+            .query(&[("root_path", root_path), ("repo", repo)])
+            .send()
+            .await
+            .map_err(|e| format!("Node git/branches failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<GitBranchesResponse>()
+            .await
+            .map_err(|e| format!("Invalid git/branches response: {e}"))
+    }
+
+    pub async fn git_action<T: Serialize + ?Sized>(
+        &self,
+        root_path: &str,
+        action: &str,
+        body: &T,
+    ) -> Result<GitActionResponse, String> {
+        let res = self
+            .http
+            .post(format!("{}/node/git/{action}", self.endpoint))
+            .query(&[("root_path", root_path)])
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("Node git/{action} failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(Self::decode_api_error(res).await);
+        }
+        res.json::<GitActionResponse>()
+            .await
+            .map_err(|e| format!("Invalid git/{action} response: {e}"))
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String> {

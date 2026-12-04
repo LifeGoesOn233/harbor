@@ -8,7 +8,7 @@ use harbor_core::config::load_project_config;
 use harbor_core::discovery::discover_project_repos;
 use harbor_protocol::{
     CommandSpec, NodeRef, PortForwardSpec, Project, RegisterProjectRequest, SessionKind,
-    SessionLocation, SessionState, SessionSummary, WsServerEvent,
+    SessionLocation, SessionState, SessionSummary, UpdateProjectRequest, WsServerEvent,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::broadcast;
@@ -41,10 +41,34 @@ impl AppState {
         let pty = PtyManager::new(events_tx.clone(), daemon_url);
         let ssh = SshManager::new(events_tx.clone());
         let nodes = NodeManager::new(events_tx.clone());
+        let db = Arc::new(Mutex::new(conn));
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let db_bg = db.clone();
+            let mut rx = events_tx.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(WsServerEvent::SessionTitleChanged { session_id, title }) => {
+                            if let Ok(conn) = db_bg.lock() {
+                                let _ = conn.execute(
+                                    "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title_locked = 0",
+                                    params![title, session_id],
+                                );
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             data_dir,
             started_at: Instant::now(),
-            db: Arc::new(Mutex::new(conn)),
+            db,
             events_tx,
             pty,
             ssh,
@@ -56,9 +80,9 @@ impl AppState {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, pinned, created_at
+                "SELECT id, name, pinned, archived, created_at
                  FROM projects
-                 ORDER BY pinned DESC, created_at DESC",
+                 ORDER BY pinned DESC, sort_order ASC, created_at DESC",
             )
             .map_err(|e| e.to_string())?;
 
@@ -68,7 +92,8 @@ impl AppState {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)? != 0,
-                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -76,12 +101,13 @@ impl AppState {
             .map_err(|e| e.to_string())?;
 
         let mut projects = Vec::with_capacity(rows.len());
-        for (id, name, pinned, created_at) in rows {
+        for (id, name, pinned, archived, created_at) in rows {
             let locations = load_project_locations(&conn, &id)?;
             projects.push(Project {
                 id,
                 name,
                 pinned,
+                archived,
                 locations,
                 created_at,
             });
@@ -93,14 +119,15 @@ impl AppState {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let found = conn
             .query_row(
-                "SELECT id, name, pinned, created_at FROM projects WHERE id = ?1",
+                "SELECT id, name, pinned, archived, created_at FROM projects WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)? != 0,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(3)? != 0,
+                        row.get::<_, String>(4)?,
                     ))
                 },
             )
@@ -108,12 +135,13 @@ impl AppState {
             .map_err(|e| e.to_string())?;
 
         match found {
-            Some((id, name, pinned, created_at)) => {
+            Some((id, name, pinned, archived, created_at)) => {
                 let locations = load_project_locations(&conn, &id)?;
                 Ok(Some(Project {
                     id,
                     name,
                     pinned,
+                    archived,
                     locations,
                     created_at,
                 }))
@@ -245,9 +273,16 @@ impl AppState {
         let created_at = Utc::now().to_rfc3339();
         {
             let conn = self.db.lock().map_err(|e| (500, e.to_string()))?;
+            let next_sort_order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MIN(sort_order), 1) - 1 FROM projects",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
             conn.execute(
-                "INSERT INTO projects (id, name, pinned, created_at) VALUES (?1, ?2, 0, ?3)",
-                params![&project_id, &project_name, &created_at],
+                "INSERT INTO projects (id, name, pinned, sort_order, created_at) VALUES (?1, ?2, 0, ?3, ?4)",
+                params![&project_id, &project_name, next_sort_order, &created_at],
             )
             .map_err(|e| (500, e.to_string()))?;
 
@@ -262,6 +297,95 @@ impl AppState {
             .await
             .map_err(|e| (500, e))?
             .ok_or_else(|| (500, "Failed to reload created project".into()))
+    }
+
+    pub async fn update_project(
+        &self,
+        id: &str,
+        req: UpdateProjectRequest,
+    ) -> Result<Option<Project>, (u16, String)> {
+        let next_name_opt = if let Some(raw) = req.name {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err((400, "Project name cannot be empty".into()));
+            }
+            Some(trimmed)
+        } else {
+            None
+        };
+
+        let found = {
+            let conn = self.db.lock().map_err(|e| (500, e.to_string()))?;
+            let current = conn
+                .query_row(
+                    "SELECT name, pinned, archived FROM projects WHERE id = ?1",
+                    params![id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)? != 0,
+                            row.get::<_, i64>(2)? != 0,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| (500, e.to_string()))?;
+
+            let Some((curr_name, curr_pinned, curr_archived)) = current else {
+                return Ok(None);
+            };
+
+            let next_name = next_name_opt.unwrap_or(curr_name);
+            let next_pinned = req.pinned.unwrap_or(curr_pinned);
+            let next_archived = req.archived.unwrap_or(curr_archived);
+            conn.execute(
+                "UPDATE projects SET name = ?1, pinned = ?2, archived = ?3 WHERE id = ?4",
+                params![&next_name, i64::from(next_pinned), i64::from(next_archived), id],
+            )
+            .map_err(|e| (500, e.to_string()))?;
+            true
+        };
+
+        if !found {
+            return Ok(None);
+        }
+
+        if req.archived == Some(true) {
+            self.pty.kill_project_sessions(id);
+            if let Ok(stored) = self.list_stored_sessions(Some(id)) {
+                for s in stored {
+                    if let (NodeRef::RemoteDaemon { endpoint }, Ok(uuid)) =
+                        (&s.node, Uuid::parse_str(&s.id))
+                    {
+                        let client = self.nodes.client_for(endpoint);
+                        let _ = client.kill_session(uuid).await;
+                        self.nodes.unregister_session(uuid);
+                    }
+                }
+            }
+            self.ssh.stop_project_forwards(id).await;
+            let _ = self.events_tx.send(WsServerEvent::SessionsChanged {
+                project_id: id.to_string(),
+            });
+        }
+
+        let _ = self.events_tx.send(WsServerEvent::ProjectsChanged);
+        self.get_project(id).await.map_err(|e| (500, e))
+    }
+
+    pub async fn reorder_projects(&self, project_ids: &[String]) -> Result<(), String> {
+        {
+            let conn = self.db.lock().map_err(|e| e.to_string())?;
+            for (idx, pid) in project_ids.iter().enumerate() {
+                conn.execute(
+                    "UPDATE projects SET sort_order = ?1 WHERE id = ?2",
+                    params![idx as i64, pid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let _ = self.events_tx.send(WsServerEvent::ProjectsChanged);
+        Ok(())
     }
 
     pub async fn delete_project(&self, id: &str) -> Result<bool, String> {
@@ -338,8 +462,8 @@ impl AppState {
         let fwds_json = serde_json::to_string(&summary.forwards).unwrap_or_else(|_| "[]".into());
 
         conn.execute(
-            "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                title = excluded.title,
                kind = excluded.kind,
@@ -351,7 +475,8 @@ impl AppState {
                command = excluded.command,
                args_json = excluded.args_json,
                commands_json = excluded.commands_json,
-               forwards_json = excluded.forwards_json",
+               forwards_json = excluded.forwards_json,
+               archived = excluded.archived",
             params![
                 &summary.id,
                 &summary.project_id,
@@ -366,6 +491,7 @@ impl AppState {
                 &args_json,
                 &cmds_json,
                 &fwds_json,
+                i64::from(summary.archived),
                 &summary.created_at
             ],
         )
@@ -376,10 +502,10 @@ impl AppState {
     pub fn list_stored_sessions(&self, project_id: Option<&str>) -> Result<Vec<SessionSummary>, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let sql = if project_id.is_some() {
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
              FROM sessions WHERE project_id = ?1 ORDER BY created_at ASC"
         } else {
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
              FROM sessions ORDER BY created_at ASC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -397,13 +523,59 @@ impl AppState {
     pub fn get_stored_session(&self, id: &str) -> Result<Option<SessionSummary>, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
              FROM sessions WHERE id = ?1",
             params![id],
             map_stored_session_row,
         )
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    pub fn set_session_archived(&self, id: &str, archived: bool) -> Result<bool, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let affected = conn
+            .execute(
+                "UPDATE sessions SET archived = ?1 WHERE id = ?2",
+                params![i64::from(archived), id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
+
+    pub fn update_session_title(
+        &self,
+        id: &str,
+        title: &str,
+        lock_title: bool,
+    ) -> Result<bool, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let affected = if lock_title {
+            conn.execute(
+                "UPDATE sessions SET title = ?1, title_locked = 1 WHERE id = ?2",
+                params![title, id],
+            )
+        } else {
+            conn.execute(
+                "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title_locked = 0",
+                params![title, id],
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
+
+    pub fn is_session_title_locked(&self, id: &str) -> bool {
+        let Ok(conn) = self.db.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT title_locked FROM sessions WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false)
     }
 
     pub fn delete_stored_session(&self, id: &str) -> Result<bool, String> {
@@ -634,13 +806,49 @@ fn init_and_migrate_db(conn: &Connection) -> Result<(), Box<dyn std::error::Erro
                 id          TEXT PRIMARY KEY,
                 name        TEXT NOT NULL,
                 pinned      INTEGER NOT NULL DEFAULT 0,
+                sort_order  INTEGER NOT NULL DEFAULT 0,
                 created_at  TEXT NOT NULL
             );
             ",
         )?;
     }
 
+    if !table_has_column(conn, "projects", "sort_order")? {
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;")?;
+        let mut stmt = conn.prepare("SELECT id FROM projects ORDER BY pinned DESC, created_at DESC")?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (idx, pid) in ids.iter().enumerate() {
+            conn.execute(
+                "UPDATE projects SET sort_order = ?1 WHERE id = ?2",
+                params![(idx + 1) as i64, pid],
+            )?;
+        }
+    }
+
+    if !table_has_column(conn, "projects", "archived")? {
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
+    }
+
+    if !table_has_column(conn, "sessions", "title_locked")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;")?;
+    }
+
+    if !table_has_column(conn, "sessions", "archived")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
+    }
+
     Ok(())
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|c| c == column))
 }
 
 fn encode_node_ref(node: &NodeRef) -> (&'static str, String) {
@@ -687,6 +895,7 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
     let args_json: String = row.get(10)?;
     let cmds_json: String = row.get(11)?;
     let fwds_json: String = row.get(12)?;
+    let archived: i64 = row.get(14)?;
     Ok(SessionSummary {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -703,6 +912,7 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
         repos: Vec::new(),
         commands: serde_json::from_str(&cmds_json).unwrap_or_default(),
         forwards: serde_json::from_str(&fwds_json).unwrap_or_default(),
+        archived: archived != 0,
         created_at: row.get(13)?,
     })
 }
@@ -857,6 +1067,148 @@ mod tests {
         drop(state);
         let state2 = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
         assert_eq!(state2.list_projects().await.unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn updates_project_pin_name_and_session_title() {
+        let dir = std::env::temp_dir().join(format!("hb-update-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+
+        let p1 = state
+            .register_project(RegisterProjectRequest {
+                name: Some("first".into()),
+                root_path: None,
+                node: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let p2 = state
+            .register_project(RegisterProjectRequest {
+                name: Some("second".into()),
+                root_path: None,
+                node: None,
+            })
+            .await
+            .unwrap();
+
+        let err = state
+            .update_project(
+                &p1.id,
+                UpdateProjectRequest {
+                    name: Some("   ".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+
+        let updated = state
+            .update_project(
+                &p1.id,
+                UpdateProjectRequest {
+                    name: Some("first-renamed".into()),
+                    pinned: Some(true),
+                    archived: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.name, "first-renamed");
+        assert!(updated.pinned);
+        assert!(!updated.archived);
+
+        let archived_proj = state
+            .update_project(
+                &p1.id,
+                UpdateProjectRequest {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(archived_proj.archived);
+        let restored_proj = state
+            .update_project(
+                &p1.id,
+                UpdateProjectRequest {
+                    archived: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!restored_proj.archived);
+
+        let ordered = state.list_projects().await.unwrap();
+        assert_eq!(ordered[0].id, p1.id);
+        assert_eq!(ordered[1].id, p2.id);
+
+        let sid = Uuid::new_v4().to_string();
+        state
+            .upsert_session(&SessionSummary {
+                id: sid.clone(),
+                project_id: p1.id.clone(),
+                title: "Shell".into(),
+                kind: SessionKind::LocalShell,
+                node: NodeRef::Local,
+                root_path: dir.to_string_lossy().into_owned(),
+                preset_id: Some("shell".into()),
+                command: "/bin/bash".into(),
+                args: vec!["-l".into()],
+                cwd: dir.to_string_lossy().into_owned(),
+                state: SessionState::Stopped,
+                exit_code: None,
+                repos: Vec::new(),
+                commands: Vec::new(),
+                forwards: Vec::new(),
+                archived: false,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        assert!(!state.get_stored_session(&sid).unwrap().unwrap().archived);
+        assert!(state.set_session_archived(&sid, true).unwrap());
+        assert!(state.get_stored_session(&sid).unwrap().unwrap().archived);
+        assert!(state.set_session_archived(&sid, false).unwrap());
+        assert!(!state.get_stored_session(&sid).unwrap().unwrap().archived);
+        assert!(state.update_session_title(&sid, "Review Shell", true).unwrap());
+        assert_eq!(
+            state.get_stored_session(&sid).unwrap().unwrap().title,
+            "Review Shell"
+        );
+        // Once manually locked, non-locked background updates must not overwrite user title.
+        assert!(!state.update_session_title(&sid, "Ignored OSC Title", false).unwrap());
+        assert_eq!(
+            state.get_stored_session(&sid).unwrap().unwrap().title,
+            "Review Shell"
+        );
+
+        state.reorder_projects(&[p2.id.clone(), p1.id.clone()]).await.unwrap();
+        let reordered = state.list_projects().await.unwrap();
+        // Pinned p1 still comes before unpinned p2; verify unpinned reorder works too
+        assert_eq!(reordered[0].id, p1.id);
+        let _ = state
+            .update_project(
+                &p1.id,
+                UpdateProjectRequest {
+                    pinned: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.reorder_projects(&[p2.id.clone(), p1.id.clone()]).await.unwrap();
+        let after = state.list_projects().await.unwrap();
+        assert_eq!(after[0].id, p2.id);
+        assert_eq!(after[1].id, p1.id);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

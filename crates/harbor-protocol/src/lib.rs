@@ -109,6 +109,8 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub locations: Vec<SessionLocation>,
     pub created_at: String,
 }
@@ -122,6 +124,35 @@ pub struct RegisterProjectRequest {
     pub root_path: Option<String>,
     #[serde(default)]
     pub node: Option<NodeRef>,
+}
+
+/// Request payload for `PATCH /api/projects/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateProjectRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+/// Request payload for `POST /api/projects/reorder`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReorderProjectsRequest {
+    pub project_ids: Vec<String>,
+}
+
+/// Request payload for `PATCH /api/sessions/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateSessionRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 /// Kind of terminal / agent session running under a Project.
@@ -167,6 +198,8 @@ pub struct SessionSummary {
     pub repos: Vec<GitRepoRef>,
     pub commands: Vec<CommandSpec>,
     pub forwards: Vec<PortForwardSpec>,
+    #[serde(default)]
+    pub archived: bool,
     pub created_at: String,
 }
 
@@ -279,6 +312,61 @@ pub struct FsReadResponse {
     pub is_binary: bool,
 }
 
+/// Response payload for `POST /api/sessions/{id}/fs/paste-image`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FsPasteImageResponse {
+    pub path: String,
+}
+
+/// Response payload for `GET /api/sessions/{id}/fs/files` (Quick Open).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FsQuickOpenResponse {
+    pub files: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Single line match returned in `FsSearchResponse`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FsSearchMatch {
+    pub rel_path: String,
+    #[ts(type = "number")]
+    pub line_number: usize,
+    pub line_text: String,
+    #[ts(type = "number")]
+    pub col_start: usize,
+    #[ts(type = "number")]
+    pub col_end: usize,
+}
+
+/// Response payload for `GET /api/sessions/{id}/fs/search` (cross-repo text search).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FsSearchResponse {
+    pub query: String,
+    pub matches: Vec<FsSearchMatch>,
+    pub truncated: bool,
+}
+
+/// Request payload for `POST /api/sessions/{id}/fs/write`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FsWriteRequest {
+    pub path: String,
+    pub content: String,
+}
+
+/// Response payload for `POST /api/sessions/{id}/fs/write`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FsWriteResponse {
+    pub rel_path: String,
+    #[ts(type = "number")]
+    pub size: u64,
+}
+
 /// Classification of a changed file in Git status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -327,14 +415,171 @@ pub struct ProjectGitStatusResponse {
     pub repos: Vec<RepoGitStatus>,
 }
 
-/// Unified diff output for `GET /api/sessions/{id}/git/diff`.
+/// Unified diff output for `GET /api/sessions/{id}/git/diff` or commit diff.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct GitDiffResponse {
     pub repo_rel_path: String,
     pub file_path: Option<String>,
     pub staged: bool,
+    #[serde(default)]
+    pub commit: Option<String>,
     pub diff: String,
+}
+
+/// Single file entry inside a structured Git diff response.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitFileDiffEntry {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    pub status: GitFileStatusKind,
+    pub old_content: String,
+    pub new_content: String,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+/// Structured multi-file Git diff for side-by-side and inline merge viewers.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitStructuredDiffResponse {
+    pub repo_rel_path: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    pub staged: bool,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub commit_subject: Option<String>,
+    #[serde(default)]
+    pub commit_author: Option<String>,
+    #[serde(default)]
+    pub commit_date: Option<String>,
+    pub files: Vec<GitFileDiffEntry>,
+    pub truncated_files: bool,
+}
+
+/// Line-level Git working-tree changes against HEAD (1-based line numbers) for gutter markers.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitFileLineChangesResponse {
+    pub rel_path: String,
+    #[serde(default)]
+    pub repo_rel_path: Option<String>,
+    pub added: Vec<u32>,
+    pub modified: Vec<u32>,
+    pub deleted_after: Vec<u32>,
+}
+
+/// Single commit summary returned in `GitLogResponse`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitCommitEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub relative_time: String,
+    pub subject: String,
+}
+
+/// Recent commit log for a repository (`GET /api/sessions/{id}/git/log`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitLogResponse {
+    pub repo_rel_path: String,
+    pub commits: Vec<GitCommitEntry>,
+}
+
+/// Local branch entry returned in `GitBranchesResponse`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitBranchEntry {
+    pub name: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+    pub commit_short: Option<String>,
+    pub subject: Option<String>,
+}
+
+/// Branch list summary for a repository (`GET /api/sessions/{id}/git/branches`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitBranchesResponse {
+    pub repo_rel_path: String,
+    pub current: Option<String>,
+    pub detached: bool,
+    pub branches: Vec<GitBranchEntry>,
+}
+
+/// Request payload for `POST /api/sessions/{id}/git/stage` and `/git/unstage`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitStageRequest {
+    pub repo_rel_path: String,
+    /// When empty, targets all modified/untracked/staged files in the repository.
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// Request payload for `POST /api/sessions/{id}/git/discard`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitDiscardRequest {
+    pub repo_rel_path: String,
+    pub path: String,
+    #[serde(default)]
+    pub untracked: bool,
+}
+
+/// Request payload for `POST /api/sessions/{id}/git/commit`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitCommitRequest {
+    pub repo_rel_path: String,
+    pub message: String,
+    #[serde(default)]
+    pub stage_all: bool,
+}
+
+/// Request payload for `POST /api/sessions/{id}/git/checkout`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitCheckoutRequest {
+    pub repo_rel_path: String,
+    pub branch: String,
+    #[serde(default)]
+    pub create: bool,
+}
+
+/// Remote synchronization action supported on a Git repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GitSyncAction {
+    Fetch,
+    Pull,
+    Push,
+}
+
+/// Request payload for `POST /api/sessions/{id}/git/sync`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitSyncRequest {
+    pub repo_rel_path: String,
+    pub action: GitSyncAction,
+}
+
+/// Generic result returned by mutating Git operations.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct GitActionResponse {
+    pub repo_rel_path: String,
+    pub summary: String,
+    pub output: String,
 }
 
 /// Standard API error envelope.
@@ -353,6 +598,22 @@ pub struct SshHostEntry {
     pub host_name: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
+    #[serde(default)]
+    pub identity_file: Option<String>,
+}
+
+/// Request payload for `POST /api/ssh/hosts` (save or update an alias in `~/.ssh/config`).
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SaveSshHostRequest {
+    pub alias: String,
+    pub host_name: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub identity_file: Option<String>,
 }
 
 /// Runtime status for a managed SSH local port forward (`ssh -N -L`), deduplicated by `target_key`.
@@ -378,6 +639,8 @@ pub struct AgentHookRequest {
     pub state: SessionState,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// JSON WebSocket events pushed from `harbor-daemon` to clients.
@@ -401,6 +664,10 @@ pub enum WsServerEvent {
         session_id: String,
         state: SessionState,
         exit_code: Option<i32>,
+    },
+    SessionTitleChanged {
+        session_id: String,
+        title: String,
     },
     PortForwardsChanged {
         project_id: String,

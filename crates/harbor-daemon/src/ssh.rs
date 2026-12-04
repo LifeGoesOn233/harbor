@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use harbor_core::fs::{MAX_PREVIEW_BYTES, WorkspaceFs, decode_preview_bytes};
+use harbor_core::ssh_config::ssh_target_cli_args;
 use harbor_core::{CoreError, CoreResult};
 use harbor_protocol::{
     FsEntry, FsListResponse, FsReadResponse, PortForwardSpec, PortForwardStatus, WsServerEvent,
@@ -66,8 +67,23 @@ fn build_ssh_forward_args(
     }
     args.push("-L".to_string());
     args.push(spec_arg.to_string());
-    args.push(ssh_host.to_string());
+    args.extend(ssh_target_cli_args(ssh_host));
     args
+}
+
+fn format_ssh_stderr_hint(stderr_text: &str, context: &str) -> String {
+    let lower = stderr_text.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("authentication failed") {
+        format!("{context}: authentication failed (check SSH key/agent or run ssh-copy-id). Details: {stderr_text}")
+    } else if lower.contains("could not resolve hostname") || lower.contains("name or service not known") {
+        format!("{context}: host not found in DNS or ~/.ssh/config. Details: {stderr_text}")
+    } else if lower.contains("connection refused") || lower.contains("timed out") || lower.contains("operation timed out") {
+        format!("{context}: network unreachable or sshd port refused/timed out. Details: {stderr_text}")
+    } else if lower.contains("host key verification failed") {
+        format!("{context}: host key verification failed (check known_hosts). Details: {stderr_text}")
+    } else {
+        format!("{context}: {stderr_text}")
+    }
 }
 
 /// Returns OpenSSH `ControlMaster` arguments (plus optional `-F $HARBOR_SSH_CONFIG`)
@@ -162,7 +178,7 @@ impl SshWorkspaceFs {
         ]);
         cmd.args(ssh_control_args());
         cmd.arg("-T")
-            .arg(ssh_host)
+            .args(ssh_target_cli_args(ssh_host))
             .arg("-s")
             .arg("sftp")
             .stdin(Stdio::piped())
@@ -195,7 +211,7 @@ impl SshWorkspaceFs {
                     .await;
                     let stderr_text = String::from_utf8_lossy(&buf).trim().to_string();
                     if !stderr_text.is_empty() {
-                        err_msg = format!("{stderr_text} ({err_msg})");
+                        err_msg = format_ssh_stderr_hint(&stderr_text, "SFTP error");
                     }
                 }
                 let _ = child.kill().await;
@@ -559,7 +575,7 @@ impl SshManager {
                 .await;
                 let text = String::from_utf8_lossy(&buf).trim().to_string();
                 if !text.is_empty() {
-                    err_msg = text;
+                    err_msg = format_ssh_stderr_hint(&text, "Tunnel error");
                 }
             }
             return Err(err_msg);

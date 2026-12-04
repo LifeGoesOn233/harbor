@@ -4,4 +4,4 @@ import type { SessionState } from "./SessionState";
 /**
  * Payload for `POST /api/hooks/agent` (L1 CLI lifecycle hook callback).
  */
-export type AgentHookRequest = { session_id: string, state: SessionState, message: string | null, };
+export type AgentHookRequest = { session_id: string, state: SessionState, message: string | null, title: string | null, };

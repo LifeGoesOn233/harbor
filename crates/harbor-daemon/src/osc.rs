@@ -12,14 +12,19 @@ pub enum OscEvent {
         body: String,
         inferred_state: Option<SessionState>,
     },
+    Title {
+        title: String,
+        explicit: bool,
+    },
 }
 
 /// Stateful bypass OSC scanner built on `vte::Parser` (L2 agent state detection).
 ///
 /// Supports:
+/// - `OSC 0 / 2 ; <title>` (standard xterm window/icon title emitted by TUI agents)
 /// - `OSC 9 ; <msg>` (iTerm2 / generic terminal notification)
 /// - `OSC 777 ; notify ; <title> ; <body>` (rxvt/foot/ghostty notification)
-/// - `OSC 7501 ; state=<working|waiting_approval|idle|done> [; msg=<text>]` (Harbor status protocol)
+/// - `OSC 7501 ; state=<working|waiting_approval|idle|done> [; msg=<text>] [; title=<text>]` (Harbor status protocol)
 pub struct OscScanner {
     parser: Parser,
     performer: OscPerformer,
@@ -56,7 +61,23 @@ impl Perform for OscPerformer {
             return;
         };
 
-        if *cmd == b"9" {
+        if *cmd == b"0" || *cmd == b"2" {
+            let raw = params
+                .get(1..)
+                .map(|rest| {
+                    rest.iter()
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(";")
+                })
+                .unwrap_or_default();
+            if let Some(title) = sanitize_osc_title(&raw) {
+                self.events.push(OscEvent::Title {
+                    title,
+                    explicit: false,
+                });
+            }
+        } else if *cmd == b"9" {
             // OSC 9;4;... is ConEmu/Windows Terminal progress reporting, skip progress frames
             if params.get(1) == Some(&b"4".as_slice()) {
                 return;
@@ -114,6 +135,7 @@ impl Perform for OscPerformer {
         } else if *cmd == b"7501" {
             let mut state: Option<SessionState> = None;
             let mut message: Option<String> = None;
+            let mut title: Option<String> = None;
 
             for param in params.iter().skip(1) {
                 let item = String::from_utf8_lossy(param);
@@ -127,10 +149,20 @@ impl Perform for OscPerformer {
                         && !val.is_empty()
                     {
                         message = Some(val.to_string());
+                    } else if key.eq_ignore_ascii_case("title")
+                        && let Some(clean) = sanitize_explicit_title(val)
+                    {
+                        title = Some(clean);
                     }
                 }
             }
 
+            if let Some(clean_title) = title {
+                self.events.push(OscEvent::Title {
+                    title: clean_title,
+                    explicit: true,
+                });
+            }
             if let Some(state) = state {
                 self.events.push(OscEvent::State { state, message });
             }
@@ -146,6 +178,72 @@ fn parse_session_state(raw: &str) -> Option<SessionState> {
         "done" | "completed" => Some(SessionState::Done),
         _ => None,
     }
+}
+
+fn truncate_title(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", collected.trim_end())
+    } else {
+        collected
+    }
+}
+
+fn sanitize_explicit_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(truncate_title(&cleaned, 64))
+}
+
+fn sanitize_osc_title(raw: &str) -> Option<String> {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let mut s = stripped.trim();
+
+    // Strip leading transient TUI spinner / Braille characters (e.g., "⠋ Task", "✳ Claude Code")
+    while let Some(first) = s.chars().next() {
+        let is_spinner = ('\u{2800}'..='\u{28FF}').contains(&first)
+            || matches!(first, '✳' | '✻' | '⠂' | '⠄' | '·' | '•' | '◐' | '◓' | '◑' | '◒');
+        if is_spinner {
+            s = s[first.len_utf8()..].trim_start();
+        } else {
+            break;
+        }
+    }
+
+    if s.is_empty() {
+        return None;
+    }
+
+    // Ignore noisy bash/zsh default prompt titles such as "user@host:~/dir" or bare "/home/..."
+    if looks_like_shell_prompt_title(s) {
+        return None;
+    }
+
+    Some(truncate_title(s, 64))
+}
+
+fn looks_like_shell_prompt_title(s: &str) -> bool {
+    if s.starts_with('/') || s.starts_with("~/") || s == "~" {
+        return true;
+    }
+    if let Some((left, right)) = s.split_once(':') {
+        let right = right.trim_start();
+        if left.contains('@')
+            && !left.contains(' ')
+            && (right.starts_with('/') || right.starts_with('~'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn infer_state_from_text(text: &str) -> Option<SessionState> {
@@ -201,6 +299,34 @@ mod tests {
                 body: "Task completed".into(),
                 inferred_state: Some(SessionState::Done),
             }]
+        );
+
+        let events = scanner.advance(b"\x1b]2;\xE2\xA0\x8B Agy \xC2\xB7 Fix Velocity\x07");
+        assert_eq!(
+            events,
+            vec![OscEvent::Title {
+                title: "Agy · Fix Velocity".into(),
+                explicit: false,
+            }]
+        );
+
+        // Default shell prompt user@host:~/dir (or with space after colon) should be ignored
+        assert!(scanner.advance(b"\x1b]0;zhaoth@DF1339A:~/ws/harbor\x07").is_empty());
+        assert!(scanner.advance(b"\x1b]0;harbor@046e: ~/workspace\x07").is_empty());
+
+        let events = scanner.advance(b"\x1b]7501;state=working;title=Codex Review\x07");
+        assert_eq!(
+            events,
+            vec![
+                OscEvent::Title {
+                    title: "Codex Review".into(),
+                    explicit: true,
+                },
+                OscEvent::State {
+                    state: SessionState::Working,
+                    message: None,
+                }
+            ]
         );
     }
 }
