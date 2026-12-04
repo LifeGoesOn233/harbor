@@ -70,7 +70,7 @@ if (!(await probePort(DEV_HOST, DEV_PORT))) {
   await waitForPort(DEV_HOST, DEV_PORT);
 }
 
-electronProc = spawn(electronBin, [path.resolve(__dirname, "main.mjs")], {
+electronProc = spawn(electronBin, ["--class=Harbor", path.resolve(__dirname, "main.mjs")], {
   cwd: path.resolve(__dirname, ".."),
   stdio: "inherit",
   env: {

@@ -1,12 +1,24 @@
+import type { ITheme } from "@xterm/xterm";
 import { applyDesktopZoom } from "../api/client";
+import { getTerminalTheme, isTerminalThemeId, type TerminalThemeId } from "./terminalThemes";
 
 export type TerminalRendererMode = "auto" | "dom" | "webgl";
+export type TerminalCursorStyle = "bar" | "block" | "underline";
 
 export interface AppearanceSettings {
   terminalFontFamily: string;
   terminalFontSize: number;
   terminalLineHeight: number;
+  terminalLetterSpacing: number;
+  terminalPadding: number;
+  terminalLigatures: boolean;
+  terminalCursorStyle: TerminalCursorStyle;
+  terminalCursorBlink: boolean;
+  copyOnSelect: boolean;
   terminalRenderer: TerminalRendererMode;
+  terminalTheme: TerminalThemeId;
+  terminalCustomBg: string | null;
+  terminalCustomCursor: string | null;
   uiZoom: number;
 }
 
@@ -17,9 +29,18 @@ export const DEFAULT_TERMINAL_FONT_STACK =
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
   terminalFontFamily: DEFAULT_TERMINAL_FONT_STACK,
-  terminalFontSize: 13.5,
-  terminalLineHeight: 1.35,
+  terminalFontSize: 14,
+  terminalLineHeight: 1.3,
+  terminalLetterSpacing: 0,
+  terminalPadding: 8,
+  terminalLigatures: false,
+  terminalCursorStyle: "bar",
+  terminalCursorBlink: true,
+  copyOnSelect: false,
   terminalRenderer: "auto",
+  terminalTheme: "ghostty-dark",
+  terminalCustomBg: null,
+  terminalCustomCursor: null,
   uiZoom: 100,
 };
 
@@ -27,6 +48,12 @@ function clampNumber(val: unknown, min: number, max: number, fallback: number): 
   const num = typeof val === "number" ? val : Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.min(max, Math.max(min, num));
+}
+
+function normalizeHexColor(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed.toLowerCase() : null;
 }
 
 export function normalizeAppearance(
@@ -40,6 +67,13 @@ export function normalizeAppearance(
       ? raw.terminalRenderer
       : DEFAULT_APPEARANCE.terminalRenderer;
 
+  const cursorStyle: TerminalCursorStyle =
+    raw.terminalCursorStyle === "bar" ||
+    raw.terminalCursorStyle === "block" ||
+    raw.terminalCursorStyle === "underline"
+      ? raw.terminalCursorStyle
+      : DEFAULT_APPEARANCE.terminalCursorStyle;
+
   const font =
     typeof raw.terminalFontFamily === "string" && raw.terminalFontFamily.trim().length > 0
       ? raw.terminalFontFamily.trim()
@@ -47,10 +81,50 @@ export function normalizeAppearance(
 
   return {
     terminalFontFamily: font,
-    terminalFontSize: Math.round(clampNumber(raw.terminalFontSize, 11, 20, DEFAULT_APPEARANCE.terminalFontSize) * 2) / 2,
-    terminalLineHeight: Math.round(clampNumber(raw.terminalLineHeight, 1.15, 1.6, DEFAULT_APPEARANCE.terminalLineHeight) * 20) / 20,
+    terminalFontSize: Math.round(
+      clampNumber(raw.terminalFontSize, 11, 22, DEFAULT_APPEARANCE.terminalFontSize),
+    ),
+    terminalLineHeight:
+      Math.round(
+        clampNumber(raw.terminalLineHeight, 1.15, 1.6, DEFAULT_APPEARANCE.terminalLineHeight) * 20,
+      ) / 20,
+    terminalLetterSpacing:
+      Math.round(
+        clampNumber(raw.terminalLetterSpacing, -1, 2, DEFAULT_APPEARANCE.terminalLetterSpacing) * 2,
+      ) / 2,
+    terminalPadding:
+      Math.round(
+        clampNumber(raw.terminalPadding, 4, 18, DEFAULT_APPEARANCE.terminalPadding) / 2,
+      ) * 2,
+    terminalLigatures:
+      typeof raw.terminalLigatures === "boolean"
+        ? raw.terminalLigatures
+        : DEFAULT_APPEARANCE.terminalLigatures,
+    terminalCursorStyle: cursorStyle,
+    terminalCursorBlink:
+      typeof raw.terminalCursorBlink === "boolean"
+        ? raw.terminalCursorBlink
+        : DEFAULT_APPEARANCE.terminalCursorBlink,
+    copyOnSelect:
+      typeof raw.copyOnSelect === "boolean" ? raw.copyOnSelect : DEFAULT_APPEARANCE.copyOnSelect,
     terminalRenderer: renderer,
+    terminalTheme: isTerminalThemeId(raw.terminalTheme)
+      ? raw.terminalTheme
+      : DEFAULT_APPEARANCE.terminalTheme,
+    terminalCustomBg: normalizeHexColor(raw.terminalCustomBg),
+    terminalCustomCursor: normalizeHexColor(raw.terminalCustomCursor),
     uiZoom: Math.round(clampNumber(raw.uiZoom, 80, 150, DEFAULT_APPEARANCE.uiZoom) / 5) * 5,
+  };
+}
+
+export function resolveEffectiveTerminalXtermTheme(settings: AppearanceSettings): ITheme {
+  const base = getTerminalTheme(settings.terminalTheme).xterm;
+  return {
+    ...base,
+    ...(settings.terminalCustomBg
+      ? { background: settings.terminalCustomBg, cursorAccent: settings.terminalCustomBg }
+      : {}),
+    ...(settings.terminalCustomCursor ? { cursor: settings.terminalCustomCursor } : {}),
   };
 }
 
@@ -89,6 +163,15 @@ export function formatFontStackChoice(primaryFont: string): string {
 export function applyAppearanceToDocument(settings: AppearanceSettings): void {
   if (typeof document === "undefined") return;
   document.documentElement.style.setProperty("--font-mono", settings.terminalFontFamily);
+  const theme = getTerminalTheme(settings.terminalTheme);
+  document.documentElement.style.setProperty(
+    "--bg-terminal",
+    settings.terminalCustomBg || theme.xterm.background || "#141518",
+  );
+  document.documentElement.style.setProperty(
+    "--terminal-padding",
+    `${settings.terminalPadding}px`,
+  );
   const handledByElectron = applyDesktopZoom(settings.uiZoom);
   if (!handledByElectron) {
     document.documentElement.style.zoom =

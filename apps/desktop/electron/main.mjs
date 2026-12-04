@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, ipcMain, Menu, Notification, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, shell } from "electron";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -85,7 +85,9 @@ function configureMenu() {
 let mainWindow = null;
 
 function createWindow() {
-  const iconPath = path.resolve(__dirname, "../icons/128x128.png");
+  const icon256 = path.resolve(__dirname, "../icons/icon.png");
+  const icon128 = path.resolve(__dirname, "../icons/128x128.png");
+  const iconPath = fs.existsSync(icon256) ? icon256 : icon128;
   const isMac = process.platform === "darwin";
   const win = new BrowserWindow({
     width: 1480,
@@ -146,9 +148,16 @@ function createWindow() {
   mainWindow = win;
 }
 
+app.setName("Harbor");
+if (process.platform === "linux" && typeof app.setDesktopName === "function") {
+  app.setDesktopName("harbor.desktop");
+}
+
 const userDataDir = process.env.HARBOR_USER_DATA_DIR?.trim();
 if (userDataDir) {
   app.setPath("userData", userDataDir);
+} else {
+  app.setPath("userData", path.join(app.getPath("appData"), "Harbor"));
 }
 
 const allowMultiInstance = process.env.HARBOR_ALLOW_MULTI_INSTANCE === "1";
@@ -199,6 +208,27 @@ if (!gotLock) {
       mainWindow?.close();
     });
     ipcMain.handle("harbor:win-is-maximized", () => Boolean(mainWindow?.isMaximized()));
+
+    ipcMain.handle("harbor:pick-directory", async (_event, defaultPath) => {
+      const candidate =
+        typeof defaultPath === "string" && defaultPath.trim().length > 0 ? defaultPath.trim() : "";
+      const startPath = candidate && fs.existsSync(candidate) ? candidate : undefined;
+      const res = await dialog.showOpenDialog(mainWindow ?? undefined, {
+        defaultPath: startPath,
+        properties: ["openDirectory", "createDirectory"],
+      });
+      return res.canceled ? null : (res.filePaths[0] ?? null);
+    });
+
+    ipcMain.handle("harbor:open-path", async (_event, targetPath) => {
+      const candidate =
+        typeof targetPath === "string" && targetPath.trim().length > 0 ? targetPath.trim() : "";
+      if (!candidate || !fs.existsSync(candidate)) {
+        return "Path does not exist";
+      }
+      const err = await shell.openPath(candidate);
+      return err || null;
+    });
 
     configureMenu();
     await ensureDaemonRunning();

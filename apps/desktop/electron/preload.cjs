@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer, webFrame } = require("electron");
+const { contextBridge, ipcRenderer, webFrame, webUtils } = require("electron");
 
 const host = process.env.HARBOR_HOST || "127.0.0.1";
 const port = Number(process.env.HARBOR_PORT || 4747);
@@ -32,5 +32,14 @@ contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
       const clamped = Math.max(0.75, Math.min(1.6, Number(factor) || 1));
       webFrame.setZoomFactor(clamped);
     },
+  },
+  dialog: {
+    pickDirectory: (defaultPath) => ipcRenderer.invoke("harbor:pick-directory", defaultPath),
+  },
+  shell: {
+    openPath: (targetPath) => ipcRenderer.invoke("harbor:open-path", targetPath),
+  },
+  files: {
+    getPathForFile: (file) => webUtils.getPathForFile(file),
   },
 });

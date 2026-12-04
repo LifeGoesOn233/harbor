@@ -1,14 +1,32 @@
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon, type ISearchResultChangeEvent } from "@xterm/addon-search";
+import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type ILink } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Play, RotateCcw, Square, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
-import { harborWs } from "../api/client";
+import { ChevronDown, ChevronUp, Play, RotateCcw, Square, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  canOpenLocalPath,
+  getDroppedFilePath,
+  harborApi,
+  harborWs,
+  openDesktopPath,
+} from "../api/client";
 import { acquireWebgl, markWebglHidden, releaseWebgl } from "../api/webglPool";
 import type { SessionSummary } from "../generated";
-import type { AppearanceSettings } from "../utils/appearance";
-import { sessionDotClass } from "../utils/sessionUi";
+import {
+  resolveEffectiveTerminalXtermTheme,
+  type AppearanceSettings,
+} from "../utils/appearance";
+import {
+  findPlainFileLinksInLine,
+  type ParsedFileLink,
+  parseFileUri,
+  resolveSessionFileLink,
+} from "../utils/terminalLinks";
+import { getTerminalTheme } from "../utils/terminalThemes";
+import { SessionStateGlyph } from "./SessionStateBadge";
 
 interface TerminalPaneProps {
   session: SessionSummary;
@@ -18,38 +36,34 @@ interface TerminalPaneProps {
   canResume?: boolean;
   order?: number;
   splitRole?: "left" | "right" | null;
+  searchTriggerSeq?: number;
   onFocus: () => void;
+  onUserInput?: () => void;
   onStop: (sessionId: string) => void;
   onRestart: (session: SessionSummary, resume?: boolean) => void;
   onDelete: (sessionId: string) => void;
+  onSplitWithDirection?: (dir: "horizontal" | "vertical") => void;
+  onOpenFileLink?: (
+    session: SessionSummary,
+    relPath: string,
+    opts?: { startLine?: number; endLine?: number },
+  ) => void;
 }
 
-const WARM_OBSIDIAN_XTERM_THEME = {
-  background: "#131210",
-  foreground: "#ede9e2",
-  cursor: "#d98a54",
-  cursorAccent: "#18130f",
-  selectionBackground: "rgba(217, 138, 84, 0.28)",
-  black: "#1a1816",
-  red: "#e06c6c",
-  green: "#6bc48c",
-  yellow: "#e8b35a",
-  blue: "#7aa8e8",
-  magenta: "#c696d4",
-  cyan: "#6cb8b4",
-  white: "#dbd4ca",
-  brightBlack: "#6d655b",
-  brightRed: "#ee8282",
-  brightGreen: "#83d6a2",
-  brightYellow: "#f2c574",
-  brightBlue: "#93bbf0",
-  brightMagenta: "#d6ade2",
-  brightCyan: "#84cbc7",
-  brightWhite: "#f7f4ee",
-};
+function shellQuotePath(rawPath: string): string {
+  if (/^[A-Za-z0-9_./:~@-]+$/.test(rawPath)) {
+    return rawPath;
+  }
+  return `'${rawPath.replaceAll("'", "'\\''")}'`;
+}
 
-// Matches terminal query responses auto-emitted during buffered replay (e.g. DSR ESC[6n -> ESC[row;colR)
-const TERMINAL_QUERY_REPLY_RE = /^\x1b(\[[?>0-9;]*[cRn]|\](10|11);)/;
+// Matches terminal query responses auto-emitted during buffered replay (e.g. DSR/DECRPM/OSC 10-11)
+const TERMINAL_QUERY_REPLY_RE = /^\x1b(\[[?>0-9;]*([cRn]|\$y)|\](10|11);)/;
+
+const LINK_MOD_HINT =
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform)
+    ? "Cmd+Click"
+    : "Ctrl+Click";
 
 export function TerminalPane({
   session,
@@ -59,18 +73,93 @@ export function TerminalPane({
   canResume,
   order,
   splitRole,
+  searchTriggerSeq,
   onFocus,
+  onUserInput,
   onStop,
   onRestart,
   onDelete,
+  onSplitWithDirection,
+  onOpenFileLink,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const appearanceRef = useRef(appearance);
   appearanceRef.current = appearance;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const onOpenFileLinkRef = useRef(onOpenFileLink);
+  onOpenFileLinkRef.current = onOpenFileLink;
+  const onUserInputRef = useRef(onUserInput);
+  onUserInputRef.current = onUserInput;
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchRegex, setSearchRegex] = useState(false);
+  const [searchResult, setSearchResult] = useState<ISearchResultChangeEvent | null>(null);
+  const [linkHint, setLinkHint] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const lastSearchTriggerRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showTempToast = useCallback((msg: string) => {
+    setLinkHint(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setLinkHint((curr) => (curr === msg ? null : curr));
+    }, 2400);
+  }, []);
+
+  const openSearch = useCallback(() => {
+    setSearchOpen(true);
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }, 0);
+  }, []);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchResult(null);
+    searchRef.current?.clearDecorations();
+    termRef.current?.focus();
+  }, []);
+
+  const runSearch = useCallback(
+    (direction: "next" | "prev", incremental = false) => {
+      const addon = searchRef.current;
+      if (!addon) return;
+      if (!searchQuery) {
+        addon.clearDecorations();
+        setSearchResult(null);
+        return;
+      }
+      const opts = {
+        caseSensitive: searchCaseSensitive,
+        regex: searchRegex,
+        incremental,
+        decorations: getTerminalTheme(appearanceRef.current.terminalTheme).searchDecorations,
+      };
+      const found =
+        direction === "prev"
+          ? addon.findPrevious(searchQuery, opts)
+          : addon.findNext(searchQuery, opts);
+      if (!found) {
+        setSearchResult({ resultIndex: -1, resultCount: 0 });
+      }
+    },
+    [searchQuery, searchCaseSensitive, searchRegex],
+  );
 
   const isStopped = session.state === "stopped";
   const isLive = !isStopped && session.state !== "exited";
@@ -119,26 +208,267 @@ export function TerminalPane({
     if (!el) return;
 
     const app = appearanceRef.current;
+
+    const formatLinkHint = (parsed: ParsedFileLink): string | null => {
+      const resolved = resolveSessionFileLink(parsed, sessionRef.current);
+      if (!resolved) return null;
+      if (resolved.kind === "workspace") {
+        const lineSuffix = resolved.startLine
+          ? `#L${resolved.startLine}${resolved.endLine ? `-L${resolved.endLine}` : ""}`
+          : "";
+        return `${LINK_MOD_HINT} to open ${resolved.relPath}${lineSuffix}`;
+      }
+      return canOpenLocalPath() ? `${LINK_MOD_HINT} to open ${resolved.absPath}` : null;
+    };
+
+    const activateFileLink = (parsed: ParsedFileLink) => {
+      const resolved = resolveSessionFileLink(parsed, sessionRef.current);
+      if (!resolved) return;
+      if (resolved.kind === "workspace") {
+        onOpenFileLinkRef.current?.(sessionRef.current, resolved.relPath, {
+          startLine: resolved.startLine,
+          endLine: resolved.endLine,
+        });
+      } else if (canOpenLocalPath()) {
+        void openDesktopPath(resolved.absPath);
+      }
+    };
+
+    const handledLinkEvents = new WeakSet<Event>();
+    let lastLinkActivateAt = 0;
+    let lastLinkActivateKey = "";
+    const claimLinkEvent = (event: MouseEvent, dedupeKey: string): boolean => {
+      if (!(event.ctrlKey || event.metaKey)) return false;
+      if (handledLinkEvents.has(event)) return false;
+      const now = performance.now();
+      if (dedupeKey && dedupeKey === lastLinkActivateKey && now - lastLinkActivateAt < 180) {
+        return false;
+      }
+      handledLinkEvents.add(event);
+      lastLinkActivateAt = now;
+      lastLinkActivateKey = dedupeKey;
+      event.preventDefault();
+      event.stopPropagation();
+      return true;
+    };
+
     const term = new Terminal({
-      cursorBlink: true,
-      cursorStyle: "bar",
+      cursorBlink: app.terminalCursorBlink,
+      cursorStyle: app.terminalCursorStyle,
       fontFamily: app.terminalFontFamily,
       fontSize: app.terminalFontSize,
       lineHeight: app.terminalLineHeight,
+      letterSpacing: app.terminalLetterSpacing,
+      fontWeight: "400",
+      fontWeightBold: "600",
       scrollback: 10000,
       macOptionIsMeta: true,
       customGlyphs: true,
       allowProposedApi: true,
-      theme: WARM_OBSIDIAN_XTERM_THEME,
+      theme: resolveEffectiveTerminalXtermTheme(app),
+      linkHandler: {
+        allowNonHttpProtocols: true,
+        activate: (event, uri) => {
+          if (!claimLinkEvent(event, uri)) return;
+          if (/^https?:\/\//i.test(uri)) {
+            window.open(uri, "_blank", "noopener,noreferrer");
+            return;
+          }
+          if (/^file:\/\//i.test(uri)) {
+            const parsed = parseFileUri(uri);
+            if (parsed) activateFileLink(parsed);
+          }
+        },
+        hover: (_event, uri) => {
+          if (/^https?:\/\//i.test(uri)) {
+            setLinkHint(`${LINK_MOD_HINT} to follow link`);
+            return;
+          }
+          if (/^file:\/\//i.test(uri)) {
+            const parsed = parseFileUri(uri);
+            if (parsed) setLinkHint(formatLinkHint(parsed));
+          }
+        },
+        leave: () => {
+          setLinkHint(null);
+        },
+      },
     });
 
     const fit = new FitAddon();
+    const search = new SearchAddon();
+    const unicode11 = new Unicode11Addon();
     term.loadAddon(fit);
-    term.loadAddon(new WebLinksAddon());
+    term.loadAddon(search);
+    term.loadAddon(unicode11);
+    term.unicode.activeVersion = "11";
+    term.loadAddon(
+      new WebLinksAddon(
+        (event, uri) => {
+          if (!claimLinkEvent(event, uri)) return;
+          if (/^https?:\/\//i.test(uri)) {
+            window.open(uri, "_blank", "noopener,noreferrer");
+          }
+        },
+        {
+          hover: (_event, uri) => {
+            if (/^https?:\/\//i.test(uri)) {
+              setLinkHint(`${LINK_MOD_HINT} to follow link`);
+            }
+          },
+          leave: () => {
+            setLinkHint(null);
+          },
+        },
+      ),
+    );
+    const fileLinkProviderDisp = term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const line = term.buffer.active.getLine(bufferLineNumber - 1);
+        if (!line) {
+          callback(undefined);
+          return;
+        }
+        let lineText = "";
+        const charStartCol: number[] = [];
+        const charEndCol: number[] = [];
+        for (let col = 0; col < line.length; col++) {
+          const cell = line.getCell(col);
+          if (!cell) continue;
+          const width = cell.getWidth();
+          if (width === 0) continue;
+          const chars = cell.getChars() || " ";
+          for (let k = 0; k < chars.length; k++) {
+            charStartCol.push(col + 1);
+            charEndCol.push(col + width);
+          }
+          lineText += chars;
+        }
+        const trimmedLen = lineText.trimEnd().length;
+        if (trimmedLen === 0) {
+          callback(undefined);
+          return;
+        }
+        const matches = findPlainFileLinksInLine(lineText.slice(0, trimmedLen));
+        const links: ILink[] = [];
+        for (const match of matches) {
+          const resolved = resolveSessionFileLink(match.link, sessionRef.current);
+          if (!resolved) continue;
+          const startX = charStartCol[match.startIndex];
+          const endX = charEndCol[match.endIndex - 1];
+          if (!startX || !endX) continue;
+          const hint = formatLinkHint(match.link);
+          links.push({
+            range: {
+              start: { x: startX, y: bufferLineNumber },
+              end: { x: endX, y: bufferLineNumber },
+            },
+            text: match.text,
+            decorations: { pointerCursor: true, underline: true },
+            activate: (event) => {
+              if (!claimLinkEvent(event, `${match.link.rawPath}:${match.link.startLine ?? ""}`)) {
+                return;
+              }
+              activateFileLink(match.link);
+            },
+            hover: () => {
+              if (hint) setLinkHint(hint);
+            },
+            leave: () => {
+              setLinkHint(null);
+            },
+          });
+        }
+        callback(links.length > 0 ? links : undefined);
+      },
+    });
     term.open(el);
 
     termRef.current = term;
     fitRef.current = fit;
+    searchRef.current = search;
+
+    const searchResultsDisp = search.onDidChangeResults((res) => {
+      setSearchResult(res);
+    });
+
+    // Write-only OSC 52 clipboard support (never expose clipboard read to PTY apps)
+    const osc52Disp = term.parser.registerOscHandler(52, (data) => {
+      const sep = data.indexOf(";");
+      if (sep === -1) return false;
+      const payload = data.slice(sep + 1);
+      if (!payload || payload === "?") return true;
+      try {
+        const bin = atob(payload);
+        const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+        const text = new TextDecoder().decode(bytes);
+        void navigator.clipboard?.writeText(text).catch(() => {});
+      } catch {
+        // ignore invalid base64 payloads
+      }
+      return true;
+    });
+
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== "keydown") return true;
+      const lower = ev.key.toLowerCase();
+      if (
+        (ev.metaKey && !ev.ctrlKey && lower === "f") ||
+        (ev.ctrlKey && ev.shiftKey && lower === "f")
+      ) {
+        ev.preventDefault();
+        openSearch();
+        return false;
+      }
+      // Shift+Enter -> ESC+CR multiline newline for Claude Code / Codex / Agy / readline
+      if (ev.key === "Enter" && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        ev.preventDefault();
+        if (!isStopped) {
+          harborWs.sendPtyInput(session.id, "\x1b\r");
+        }
+        return false;
+      }
+      // Ctrl+Shift+C copy terminal selection
+      if (ev.ctrlKey && ev.shiftKey && lower === "c" && term.hasSelection()) {
+        ev.preventDefault();
+        void navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        return false;
+      }
+      // Ctrl+Shift+V paste clipboard with bracketed paste markers
+      if (ev.ctrlKey && ev.shiftKey && lower === "v") {
+        ev.preventDefault();
+        if (!isStopped) {
+          void navigator.clipboard
+            ?.readText()
+            .then((txt) => {
+              if (txt) {
+                harborWs.sendPtyInput(session.id, `\x1b[200~${txt}\x1b[201~`);
+              }
+            })
+            .catch(() => {});
+        }
+        return false;
+      }
+      // Let Harbor global shortcuts reach window handler without leaking bytes to PTY
+      if (
+        ((ev.metaKey || ev.ctrlKey) &&
+          !ev.altKey &&
+          !ev.shiftKey &&
+          (lower === "k" ||
+            lower === "e" ||
+            lower === "b" ||
+            lower === "j" ||
+            lower === "p" ||
+            lower === ",")) ||
+        ((ev.metaKey || ev.ctrlKey) &&
+          ev.shiftKey &&
+          (lower === "m" || lower === "a" || lower === "p")) ||
+        (ev.altKey && !ev.ctrlKey && !ev.metaKey && lower === "a")
+      ) {
+        return false;
+      }
+      return true;
+    });
 
     const termWin = window as Window & {
       __HARBOR_TERM_READERS__?: Map<string, () => string>;
@@ -162,6 +492,20 @@ export function TerminalPane({
       harborWs.sendPtyInput(session.id, input);
     });
 
+    const keyDisposable = term.onKey(() => {
+      onUserInputRef.current?.();
+    });
+
+    const selectionDisposable = term.onSelectionChange(() => {
+      if (!appearanceRef.current.copyOnSelect) return;
+      if (term.hasSelection()) {
+        const text = term.getSelection();
+        if (text) {
+          void navigator.clipboard?.writeText(text).catch(() => {});
+        }
+      }
+    });
+
     const ro = new ResizeObserver(() => {
       if (!visibleRef.current) return;
       if (resizeTimerRef.current !== null) {
@@ -179,18 +523,42 @@ export function TerminalPane({
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
       }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
       readers.delete(session.id);
       releaseWebgl(session.id);
       ro.disconnect();
       unsubRef.current?.();
       unsubRef.current = null;
+      selectionDisposable.dispose();
       dataDisposable.dispose();
+      keyDisposable.dispose();
+      searchResultsDisp.dispose();
+      osc52Disp.dispose();
+      fileLinkProviderDisp.dispose();
+      setLinkHint(null);
+      searchRef.current = null;
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
       lastSentSizeRef.current = null;
     };
-  }, [session.id, isStopped, fitAndResize]);
+  }, [session.id, isStopped, fitAndResize, openSearch]);
+
+  useEffect(() => {
+    if (!searchTriggerSeq || searchTriggerSeq === lastSearchTriggerRef.current) return;
+    lastSearchTriggerRef.current = searchTriggerSeq;
+    if (visible && focused) {
+      openSearch();
+    }
+  }, [searchTriggerSeq, visible, focused, openSearch]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    runSearch("next", true);
+  }, [searchOpen, searchQuery, searchCaseSensitive, searchRegex, runSearch]);
 
   // Fit BEFORE subscribing on first visibility so alt-screen TUIs (codex/claude) replay & SIGWINCH cleanly
   useEffect(() => {
@@ -200,7 +568,11 @@ export function TerminalPane({
     }
 
     if (termRef.current) {
-      acquireWebgl(session.id, termRef.current, appearanceRef.current.terminalRenderer);
+      acquireWebgl(
+        session.id,
+        termRef.current,
+        appearanceRef.current.terminalLigatures ? "dom" : appearanceRef.current.terminalRenderer,
+      );
     }
 
     const attachAndFocus = () => {
@@ -226,15 +598,23 @@ export function TerminalPane({
     };
   }, [visible, focused, session.id, fitAndResize, ensureSubscribed]);
 
-  // Live-update font / size / lineHeight / renderer without dropping PTY scrollback
+  // Live-update typography, cursor, theme & renderer without dropping PTY scrollback
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
     term.options.fontFamily = appearance.terminalFontFamily;
     term.options.fontSize = appearance.terminalFontSize;
     term.options.lineHeight = appearance.terminalLineHeight;
+    term.options.letterSpacing = appearance.terminalLetterSpacing;
+    term.options.cursorStyle = appearance.terminalCursorStyle;
+    term.options.cursorBlink = appearance.terminalCursorBlink;
+    term.options.theme = resolveEffectiveTerminalXtermTheme(appearance);
     if (visibleRef.current) {
-      acquireWebgl(session.id, term, appearance.terminalRenderer);
+      acquireWebgl(
+        session.id,
+        term,
+        appearance.terminalLigatures ? "dom" : appearance.terminalRenderer,
+      );
       fitAndResize(true, false);
     }
   }, [
@@ -242,9 +622,120 @@ export function TerminalPane({
     appearance.terminalFontFamily,
     appearance.terminalFontSize,
     appearance.terminalLineHeight,
+    appearance.terminalLetterSpacing,
+    appearance.terminalPadding,
+    appearance.terminalLigatures,
+    appearance.terminalCursorStyle,
+    appearance.terminalCursorBlink,
     appearance.terminalRenderer,
+    appearance.terminalTheme,
+    appearance.terminalCustomBg,
+    appearance.terminalCustomCursor,
     fitAndResize,
   ]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu]);
+
+  const handlePasteCapture = async (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (isStopped) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const hasPlainText = Array.from(items).some(
+      (item) => item.kind === "string" && item.type === "text/plain",
+    );
+    const imgItem = Array.from(items).find(
+      (item) => item.kind === "file" && item.type.startsWith("image/"),
+    );
+    if (!imgItem || hasPlainText || session.node.kind === "ssh") return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      const saved = await harborApi.pasteSessionImage(session.id, file);
+      harborWs.sendPtyInput(session.id, `${shellQuotePath(saved.path)} `);
+      showTempToast(`Injected screenshot: ${saved.path}`);
+    } catch (err) {
+      showTempToast(err instanceof Error ? err.message : "Failed to paste screenshot");
+    }
+  };
+
+  const handleDropFiles = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(false);
+    if (isStopped) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    const injected: string[] = [];
+    for (const file of files) {
+      const localPath = getDroppedFilePath(file);
+      if (localPath) {
+        injected.push(shellQuotePath(localPath));
+      } else if (file.type.startsWith("image/") && session.node.kind !== "ssh") {
+        try {
+          const saved = await harborApi.pasteSessionImage(session.id, file);
+          injected.push(shellQuotePath(saved.path));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (injected.length > 0) {
+      harborWs.sendPtyInput(session.id, `${injected.join(" ")} `);
+      showTempToast(`Injected ${injected.length} dropped path(s)`);
+    }
+  };
+
+  const handleExportLog = () => {
+    const term = termRef.current;
+    if (!term) return;
+    const buf = term.buffer.active;
+    const lines: string[] = [];
+    for (let i = 0; i < buf.length; i++) {
+      const line = buf.getLine(i);
+      if (line) lines.push(line.translateToString(true));
+    }
+    const trimmed = lines.join("\n").replace(/\n+$/, "\n");
+    const blob = new Blob([trimmed], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const safeName = session.title.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-|-$/g, "");
+    a.href = url;
+    a.download = `${safeName || "harbor-session"}.log`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setContextMenu(null);
+    showTempToast(`Exported log (${lines.length} lines)`);
+  };
+
+  const handleContextPaste = async () => {
+    setContextMenu(null);
+    if (isStopped) return;
+    try {
+      const txt = await navigator.clipboard?.readText();
+      if (txt) {
+        harborWs.sendPtyInput(session.id, `\x1b[200~${txt}\x1b[201~`);
+        termRef.current?.focus();
+      }
+    } catch {
+      // ignore clipboard permission errors
+    }
+  };
 
   return (
     <div
@@ -253,11 +744,25 @@ export function TerminalPane({
       data-session-id={session.id}
       data-session-state={session.state}
       onMouseDown={onFocus}
+      onPasteCapture={(e) => void handlePasteCapture(e)}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types.includes("Files")) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          setDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDragOver(false);
+        }
+      }}
+      onDrop={(e) => void handleDropFiles(e)}
     >
       {Boolean(splitRole) && (
         <div className="terminal-pane-meta">
           <span className="terminal-pane-meta-left">
-            <span className={`dot ${sessionDotClass(session.state)}`} />
+            <SessionStateGlyph state={session.state} exitCode={session.exit_code} />
             <span className="terminal-pane-title">{session.title}</span>
             {session.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
             {session.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
@@ -288,14 +793,204 @@ export function TerminalPane({
         </div>
       )}
 
-      <div ref={containerRef} className="xterm-host" />
+      <div
+        ref={containerRef}
+        className={`xterm-host ${appearance.terminalLigatures ? "xterm-ligatures" : ""}`}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onFocus();
+          const menuW = 190;
+          const menuH = 220;
+          const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
+          const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
+          setContextMenu({ x, y });
+        }}
+      />
+
+      {dragOver && (
+        <div className="term-drop-overlay">
+          <div>Drop files to insert path into terminal</div>
+        </div>
+      )}
+
+      {contextMenu && (
+        <div
+          className="term-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          role="menu"
+          aria-label="Terminal Context Menu"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="term-ctx-item"
+            disabled={!termRef.current?.hasSelection()}
+            onClick={() => {
+              const sel = termRef.current?.getSelection();
+              if (sel) void navigator.clipboard?.writeText(sel).catch(() => {});
+              setContextMenu(null);
+            }}
+          >
+            Copy
+            <span className="kbd">Ctrl+Shift+C</span>
+          </button>
+          <button
+            type="button"
+            className="term-ctx-item"
+            disabled={isStopped}
+            onClick={() => void handleContextPaste()}
+          >
+            Paste
+            <span className="kbd">Ctrl+Shift+V</span>
+          </button>
+          <button
+            type="button"
+            className="term-ctx-item"
+            onClick={() => {
+              termRef.current?.clear();
+              setContextMenu(null);
+            }}
+          >
+            Clear Buffer
+          </button>
+          <button
+            type="button"
+            className="term-ctx-item"
+            onClick={() => {
+              setContextMenu(null);
+              openSearch();
+            }}
+          >
+            Find in Terminal
+            <span className="kbd">Ctrl+Shift+F</span>
+          </button>
+          {onSplitWithDirection && (
+            <>
+              <div className="term-ctx-sep" />
+              <button
+                type="button"
+                className="term-ctx-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onSplitWithDirection("horizontal");
+                }}
+              >
+                Split Right (Horizontal)
+              </button>
+              <button
+                type="button"
+                className="term-ctx-item"
+                onClick={() => {
+                  setContextMenu(null);
+                  onSplitWithDirection("vertical");
+                }}
+              >
+                Split Down (Vertical)
+              </button>
+            </>
+          )}
+          <div className="term-ctx-sep" />
+          <button type="button" className="term-ctx-item" onClick={handleExportLog}>
+            Export Session Log (.log)
+          </button>
+        </div>
+      )}
+
+      {linkHint && <div className="term-link-hint">{linkHint}</div>}
+
+      {searchOpen && (
+        <div
+          className="term-search-bar"
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <input
+            ref={searchInputRef}
+            className="term-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                closeSearch();
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                runSearch(e.shiftKey ? "prev" : "next", false);
+              }
+            }}
+            placeholder="Find in terminal…"
+            aria-label="Find in terminal"
+          />
+          {searchQuery.length > 0 && (
+            <span className="term-search-count">
+              {searchResult && searchResult.resultCount > 0
+                ? `${searchResult.resultIndex + 1}/${searchResult.resultCount}`
+                : "0/0"}
+            </span>
+          )}
+          <button
+            type="button"
+            className={`icon-btn ${searchCaseSensitive ? "active" : ""}`}
+            style={{ padding: "2px 5px", fontSize: 11, fontFamily: "var(--font-mono)" }}
+            onClick={() => setSearchCaseSensitive((v) => !v)}
+            aria-label="Match case"
+            title="Match Case"
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            className={`icon-btn ${searchRegex ? "active" : ""}`}
+            style={{ padding: "2px 5px", fontSize: 11, fontFamily: "var(--font-mono)" }}
+            onClick={() => setSearchRegex((v) => !v)}
+            aria-label="Use regular expression"
+            title="Regular Expression"
+          >
+            .*
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ padding: 2 }}
+            onClick={() => runSearch("prev", false)}
+            aria-label="Previous match"
+            title="Previous Match (Shift+Enter)"
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ padding: 2 }}
+            onClick={() => runSearch("next", false)}
+            aria-label="Next match"
+            title="Next Match (Enter)"
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ padding: 2 }}
+            onClick={closeSearch}
+            aria-label="Close terminal search"
+            title="Close (Escape)"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       {(session.state === "exited" || session.state === "stopped") && (
         <div className="exited-banner">
           <span>
             {session.state === "stopped"
-              ? "Session stopped"
-              : `Process exited${session.exit_code !== null ? ` (code ${session.exit_code})` : ""}.`}
+              ? session.node.kind === "ssh"
+                ? "SSH session disconnected"
+                : "Session stopped"
+              : session.node.kind === "ssh"
+                ? `SSH disconnected${session.exit_code !== null ? ` (code ${session.exit_code}${session.exit_code === 255 ? " — check host/key/network" : ""})` : ""}.`
+                : `Process exited${session.exit_code !== null ? ` (code ${session.exit_code})` : ""}.`}
           </span>
           <div style={{ display: "flex", gap: 6 }}>
             <button
@@ -304,7 +999,7 @@ export function TerminalPane({
               onClick={() => onRestart(session, false)}
             >
               <RotateCcw size={12} />
-              Restart
+              {session.node.kind === "ssh" ? "Reconnect SSH" : "Restart"}
             </button>
             {canResume && (
               <button

@@ -3,16 +3,34 @@ import type {
   ApiError,
   CreateSessionRequest,
   FsListResponse,
+  FsPasteImageResponse,
+  FsQuickOpenResponse,
   FsReadResponse,
+  FsSearchResponse,
+  FsWriteRequest,
+  FsWriteResponse,
+  GitActionResponse,
+  GitBranchesResponse,
+  GitCheckoutRequest,
+  GitCommitRequest,
   GitDiffResponse,
+  GitDiscardRequest,
+  GitFileLineChangesResponse,
+  GitLogResponse,
+  GitStageRequest,
+  GitStructuredDiffResponse,
+  GitSyncRequest,
   HealthResponse,
   PasteSessionRequest,
   PortForwardStatus,
   Project,
   ProjectGitStatusResponse,
   RegisterProjectRequest,
+  SaveSshHostRequest,
   SessionSummary,
   SshHostEntry,
+  UpdateProjectRequest,
+  UpdateSessionRequest,
   WsClientEvent,
   WsServerEvent,
 } from "../generated";
@@ -43,6 +61,15 @@ interface HarborDesktopBridge {
     getFactor: () => number;
     setFactor: (factor: number) => void;
   };
+  dialog?: {
+    pickDirectory: (defaultPath?: string) => Promise<string | null>;
+  };
+  shell?: {
+    openPath: (targetPath: string) => Promise<string | null>;
+  };
+  files?: {
+    getPathForFile: (file: File) => string;
+  };
 }
 
 function getDesktopBridge(): HarborDesktopBridge | undefined {
@@ -67,6 +94,48 @@ export function applyDesktopZoom(percent: number): boolean {
   if (!zoomApi) return false;
   zoomApi.setFactor(percent / 100);
   return true;
+}
+
+export function canPickDirectory(): boolean {
+  return typeof getDesktopBridge()?.dialog?.pickDirectory === "function";
+}
+
+export async function pickDesktopDirectory(defaultPath?: string): Promise<string | null> {
+  const fn = getDesktopBridge()?.dialog?.pickDirectory;
+  if (!fn) return null;
+  try {
+    return await fn(defaultPath);
+  } catch {
+    return null;
+  }
+}
+
+export function canOpenLocalPath(): boolean {
+  return typeof getDesktopBridge()?.shell?.openPath === "function";
+}
+
+export async function openDesktopPath(targetPath: string): Promise<string | null> {
+  const fn = getDesktopBridge()?.shell?.openPath;
+  if (!fn) return "Desktop shell bridge unavailable";
+  try {
+    return await fn(targetPath);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+export function getDroppedFilePath(file: File): string | null {
+  const fn = getDesktopBridge()?.files?.getPathForFile;
+  if (typeof fn === "function") {
+    try {
+      const p = fn(file);
+      if (p && p.trim().length > 0) return p;
+    } catch {
+      // fall through
+    }
+  }
+  const legacy = (file as File & { path?: string }).path;
+  return typeof legacy === "string" && legacy.trim().length > 0 ? legacy : null;
 }
 
 export function sendDesktopNotification(payload: DesktopNotificationPayload): void {
@@ -140,7 +209,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-JSON errors
     }
-    throw new Error(message);
+    const errObj = new Error(message) as Error & { status?: number };
+    errObj.status = res.status;
+    throw errObj;
   }
 
   if (res.status === 204) {
@@ -340,12 +411,30 @@ export const harborApi = {
       body: JSON.stringify(payload),
     }),
 
+  updateProject: (id: string, payload: Partial<UpdateProjectRequest>) =>
+    requestJson<Project>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  reorderProjects: (projectIds: string[]) =>
+    requestJson<void>("/api/projects/reorder", {
+      method: "POST",
+      body: JSON.stringify({ project_ids: projectIds }),
+    }),
+
   deleteProject: (id: string) =>
     requestJson<void>(`/api/projects/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
 
   listSshHosts: () => requestJson<SshHostEntry[]>("/api/ssh/hosts"),
+
+  saveSshHost: (payload: SaveSshHostRequest) =>
+    requestJson<SshHostEntry>("/api/ssh/hosts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   listSessions: (projectId?: string) => {
     const qs = projectId ? `?${new URLSearchParams({ project_id: projectId }).toString()}` : "";
@@ -355,6 +444,12 @@ export const harborApi = {
   createSession: (payload: CreateSessionRequest) =>
     requestJson<SessionSummary>("/api/sessions", {
       method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateSession: (id: string, payload: Partial<UpdateSessionRequest>) =>
+    requestJson<SessionSummary>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
       body: JSON.stringify(payload),
     }),
 
@@ -394,6 +489,65 @@ export const harborApi = {
     );
   },
 
+  quickOpenSessionFiles: (sessionId: string, q = "", limit = 80) => {
+    const params = new URLSearchParams({ q, limit: String(limit) });
+    return requestJson<FsQuickOpenResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/fs/files?${params.toString()}`,
+    );
+  },
+
+  searchSessionText: (
+    sessionId: string,
+    q: string,
+    opts?: { caseSensitive?: boolean; regex?: boolean; limit?: number },
+  ) => {
+    const params = new URLSearchParams({
+      q,
+      case_sensitive: String(Boolean(opts?.caseSensitive)),
+      regex: String(Boolean(opts?.regex)),
+      limit: String(opts?.limit ?? 100),
+    });
+    return requestJson<FsSearchResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/fs/search?${params.toString()}`,
+    );
+  },
+
+  writeSessionFile: (sessionId: string, payload: FsWriteRequest) =>
+    requestJson<FsWriteResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/fs/write`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  sessionRawFileUrl: (sessionId: string, relPath: string) => {
+    const params = new URLSearchParams({ path: relPath });
+    return `${DAEMON_BASE}/api/sessions/${encodeURIComponent(sessionId)}/fs/raw?${params.toString()}`;
+  },
+
+  pasteSessionImage: async (sessionId: string, blob: Blob): Promise<FsPasteImageResponse> => {
+    const res = await fetch(
+      `${DAEMON_BASE}/api/sessions/${encodeURIComponent(sessionId)}/fs/paste-image`,
+      {
+        method: "POST",
+        headers: { "Content-Type": blob.type || "image/png" },
+        body: blob,
+      },
+    );
+    if (!res.ok) {
+      let message = `Request failed (${res.status})`;
+      try {
+        const err = (await res.json()) as ApiError;
+        if (err?.message) message = err.message;
+      } catch {
+        // ignore
+      }
+      throw new Error(message);
+    }
+    return (await res.json()) as FsPasteImageResponse;
+  },
+
   getSessionGitStatus: (sessionId: string) =>
     requestJson<ProjectGitStatusResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/git/status`,
@@ -406,6 +560,86 @@ export const harborApi = {
       `/api/sessions/${encodeURIComponent(sessionId)}/git/diff?${params.toString()}`,
     );
   },
+
+  getSessionGitStructuredDiff: (
+    sessionId: string,
+    repo: string,
+    opts?: { file?: string; staged?: boolean; commit?: string },
+  ) => {
+    const params = new URLSearchParams({
+      repo,
+      staged: String(Boolean(opts?.staged)),
+    });
+    if (opts?.file) params.set("file", opts.file);
+    if (opts?.commit) params.set("commit", opts.commit);
+    return requestJson<GitStructuredDiffResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/structured-diff?${params.toString()}`,
+    );
+  },
+
+  getSessionFileLineChanges: (sessionId: string, relPath: string) => {
+    const params = new URLSearchParams({ path: relPath });
+    return requestJson<GitFileLineChangesResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/file-changes?${params.toString()}`,
+    );
+  },
+
+  getSessionGitLog: (sessionId: string, repo: string, limit = 12) => {
+    const params = new URLSearchParams({ repo, limit: String(limit) });
+    return requestJson<GitLogResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/log?${params.toString()}`,
+    );
+  },
+
+  getSessionGitCommitDiff: (sessionId: string, repo: string, commit: string) => {
+    const params = new URLSearchParams({ repo, commit });
+    return requestJson<GitDiffResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/commit-diff?${params.toString()}`,
+    );
+  },
+
+  getSessionGitBranches: (sessionId: string, repo: string) => {
+    const params = new URLSearchParams({ repo });
+    return requestJson<GitBranchesResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/branches?${params.toString()}`,
+    );
+  },
+
+  stageSessionGit: (sessionId: string, payload: GitStageRequest) =>
+    requestJson<GitActionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/stage`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  unstageSessionGit: (sessionId: string, payload: GitStageRequest) =>
+    requestJson<GitActionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/unstage`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  discardSessionGit: (sessionId: string, payload: GitDiscardRequest) =>
+    requestJson<GitActionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/discard`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  commitSessionGit: (sessionId: string, payload: GitCommitRequest) =>
+    requestJson<GitActionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/commit`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  checkoutSessionGit: (sessionId: string, payload: GitCheckoutRequest) =>
+    requestJson<GitActionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/checkout`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  syncSessionGit: (sessionId: string, payload: GitSyncRequest) =>
+    requestJson<GitActionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/git/sync`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
 
   listSessionForwards: (sessionId: string) =>
     requestJson<PortForwardStatus[]>(

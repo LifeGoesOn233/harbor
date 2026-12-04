@@ -1,5 +1,5 @@
 import {
-  Columns2,
+  FileSearch,
   FolderTree,
   GitBranch,
   Minus,
@@ -11,28 +11,34 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  canPickDirectory,
   getDesktopPlatform,
   getDesktopRuntime,
   getDesktopWindowControls,
   harborApi,
   harborWs,
   onDesktopNotificationClick,
+  pickDesktopDirectory,
   sendDesktopNotification,
 } from "./api/client";
-import { AgentStage } from "./components/AgentStage";
 import { CommandPalette } from "./components/CommandPalette";
 import { LeftSidebar } from "./components/LeftSidebar";
-import { PreviewStage, type PreviewTarget } from "./components/PreviewStage";
+import type { PreviewTarget } from "./components/PreviewStage";
+import { QuickOpenModal, type QuickOpenMode } from "./components/QuickOpenModal";
 import { RightSidebar } from "./components/RightSidebar";
 import { SettingsModal } from "./components/SettingsModal";
+import { SshTargetPicker } from "./components/SshTargetPicker";
+import { StatusRunPopover } from "./components/StatusRunPopover";
+import { WorkbenchStage } from "./components/WorkbenchStage";
 import type {
   AgentPreset,
   CommandSpec,
   HealthResponse,
   NodeRef,
   Project,
+  SaveSshHostRequest,
   SessionLocation,
   SessionSummary,
   SshHostEntry,
@@ -45,20 +51,48 @@ import {
   shortFontLabel,
   type AppearanceSettings,
 } from "./utils/appearance";
-
-interface ProjectViewState {
-  activeSessionId: string | null;
-  secondarySessionId: string | null;
-  focusedSessionId: string | null;
-  splitMode: boolean;
-}
-
-const EMPTY_PROJECT_VIEW: ProjectViewState = {
-  activeSessionId: null,
-  secondarySessionId: null,
-  focusedSessionId: null,
-  splitMode: false,
-};
+import {
+  descriptorsEqual,
+  EMPTY_PREVIEW_VIEW,
+  EMPTY_SESSION_PREVIEW,
+  loadPersistedPreviews,
+  MAX_PREVIEW_TABS,
+  type PreviewAnnotation,
+  type PreviewDescriptor,
+  previewDescriptorKey,
+  type PreviewTabState,
+  previewTargetsEqual,
+  savePersistedPreviews,
+  type SessionPreviewState,
+} from "./utils/previewState";
+import {
+  activeTabInPane,
+  closeAllPreviewTabs,
+  closeOtherTabsInPane,
+  closeTabInLayout,
+  createEmptyLayout,
+  findPane,
+  focusOrOpenTerminalTab,
+  focusPaneAndTab,
+  listPanes,
+  loadPersistedWorkbenchLayouts,
+  moveTab,
+  openPreviewTabOptionA,
+  openTabAtZone,
+  pinTabInLayout,
+  pinTerminalTabBySession,
+  type DropZone,
+  type ProjectWorkbenchLayout,
+  previewTabId,
+  reconcileLayoutWithSessions,
+  savePersistedWorkbenchLayouts,
+  type SplitDirection,
+  splitPaneWithTab,
+  terminalTabId,
+  updateSplitRatio,
+  type WorkbenchDragPayload,
+  type WorkbenchTab,
+} from "./utils/workbenchLayout";
 
 type ProjectInitMode = "empty" | "local" | "ssh" | "remote_daemon";
 type SessionNodeMode = "local" | "ssh" | "remote_daemon";
@@ -73,17 +107,6 @@ function buildNodeRef(mode: SessionNodeMode, sshHost: string, endpoint: string):
   return { kind: "local" };
 }
 
-function sessionTargetSignature(s: SessionSummary | null): string | null {
-  if (!s) return null;
-  const host =
-    s.node.kind === "ssh"
-      ? `ssh:${s.node.ssh_host}`
-      : s.node.kind === "remote_daemon"
-        ? `node:${s.node.endpoint}`
-        : "local";
-  return `${host}::${s.root_path}`;
-}
-
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
@@ -93,43 +116,84 @@ export function App() {
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
 
-  // Four-pane visibility & widths
+  // Three-pane visibility & widths (left, unified workbench center, right)
   const [showLeft, setShowLeft] = useState(true);
-  const [showPreview, setShowPreview] = useState(false);
   const [showRight, setShowRight] = useState(true);
   const [leftWidth, setLeftWidth] = useState(255);
-  const [previewWidth, setPreviewWidth] = useState(480);
   const [rightWidth, setRightWidth] = useState(280);
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
 
   const leftWrapRef = useRef<HTMLDivElement | null>(null);
-  const previewWrapRef = useRef<HTMLDivElement | null>(null);
   const rightWrapRef = useRef<HTMLDivElement | null>(null);
 
-  // Per-project TUI session view memory (active tab, split mode, focused target)
-  const [projectViews, setProjectViews] = useState<Record<string, ProjectViewState>>({});
+  // Per-project unified workbench split/tab layouts (decoupled from sidebar session list)
+  const [workbenchLayouts, setWorkbenchLayouts] = useState<
+    Record<string, ProjectWorkbenchLayout>
+  >(() => loadPersistedWorkbenchLayouts());
+  const workbenchLayoutsRef = useRef(workbenchLayouts);
+  workbenchLayoutsRef.current = workbenchLayouts;
+  const layoutPersistTimerRef = useRef<number | null>(null);
+  const lastClosedPreviewRef = useRef<{
+    projectId: string;
+    sessionId: string;
+    descriptor: PreviewDescriptor;
+  } | null>(null);
+  const [dragPayload, setDragPayload] = useState<WorkbenchDragPayload | null>(null);
+
   const [spawnError, setSpawnError] = useState<string | null>(null);
   const [forwardsRevision, setForwardsRevision] = useState(0);
   const effectivePasteRef = useRef<string | null>(null);
 
-  // Preview state (code file OR multi-repo Git diff)
-  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const lastPreviewSignatureRef = useRef<string | null>(null);
+  // Per-session preview state (file/diff target, open state, scrollTop, selection)
+  const [sessionPreviews, setSessionPreviews] = useState<Record<string, SessionPreviewState>>(() =>
+    loadPersistedPreviews(),
+  );
+  const sessionPreviewsRef = useRef(sessionPreviews);
+  sessionPreviewsRef.current = sessionPreviews;
+  const previewScrollRef = useRef<Record<string, number>>((() => {
+    const initial: Record<string, number> = {};
+    for (const [sid, st] of Object.entries(sessionPreviews)) {
+      initial[sid] = st.view.scrollTop;
+      const activeKey = st.activeTabKey ?? previewDescriptorKey(st.descriptor);
+      if (activeKey) {
+        initial[`${sid}::${activeKey}`] = st.view.scrollTop;
+      }
+      for (const tab of st.tabs ?? []) {
+        initial[`${sid}::${tab.key}`] = tab.view.scrollTop;
+      }
+    }
+    return initial;
+  })());
+  const previewReqSeqRef = useRef<Record<string, number>>({});
+  const previewPersistTimerRef = useRef<number | null>(null);
+  const [scrollToLineReq, setScrollToLineReq] = useState<{ line: number; seq: number } | null>(
+    null,
+  );
+  const scrollToLineSeqRef = useRef(0);
+  const [annotationsBySession, setAnnotationsBySession] = useState<
+    Record<string, PreviewAnnotation[]>
+  >({});
 
   // Appearance, Fonts, Command Palette & Desktop Window State
   const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearanceSettings());
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [showCmdPalette, setShowCmdPalette] = useState(false);
+  const [showQuickOpen, setShowQuickOpen] = useState(false);
+  const [quickOpenMode, setQuickOpenMode] = useState<QuickOpenMode>("files");
   const [rightRequestedTab, setRightRequestedTab] = useState<{
-    tab: "files" | "git" | "run";
+    tab: "files" | "git" | "todo";
     seq: number;
   } | null>(null);
+  const [showRunPopover, setShowRunPopover] = useState(false);
   const [winMaximized, setWinMaximized] = useState(false);
+  const [stageMaximized, setStageMaximized] = useState(false);
+  const preMaximizePanesRef = useRef({ showLeft: true, showRight: true });
+  const [searchTrigger, setSearchTrigger] = useState<{ sessionId: string; seq: number } | null>(
+    null,
+  );
 
   // Create Project modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -155,14 +219,54 @@ export function App() {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [sessionSubmitting, setSessionSubmitting] = useState(false);
 
-  const updateProjectView = useCallback(
-    (projectId: string, updater: (prev: ProjectViewState) => ProjectViewState) => {
-      setProjectViews((prev) => {
-        const current = prev[projectId] ?? EMPTY_PROJECT_VIEW;
-        return { ...prev, [projectId]: updater(current) };
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+
+  const schedulePersistLayouts = useCallback(() => {
+    if (layoutPersistTimerRef.current !== null) {
+      window.clearTimeout(layoutPersistTimerRef.current);
+      layoutPersistTimerRef.current = null;
+    }
+    savePersistedWorkbenchLayouts(workbenchLayoutsRef.current);
+  }, []);
+
+  useEffect(() => {
+    workbenchLayoutsRef.current = workbenchLayouts;
+    savePersistedWorkbenchLayouts(workbenchLayouts);
+  }, [workbenchLayouts]);
+
+  useEffect(() => {
+    const flushOnUnload = () => {
+      savePersistedPreviews(sessionPreviewsRef.current, previewScrollRef.current);
+      savePersistedWorkbenchLayouts(workbenchLayoutsRef.current);
+    };
+    const clearDrag = () => setDragPayload(null);
+    window.addEventListener("beforeunload", flushOnUnload);
+    window.addEventListener("dragend", clearDrag);
+    window.addEventListener("drop", clearDrag);
+    return () => {
+      window.removeEventListener("beforeunload", flushOnUnload);
+      window.removeEventListener("dragend", clearDrag);
+      window.removeEventListener("drop", clearDrag);
+    };
+  }, []);
+
+  const updateProjectLayout = useCallback(
+    (projectId: string, updater: (prev: ProjectWorkbenchLayout) => ProjectWorkbenchLayout) => {
+      setWorkbenchLayouts((prev) => {
+        const base = prev[projectId] ?? createEmptyLayout();
+        const activeProjSessions = sessionsRef.current.filter(
+          (s) => s.project_id === projectId && !s.archived,
+        );
+        const reconciled = reconcileLayoutWithSessions(base, activeProjSessions);
+        const updated = updater(reconciled);
+        const next = { ...prev, [projectId]: updated };
+        workbenchLayoutsRef.current = next;
+        return next;
       });
+      schedulePersistLayouts();
     },
-    [],
+    [schedulePersistLayouts],
   );
 
   const refreshData = useCallback(async () => {
@@ -182,8 +286,8 @@ export function App() {
       setSshHosts(hosts);
       setSystemFonts(fonts);
       setActiveProjectId((curr) => {
-        if (curr && ps.some((p) => p.id === curr)) return curr;
-        return ps[0]?.id ?? null;
+        if (curr && ps.some((p) => p.id === curr && !p.archived)) return curr;
+        return ps.find((p) => !p.archived)?.id ?? null;
       });
     } catch {
       setHealth(null);
@@ -218,6 +322,10 @@ export function App() {
               : s,
           ),
         );
+      } else if (evt.type === "session_title_changed") {
+        setSessions((prev) =>
+          prev.map((s) => (s.id === evt.session_id ? { ...s, title: evt.title } : s)),
+        );
       } else if (evt.type === "port_forwards_changed") {
         setForwardsRevision((r) => r + 1);
       } else if (evt.type === "session_notification") {
@@ -235,11 +343,9 @@ export function App() {
       if (projectId) {
         setActiveProjectId(projectId);
         if (sessionId) {
-          updateProjectView(projectId, (prev) => ({
-            ...prev,
-            activeSessionId: sessionId,
-            focusedSessionId: sessionId,
-          }));
+          updateProjectLayout(projectId, (prev) =>
+            focusOrOpenTerminalTab(prev, sessionId, { preview: false }),
+          );
         }
       }
     });
@@ -248,7 +354,7 @@ export function App() {
       unsubControl();
       unsubNotifyClick();
     };
-  }, [refreshData, refreshSessions, updateProjectView]);
+  }, [refreshData, refreshSessions, updateProjectLayout]);
 
   useEffect(() => {
     const onWindowResize = () => setViewportWidth(window.innerWidth);
@@ -268,87 +374,460 @@ export function App() {
     return wc.onMaximizedChange(setWinMaximized);
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
-      const key = e.key.toLowerCase();
-      if (key === "b") {
-        e.preventDefault();
-        setShowLeft((v) => !v);
-      } else if (key === "e") {
-        e.preventDefault();
-        setShowPreview((v) => !v);
-      } else if (key === "j") {
-        e.preventDefault();
-        setShowRight((v) => !v);
-      } else if (key === "k") {
-        e.preventDefault();
-        setShowCmdPalette((v) => !v);
-      } else if (key === ",") {
-        e.preventDefault();
-        setShowSettings((v) => !v);
-      } else if (key === "=" || key === "+") {
-        e.preventDefault();
-        setAppearance((prev) =>
-          normalizeAppearance({ ...prev, uiZoom: Math.min(150, prev.uiZoom + 10) }),
-        );
-      } else if (key === "-") {
-        e.preventDefault();
-        setAppearance((prev) =>
-          normalizeAppearance({ ...prev, uiZoom: Math.max(80, prev.uiZoom - 10) }),
-        );
-      } else if (key === "0") {
-        e.preventDefault();
-        setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: 100 }));
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
-  const activeProjectSessions = activeProject
-    ? sessions.filter((s) => s.project_id === activeProject.id)
-    : [];
-  const currentView = activeProject
-    ? (projectViews[activeProject.id] ?? EMPTY_PROJECT_VIEW)
-    : EMPTY_PROJECT_VIEW;
-
-  const activeSessionId = currentView.activeSessionId;
-  const secondarySessionId = currentView.secondarySessionId;
-  const focusedSessionId = currentView.focusedSessionId;
-  const splitMode = currentView.splitMode;
-
-  const focusedSession =
-    (focusedSessionId && activeProjectSessions.find((s) => s.id === focusedSessionId)) ||
-    (activeSessionId && activeProjectSessions.find((s) => s.id === activeSessionId)) ||
-    activeProjectSessions[0] ||
+  const activeProject =
+    projects.find((p) => p.id === activeProjectId && !p.archived) ??
+    projects.find((p) => !p.archived) ??
     null;
 
-  const effectivePasteSessionId =
-    focusedSession && focusedSession.state !== "stopped" && focusedSession.state !== "exited"
-      ? focusedSession.id
+  const activeProjectSessions = useMemo(
+    () =>
+      activeProject
+        ? sessions.filter((s) => s.project_id === activeProject.id && !s.archived)
+        : [],
+    [activeProject, sessions],
+  );
+
+  const currentLayout = useMemo(() => {
+    if (!activeProject) return createEmptyLayout();
+    const base = workbenchLayouts[activeProject.id] ?? createEmptyLayout();
+    return reconcileLayoutWithSessions(base, activeProjectSessions);
+  }, [activeProject, workbenchLayouts, activeProjectSessions]);
+
+  const layoutPanes = useMemo(() => listPanes(currentLayout.root), [currentLayout.root]);
+  const focusedPane =
+    layoutPanes.find((p) => p.id === currentLayout.focusedPaneId) ?? layoutPanes[0] ?? null;
+  const focusedActiveTab = activeTabInPane(focusedPane);
+
+  const focusedTerminalTabSession =
+    focusedActiveTab?.kind === "terminal"
+      ? (activeProjectSessions.find((s) => s.id === focusedActiveTab.sessionId) ?? null)
       : null;
+  const lastFocusedTerminal = currentLayout.lastFocusedSessionId
+    ? (activeProjectSessions.find((s) => s.id === currentLayout.lastFocusedSessionId) ?? null)
+    : null;
+
+  const focusedSession =
+    focusedTerminalTabSession ??
+    (focusedActiveTab?.sessionId
+      ? (activeProjectSessions.find((s) => s.id === focusedActiveTab.sessionId) ?? null)
+      : null) ??
+    lastFocusedTerminal ??
+    activeProjectSessions[0] ??
+    null;
+
+  const pasteTargetSession =
+    (focusedTerminalTabSession &&
+      focusedTerminalTabSession.state !== "stopped" &&
+      focusedTerminalTabSession.state !== "exited"
+      ? focusedTerminalTabSession
+      : null) ??
+    (lastFocusedTerminal &&
+      lastFocusedTerminal.state !== "stopped" &&
+      lastFocusedTerminal.state !== "exited"
+      ? lastFocusedTerminal
+      : null) ??
+    (focusedSession &&
+      focusedSession.state !== "stopped" &&
+      focusedSession.state !== "exited"
+      ? focusedSession
+      : null) ??
+    activeProjectSessions.find((s) => s.state !== "stopped" && s.state !== "exited") ??
+    null;
+
+  const effectivePasteSessionId = pasteTargetSession?.id ?? null;
   effectivePasteRef.current = effectivePasteSessionId;
 
-  // Clear preview if the focused session moved to a different <node, root_path>
-  const currentTargetSig = sessionTargetSignature(focusedSession);
-  useEffect(() => {
-    if (lastPreviewSignatureRef.current !== currentTargetSig) {
-      lastPreviewSignatureRef.current = currentTargetSig;
-      setPreviewTarget(null);
-      setPreviewError(null);
+  const activePreviewFilePath = useMemo(() => {
+    if (focusedActiveTab?.kind === "preview" && focusedActiveTab.descriptor.kind === "file") {
+      return focusedActiveTab.descriptor.relPath;
     }
-  }, [currentTargetSig]);
+    for (const p of layoutPanes) {
+      const act = activeTabInPane(p);
+      if (act?.kind === "preview" && act.descriptor.kind === "file") {
+        return act.descriptor.relPath;
+      }
+    }
+    return null;
+  }, [focusedActiveTab, layoutPanes]);
+
+  const schedulePersistPreviews = useCallback(() => {
+    if (previewPersistTimerRef.current !== null) {
+      window.clearTimeout(previewPersistTimerRef.current);
+    }
+    previewPersistTimerRef.current = window.setTimeout(() => {
+      previewPersistTimerRef.current = null;
+      savePersistedPreviews(sessionPreviewsRef.current, previewScrollRef.current);
+    }, 250);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (previewPersistTimerRef.current !== null) {
+        window.clearTimeout(previewPersistTimerRef.current);
+      }
+      if (layoutPersistTimerRef.current !== null) {
+        window.clearTimeout(layoutPersistTimerRef.current);
+      }
+    };
+  }, []);
+
+  const updateSessionPreview = useCallback(
+    (key: string, updater: (prev: SessionPreviewState) => SessionPreviewState) => {
+      setSessionPreviews((prev) => {
+        const current = prev[key] ?? EMPTY_SESSION_PREVIEW;
+        const nextEntry = updater(current);
+        const next = { ...prev, [key]: nextEntry };
+        sessionPreviewsRef.current = next;
+        return next;
+      });
+      schedulePersistPreviews();
+    },
+    [schedulePersistPreviews],
+  );
+
+  const loadPreviewForSession = useCallback(
+    async (
+      sessionId: string,
+      descriptor: PreviewDescriptor,
+      opts?: { open?: boolean; silent?: boolean; resetView?: boolean },
+    ) => {
+      const reqSeq = (previewReqSeqRef.current[sessionId] ?? 0) + 1;
+      previewReqSeqRef.current[sessionId] = reqSeq;
+      const tabKey = previewDescriptorKey(descriptor);
+
+      if (opts?.resetView) {
+        previewScrollRef.current[sessionId] = 0;
+        if (tabKey) {
+          previewScrollRef.current[`${sessionId}::${tabKey}`] = 0;
+        }
+      }
+
+      if (opts?.open || opts?.resetView || !opts?.silent) {
+        updateSessionPreview(sessionId, (prev) => {
+          const prevTabs = prev.tabs ?? [];
+          const existingTab = tabKey ? prevTabs.find((t) => t.key === tabKey) : undefined;
+          const matchesTop = descriptorsEqual(prev.descriptor, descriptor);
+          const nextView = opts?.resetView
+            ? { ...EMPTY_PREVIEW_VIEW }
+            : (existingTab?.view ?? (matchesTop ? prev.view : { ...EMPTY_PREVIEW_VIEW }));
+          const nextTarget =
+            existingTab?.target ?? (matchesTop ? prev.target : null);
+          const nextLoading = opts?.silent
+            ? (existingTab?.loading ?? (matchesTop ? prev.loading : false))
+            : !nextTarget || !opts?.silent;
+          const nextError = opts?.silent
+            ? (existingTab?.error ?? (matchesTop ? prev.error : null))
+            : null;
+          const nextTab: PreviewTabState | null = tabKey
+            ? {
+                key: tabKey,
+                descriptor,
+                target: nextTarget,
+                loading: opts?.silent ? (existingTab?.loading ?? false) : !nextTarget,
+                error: nextError,
+                view: nextView,
+              }
+            : null;
+          const mergedTabs = nextTab
+            ? existingTab
+              ? prevTabs.map((t) => (t.key === tabKey ? nextTab : t))
+              : [...prevTabs, nextTab].slice(-MAX_PREVIEW_TABS)
+            : prevTabs;
+          return {
+            ...prev,
+            open: opts?.open ? true : prev.open,
+            descriptor,
+            target: nextTarget,
+            loading: nextTarget ? Boolean(!opts?.silent && !existingTab) : nextLoading,
+            error: nextError,
+            view: nextView,
+            tabs: mergedTabs,
+            activeTabKey: tabKey,
+          };
+        });
+      }
+
+      try {
+        let nextTarget: PreviewTarget;
+        if (descriptor.kind === "file") {
+          nextTarget = {
+            kind: "file",
+            data: await harborApi.readSessionFile(sessionId, descriptor.relPath),
+          };
+        } else {
+          try {
+            const structured = await harborApi.getSessionGitStructuredDiff(
+              sessionId,
+              descriptor.repoRelPath,
+              {
+                file: descriptor.filePath,
+                staged: descriptor.staged,
+                commit: descriptor.commit,
+              },
+            );
+            nextTarget = {
+              kind: "diff",
+              data: {
+                repo_rel_path: descriptor.repoRelPath,
+                file_path: descriptor.filePath ?? null,
+                staged: descriptor.staged,
+                commit: descriptor.commit ?? null,
+                diff: "",
+              },
+              structured,
+            };
+          } catch {
+            nextTarget = descriptor.commit
+              ? {
+                  kind: "diff",
+                  data: await harborApi.getSessionGitCommitDiff(
+                    sessionId,
+                    descriptor.repoRelPath,
+                    descriptor.commit,
+                  ),
+                }
+              : {
+                  kind: "diff",
+                  data: await harborApi.getSessionGitDiff(
+                    sessionId,
+                    descriptor.repoRelPath,
+                    descriptor.filePath,
+                    descriptor.staged,
+                  ),
+                };
+          }
+        }
+
+        if (previewReqSeqRef.current[sessionId] !== reqSeq) return;
+
+        updateSessionPreview(sessionId, (prev) => {
+          const prevTabs = prev.tabs ?? [];
+          const isCurrent =
+            (tabKey && prev.activeTabKey === tabKey) ||
+            descriptorsEqual(prev.descriptor, descriptor);
+          const updatedTabs = tabKey
+            ? prevTabs.some((t) => t.key === tabKey)
+              ? prevTabs.map((t) => {
+                  if (t.key !== tabKey) return t;
+                  if (opts?.silent && previewTargetsEqual(t.target, nextTarget)) {
+                    return { ...t, loading: false, error: null };
+                  }
+                  return { ...t, target: nextTarget, loading: false, error: null };
+                })
+              : [
+                  ...prevTabs,
+                  {
+                    key: tabKey,
+                    descriptor,
+                    target: nextTarget,
+                    loading: false,
+                    error: null,
+                    view: isCurrent ? prev.view : { ...EMPTY_PREVIEW_VIEW },
+                  },
+                ].slice(-MAX_PREVIEW_TABS)
+            : prevTabs;
+
+          if (!isCurrent) {
+            return { ...prev, tabs: updatedTabs };
+          }
+          if (opts?.silent && previewTargetsEqual(prev.target, nextTarget)) {
+            return {
+              ...prev,
+              open: opts.open ? true : prev.open,
+              descriptor,
+              loading: false,
+              error: null,
+              tabs: updatedTabs,
+              activeTabKey: tabKey ?? prev.activeTabKey,
+            };
+          }
+          return {
+            ...prev,
+            open: opts?.open ? true : prev.open,
+            target: nextTarget,
+            descriptor,
+            loading: false,
+            error: null,
+            tabs: updatedTabs,
+            activeTabKey: tabKey ?? prev.activeTabKey,
+          };
+        });
+      } catch (err) {
+        if (previewReqSeqRef.current[sessionId] !== reqSeq) return;
+        const message = err instanceof Error ? err.message : String(err);
+        updateSessionPreview(sessionId, (prev) => {
+          const prevTabs = prev.tabs ?? [];
+          const existingTab = tabKey ? prevTabs.find((t) => t.key === tabKey) : undefined;
+          const isCurrent =
+            (tabKey && prev.activeTabKey === tabKey) ||
+            descriptorsEqual(prev.descriptor, descriptor);
+          if (opts?.silent && (existingTab?.target || prev.target)) {
+            return prev;
+          }
+          const updatedTabs = tabKey
+            ? prevTabs.map((t) =>
+                t.key === tabKey ? { ...t, target: null, loading: false, error: message } : t,
+              )
+            : prevTabs;
+          if (!isCurrent) {
+            return { ...prev, tabs: updatedTabs };
+          }
+          return {
+            ...prev,
+            open: opts?.open ? true : prev.open,
+            target: null,
+            loading: false,
+            error: message,
+            tabs: updatedTabs,
+          };
+        });
+      }
+    },
+    [updateSessionPreview],
+  );
+
+  const handlePreviewFileSaved = useCallback(
+    (sessionId: string, relPath: string, nextContent: string, newSize: number) => {
+      const tabKey = previewDescriptorKey({ kind: "file", relPath });
+      const nextTarget: PreviewTarget = {
+        kind: "file",
+        data: {
+          rel_path: relPath,
+          size: newSize,
+          is_binary: false,
+          truncated: false,
+          content: nextContent,
+        },
+      };
+      updateSessionPreview(sessionId, (prev) => {
+        const prevTabs = prev.tabs ?? [];
+        const nextTabs = prevTabs.map((t) =>
+          t.key === tabKey ? { ...t, target: nextTarget, error: null } : t,
+        );
+        const matchesTop =
+          prev.descriptor?.kind === "file" && prev.descriptor.relPath === relPath;
+        return {
+          ...prev,
+          target: matchesTop ? nextTarget : prev.target,
+          tabs: nextTabs,
+        };
+      });
+    },
+    [updateSessionPreview],
+  );
+
+  useEffect(() => {
+    for (const pane of layoutPanes) {
+      const act = activeTabInPane(pane);
+      if (act?.kind !== "preview") continue;
+      const entry = sessionPreviewsRef.current[act.sessionId];
+      const tabState = entry?.tabs?.find((t) => t.key === act.previewKey);
+      if (!tabState?.target && !tabState?.loading && !tabState?.error) {
+        void loadPreviewForSession(act.sessionId, act.descriptor, {
+          open: true,
+          silent: false,
+          resetView: false,
+        });
+      }
+    }
+  }, [layoutPanes, loadPreviewForSession]);
 
   const handleSelectProject = (id: string) => {
     setActiveProjectId(id);
     setSpawnError(null);
   };
 
+  const handleTogglePinProject = async (project: Project) => {
+    try {
+      await harborApi.updateProject(project.id, { name: null, pinned: !project.pinned });
+      await refreshData();
+    } catch {
+      // handled on next refresh
+    }
+  };
+
+  const handleArchiveProject = async (projectId: string, archived: boolean) => {
+    try {
+      await harborApi.updateProject(projectId, { archived });
+      if (archived && activeProjectId === projectId) {
+        const nextProj = projects.find((p) => p.id !== projectId && !p.archived) ?? null;
+        setActiveProjectId(nextProj?.id ?? null);
+      } else if (!archived) {
+        setActiveProjectId(projectId);
+      }
+      await refreshData();
+    } catch {
+      // handled on next refresh
+    }
+  };
+
+  const handleRenameProject = async (projectId: string, name: string) => {
+    try {
+      await harborApi.updateProject(projectId, { name, pinned: null });
+      await refreshData();
+    } catch {
+      // handled on next refresh
+    }
+  };
+
+  const handleReorderProjects = async (
+    orderedIds: string[],
+    pinSync?: { id: string; pinned: boolean },
+  ) => {
+    setProjects((prev) => {
+      const byId = new Map(prev.map((p) => [p.id, p]));
+      const next: Project[] = [];
+      for (const id of orderedIds) {
+        const proj = byId.get(id);
+        if (proj) {
+          next.push(pinSync && proj.id === pinSync.id ? { ...proj, pinned: pinSync.pinned } : proj);
+          byId.delete(id);
+        }
+      }
+      for (const rem of byId.values()) {
+        next.push(rem);
+      }
+      return next;
+    });
+    try {
+      if (pinSync) {
+        await harborApi.updateProject(pinSync.id, { name: null, pinned: pinSync.pinned });
+      }
+      await harborApi.reorderProjects(orderedIds);
+      await refreshData();
+    } catch {
+      await refreshData();
+    }
+  };
+
+  const handleRenameSession = async (sessionId: string, title: string) => {
+    try {
+      await harborApi.updateSession(sessionId, { title });
+      await refreshSessions();
+    } catch {
+      // handled on next refresh
+    }
+  };
+
   const handleDeleteProject = async (id: string) => {
     try {
+      const orphanedSessionIds = sessions
+        .filter((s) => s.project_id === id)
+        .map((s) => s.id);
       await harborApi.deleteProject(id);
+      if (orphanedSessionIds.length > 0) {
+        setSessionPreviews((prev) => {
+          const next = { ...prev };
+          for (const sid of orphanedSessionIds) {
+            delete next[sid];
+            delete previewScrollRef.current[sid];
+            delete previewReqSeqRef.current[sid];
+          }
+          sessionPreviewsRef.current = next;
+          return next;
+        });
+        schedulePersistPreviews();
+      }
       await refreshData();
     } catch {
       // handled on next refresh
@@ -478,15 +957,26 @@ export function App() {
     setShowSessionModal(true);
   };
 
-  const spawnAndActivateSession = async (payload: Parameters<typeof harborApi.createSession>[0]) => {
+  const spawnAndActivateSession = async (
+    payload: Parameters<typeof harborApi.createSession>[0],
+    splitTarget?: { paneId: string; direction: SplitDirection },
+  ) => {
     setSpawnError(null);
     const created = await harborApi.createSession(payload);
-    setSessions((prev) => [...prev.filter((s) => s.id !== created.id), created]);
-    updateProjectView(created.project_id, (prev) => ({
-      ...prev,
-      activeSessionId: created.id,
-      focusedSessionId: created.id,
-    }));
+    const nextSessions = [...sessionsRef.current.filter((s) => s.id !== created.id), created];
+    sessionsRef.current = nextSessions;
+    setSessions(nextSessions);
+    setActiveProjectId(created.project_id);
+    updateProjectLayout(created.project_id, (prev) => {
+      if (splitTarget) {
+        return splitPaneWithTab(prev, splitTarget.paneId, splitTarget.direction, {
+          id: terminalTabId(created.id),
+          kind: "terminal",
+          sessionId: created.id,
+        }).layout;
+      }
+      return focusOrOpenTerminalTab(prev, created.id, { preview: false });
+    });
     await refreshData();
     return created;
   };
@@ -547,27 +1037,34 @@ export function App() {
     }
   };
 
-  const handleLaunchShellInSession = async (base: SessionSummary, cwdRel?: string) => {
+  const handleLaunchShellInSession = async (
+    base: SessionSummary,
+    cwdRel?: string,
+    splitTarget?: { paneId: string; direction: SplitDirection },
+  ) => {
     try {
-      await spawnAndActivateSession({
-        project_id: base.project_id,
-        node: base.node,
-        root_path: base.root_path,
-        preset_id: "shell",
-        command: null,
-        args: null,
-        cwd_rel: cwdRel && cwdRel !== "." ? cwdRel : null,
-        title:
-          base.node.kind === "ssh"
-            ? `SSH · ${base.node.ssh_host}`
-            : base.node.kind === "remote_daemon"
-              ? `Node Shell`
-              : null,
-        commands: base.commands,
-        forwards: base.forwards,
-        cols: 120,
-        rows: 36,
-      });
+      await spawnAndActivateSession(
+        {
+          project_id: base.project_id,
+          node: base.node,
+          root_path: base.root_path,
+          preset_id: "shell",
+          command: null,
+          args: null,
+          cwd_rel: cwdRel && cwdRel !== "." ? cwdRel : null,
+          title:
+            base.node.kind === "ssh"
+              ? `SSH · ${base.node.ssh_host}`
+              : base.node.kind === "remote_daemon"
+                ? `Node Shell`
+                : null,
+          commands: base.commands,
+          forwards: base.forwards,
+          cols: 120,
+          rows: 36,
+        },
+        splitTarget,
+      );
     } catch (err) {
       setSpawnError(err instanceof Error ? err.message : String(err));
     }
@@ -598,6 +1095,23 @@ export function App() {
     }
   };
 
+  const handleTailLog = async (base: SessionSummary, logPath: string) => {
+    const clean = logPath.trim();
+    if (!clean) return;
+    const quoted = `'${clean.replaceAll("'", "'\\''")}'`;
+    await handleRunCommand(base, {
+      name: `tail: ${clean.split("/").pop() || clean}`,
+      cmd: `tail -n 100 -f ${quoted}`,
+    });
+  };
+
+  const handleSaveSshHost = async (payload: SaveSshHostRequest): Promise<SshHostEntry> => {
+    const saved = await harborApi.saveSshHost(payload);
+    const hosts = await harborApi.listSshHosts();
+    setSshHosts(hosts);
+    return saved;
+  };
+
   const handleStopSession = async (id: string) => {
     try {
       const stopped = await harborApi.stopSession(id);
@@ -612,11 +1126,10 @@ export function App() {
       const restarted = await harborApi.restartSession(session.id, resume);
       setSessions((prev) => prev.map((s) => (s.id === restarted.id ? restarted : s)));
       harborWs.resubscribeSession(restarted.id);
-      updateProjectView(restarted.project_id, (prev) => ({
-        ...prev,
-        activeSessionId: restarted.id,
-        focusedSessionId: restarted.id,
-      }));
+      setActiveProjectId(restarted.project_id);
+      updateProjectLayout(restarted.project_id, (prev) =>
+        focusOrOpenTerminalTab(prev, restarted.id, { preview: false }),
+      );
     } catch (err) {
       setSpawnError(err instanceof Error ? err.message : String(err));
     }
@@ -625,78 +1138,481 @@ export function App() {
   const handleDeleteSession = async (id: string) => {
     try {
       await harborApi.deleteSession(id);
-      setSessions((prev) => prev.filter((s) => s.id !== id));
-      setProjectViews((prev) => {
-        const next: Record<string, ProjectViewState> = {};
-        for (const [pid, view] of Object.entries(prev)) {
-          next[pid] = {
-            ...view,
-            activeSessionId: view.activeSessionId === id ? null : view.activeSessionId,
-            secondarySessionId: view.secondarySessionId === id ? null : view.secondarySessionId,
-            focusedSessionId: view.focusedSessionId === id ? null : view.focusedSessionId,
-          };
-        }
+      const nextSessions = sessionsRef.current.filter((s) => s.id !== id);
+      sessionsRef.current = nextSessions;
+      setSessions(nextSessions);
+      setSessionPreviews((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        sessionPreviewsRef.current = next;
         return next;
       });
+      delete previewScrollRef.current[id];
+      delete previewReqSeqRef.current[id];
+      schedulePersistPreviews();
+      setWorkbenchLayouts((prev) => {
+        const next: Record<string, ProjectWorkbenchLayout> = {};
+        for (const [pid, layout] of Object.entries(prev)) {
+          const projSess = nextSessions.filter((s) => s.project_id === pid && !s.archived);
+          next[pid] = reconcileLayoutWithSessions(layout, projSess);
+        }
+        workbenchLayoutsRef.current = next;
+        return next;
+      });
+      schedulePersistLayouts();
     } catch {
       // ignore
     }
   };
 
-  const handleToggleSplit = () => {
-    if (!activeProject) return;
-    updateProjectView(activeProject.id, (prev) => {
-      const nextSplit = !prev.splitMode;
-      let nextSecondary = prev.secondarySessionId;
-      if (nextSplit && !nextSecondary) {
-        const primary =
-          activeProjectSessions.find((s) => s.id === prev.activeSessionId)?.id ??
-          activeProjectSessions[0]?.id ??
-          null;
-        nextSecondary = activeProjectSessions.find((s) => s.id !== primary)?.id ?? null;
+  const handleArchiveSession = async (id: string, archived: boolean) => {
+    try {
+      const updated = await harborApi.updateSession(id, { archived });
+      const nextSessions = sessionsRef.current.map((s) => (s.id === id ? updated : s));
+      sessionsRef.current = nextSessions;
+      setSessions(nextSessions);
+      if (archived) {
+        setWorkbenchLayouts((prev) => {
+          const next: Record<string, ProjectWorkbenchLayout> = {};
+          for (const [pid, layout] of Object.entries(prev)) {
+            const projSess = nextSessions.filter((s) => s.project_id === pid && !s.archived);
+            next[pid] = reconcileLayoutWithSessions(layout, projSess);
+          }
+          workbenchLayoutsRef.current = next;
+          return next;
+        });
+        schedulePersistLayouts();
       }
-      return {
-        ...prev,
-        splitMode: nextSplit,
-        secondarySessionId: nextSecondary,
-      };
+    } catch (err) {
+      setSpawnError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSplitPane = useCallback(
+    (paneId: string, direction: SplitDirection) => {
+      if (!activeProject) return;
+      const base = currentLayout;
+      const res = splitPaneWithTab(base, paneId, direction);
+      if (!res.needsNewShell) {
+        updateProjectLayout(activeProject.id, (prev) =>
+          splitPaneWithTab(prev, paneId, direction).layout,
+        );
+        return;
+      }
+      const pane = findPane(base.root, paneId);
+      const paneAct = activeTabInPane(pane);
+      const baseSession =
+        (paneAct?.sessionId && activeProjectSessions.find((s) => s.id === paneAct.sessionId)) ||
+        focusedSession;
+      if (baseSession) {
+        void handleLaunchShellInSession(baseSession, undefined, { paneId, direction });
+      } else {
+        openNewSessionModal(activeProject.id);
+      }
+    },
+    [activeProject, activeProjectSessions, currentLayout, focusedSession, updateProjectLayout],
+  );
+
+  const handleToggleSplit = useCallback(() => {
+    handleSplitPane(currentLayout.focusedPaneId, "horizontal");
+  }, [currentLayout.focusedPaneId, handleSplitPane]);
+
+  const handleToggleMaximizeStage = useCallback(() => {
+    setStageMaximized((curr) => {
+      if (!curr) {
+        preMaximizePanesRef.current = { showLeft, showRight };
+        setShowLeft(false);
+        setShowRight(false);
+        return true;
+      }
+      const prev = preMaximizePanesRef.current;
+      setShowLeft(prev.showLeft);
+      setShowRight(prev.showRight);
+      return false;
     });
+  }, [showLeft, showRight]);
+
+  const handleTriggerTerminalSearch = useCallback(
+    (explicitSessionId?: string) => {
+      const targetId =
+        explicitSessionId ??
+        (focusedActiveTab?.kind === "terminal" ? focusedActiveTab.sessionId : focusedSession?.id);
+      if (!targetId) return;
+      setSearchTrigger((prev) => ({
+        sessionId: targetId,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    [focusedActiveTab, focusedSession?.id],
+  );
+
+  const waitingSessions = sessions.filter((s) => s.state === "waiting_approval" && !s.archived);
+
+  const handleJumpNextApproval = useCallback(() => {
+    const waiting = sessions.filter((s) => s.state === "waiting_approval" && !s.archived);
+    if (waiting.length === 0) return;
+    const currIdx = waiting.findIndex((s) => s.id === focusedSession?.id);
+    const target = waiting[(currIdx + 1) % waiting.length];
+    setActiveProjectId(target.project_id);
+    updateProjectLayout(target.project_id, (prev) =>
+      focusOrOpenTerminalTab(prev, target.id, { preview: false }),
+    );
+  }, [sessions, focusedSession?.id, updateProjectLayout]);
+
+  const toggleLeftSidebar = useCallback(() => {
+    setStageMaximized(false);
+    setShowLeft((v) => !v);
+  }, []);
+
+  const openPreviewInWorkbench = useCallback(
+    (
+      sessionId: string,
+      projectId: string,
+      desc: PreviewDescriptor,
+      opts?: { resetView?: boolean; startLine?: number; endLine?: number | null; preview?: boolean },
+    ) => {
+      const tabKey = previewDescriptorKey(desc);
+      if (!tabKey) return;
+      setStageMaximized(false);
+      const tab: Extract<WorkbenchTab, { kind: "preview" }> = {
+        id: previewTabId(sessionId, tabKey),
+        kind: "preview",
+        sessionId,
+        previewKey: tabKey,
+        descriptor: desc,
+        ...(opts?.preview ? { isPreview: true } : {}),
+      };
+      updateProjectLayout(projectId, (prev) => openPreviewTabOptionA(prev, tab));
+
+      const existing = sessionPreviewsRef.current[sessionId];
+      const existingTab = existing?.tabs?.find((t) => t.key === tabKey);
+      const isSame = Boolean(existingTab) || descriptorsEqual(existing?.descriptor ?? null, desc);
+      const hasTarget = Boolean(
+        existingTab?.target || (descriptorsEqual(existing?.descriptor ?? null, desc) && existing?.target),
+      );
+      const startLine = opts?.startLine;
+      const endLine = opts?.endLine ?? null;
+
+      void loadPreviewForSession(sessionId, desc, {
+        open: true,
+        silent: isSame && hasTarget,
+        resetView: opts?.resetView ?? !isSame,
+      }).then(() => {
+        if (startLine) {
+          updateSessionPreview(sessionId, (prev) => {
+            const nextView = {
+              ...prev.view,
+              selStart: startLine,
+              selEnd: endLine,
+              visibleLines: Math.max(prev.view.visibleLines, startLine + 200),
+              markdownView: "source" as const,
+              jsonView: "source" as const,
+              svgView: "source" as const,
+            };
+            const prevTabs = prev.tabs ?? [];
+            return {
+              ...prev,
+              open: true,
+              view: nextView,
+              tabs: prevTabs.map((t) => (t.key === tabKey ? { ...t, view: nextView } : t)),
+            };
+          });
+          scrollToLineSeqRef.current += 1;
+          setScrollToLineReq({ line: startLine, seq: scrollToLineSeqRef.current });
+        }
+      });
+    },
+    [loadPreviewForSession, updateProjectLayout, updateSessionPreview],
+  );
+
+  const handleDropPayloadOnPane = useCallback(
+    (
+      payload: WorkbenchDragPayload,
+      targetPaneId: string,
+      zone: DropZone,
+      insertBeforeTabId?: string,
+    ) => {
+      if (!activeProject) return;
+      if (payload.kind === "tab") {
+        updateProjectLayout(activeProject.id, (prev) =>
+          moveTab(prev, payload.fromPaneId, payload.tabId, targetPaneId, zone, insertBeforeTabId),
+        );
+        return;
+      }
+      if (payload.kind === "session") {
+        const sess = sessionsRef.current.find((s) => s.id === payload.sessionId);
+        if (!sess || sess.project_id !== activeProject.id) return;
+        const tab: WorkbenchTab = {
+          id: terminalTabId(payload.sessionId),
+          kind: "terminal",
+          sessionId: payload.sessionId,
+        };
+        updateProjectLayout(activeProject.id, (prev) =>
+          openTabAtZone(prev, tab, targetPaneId, zone, insertBeforeTabId),
+        );
+        return;
+      }
+      if (payload.kind === "file") {
+        const sess = sessionsRef.current.find((s) => s.id === payload.sessionId);
+        if (!sess || sess.project_id !== activeProject.id) return;
+        const desc: PreviewDescriptor = { kind: "file", relPath: payload.relPath };
+        const tabKey = previewDescriptorKey(desc);
+        if (!tabKey) return;
+        const tab: WorkbenchTab = {
+          id: previewTabId(payload.sessionId, tabKey),
+          kind: "preview",
+          sessionId: payload.sessionId,
+          previewKey: tabKey,
+          descriptor: desc,
+        };
+        updateProjectLayout(activeProject.id, (prev) =>
+          openTabAtZone(prev, tab, targetPaneId, zone, insertBeforeTabId),
+        );
+        void loadPreviewForSession(payload.sessionId, desc, {
+          open: true,
+          silent: false,
+          resetView: false,
+        });
+        return;
+      }
+      if (payload.kind === "diff") {
+        const sess = sessionsRef.current.find((s) => s.id === payload.sessionId);
+        if (!sess || sess.project_id !== activeProject.id) return;
+        const desc: PreviewDescriptor = {
+          kind: "diff",
+          repoRelPath: payload.repoRelPath,
+          filePath: payload.filePath,
+          staged: payload.staged,
+          commit: payload.commit,
+        };
+        const tabKey = previewDescriptorKey(desc);
+        if (!tabKey) return;
+        const tab: WorkbenchTab = {
+          id: previewTabId(payload.sessionId, tabKey),
+          kind: "preview",
+          sessionId: payload.sessionId,
+          previewKey: tabKey,
+          descriptor: desc,
+        };
+        updateProjectLayout(activeProject.id, (prev) =>
+          openTabAtZone(prev, tab, targetPaneId, zone, insertBeforeTabId),
+        );
+        void loadPreviewForSession(payload.sessionId, desc, {
+          open: true,
+          silent: false,
+          resetView: false,
+        });
+      }
+    },
+    [activeProject, loadPreviewForSession, updateProjectLayout],
+  );
+
+  const togglePreviewStage = useCallback(() => {
+    if (!activeProject) return;
+    const openPreviewTabs = layoutPanes.flatMap((p) =>
+      p.tabs.filter((t): t is Extract<WorkbenchTab, { kind: "preview" }> => t.kind === "preview"),
+    );
+    if (openPreviewTabs.length > 0) {
+      const preferred =
+        (focusedActiveTab?.kind === "preview" ? focusedActiveTab : null) ?? openPreviewTabs[0];
+      lastClosedPreviewRef.current = {
+        projectId: activeProject.id,
+        sessionId: preferred.sessionId,
+        descriptor: preferred.descriptor,
+      };
+      updateProjectLayout(activeProject.id, closeAllPreviewTabs);
+      return;
+    }
+    const remembered =
+      lastClosedPreviewRef.current && lastClosedPreviewRef.current.projectId === activeProject.id
+        ? lastClosedPreviewRef.current
+        : null;
+    if (remembered) {
+      openPreviewInWorkbench(remembered.sessionId, activeProject.id, remembered.descriptor, {
+        resetView: false,
+        preview: false,
+      });
+      return;
+    }
+    if (focusedSession) {
+      const sp = sessionPreviewsRef.current[focusedSession.id];
+      const desc = sp?.tabs?.[sp.tabs.length - 1]?.descriptor ?? sp?.descriptor ?? null;
+      if (desc) {
+        openPreviewInWorkbench(focusedSession.id, activeProject.id, desc, {
+          resetView: false,
+          preview: false,
+        });
+      }
+    }
+  }, [
+    activeProject,
+    layoutPanes,
+    focusedActiveTab,
+    focusedSession,
+    updateProjectLayout,
+    openPreviewInWorkbench,
+  ]);
+
+  const toggleRightSidebar = useCallback(() => {
+    setStageMaximized(false);
+    setShowRight((v) => !v);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if (e.altKey && !e.ctrlKey && !e.metaKey && key === "a") {
+        e.preventDefault();
+        handleJumpNextApproval();
+        return;
+      }
+      if (!(e.metaKey || e.ctrlKey)) return;
+      if (key === "b") {
+        e.preventDefault();
+        toggleLeftSidebar();
+      } else if (key === "e") {
+        e.preventDefault();
+        togglePreviewStage();
+      } else if (key === "j") {
+        e.preventDefault();
+        toggleRightSidebar();
+      } else if (key === "k") {
+        e.preventDefault();
+        setShowQuickOpen(false);
+        setShowCmdPalette((v) => !v);
+      } else if (e.shiftKey && key === "p") {
+        e.preventDefault();
+        setShowCmdPalette(false);
+        setQuickOpenMode("text");
+        setShowQuickOpen(true);
+      } else if (key === "p") {
+        e.preventDefault();
+        setShowCmdPalette(false);
+        setQuickOpenMode("files");
+        setShowQuickOpen(true);
+      } else if (key === ",") {
+        e.preventDefault();
+        setShowSettings((v) => !v);
+      } else if (e.shiftKey && key === "m") {
+        e.preventDefault();
+        handleToggleMaximizeStage();
+      } else if (e.shiftKey && key === "a") {
+        e.preventDefault();
+        handleJumpNextApproval();
+      } else if ((e.shiftKey && key === "f") || (e.metaKey && !e.ctrlKey && key === "f")) {
+        if (
+          !showCmdPalette &&
+          !showQuickOpen &&
+          !showSettings &&
+          !showAddModal &&
+          !showSessionModal &&
+          focusedSession
+        ) {
+          e.preventDefault();
+          handleTriggerTerminalSearch();
+        }
+      } else if (key === "=" || key === "+") {
+        e.preventDefault();
+        setAppearance((prev) =>
+          normalizeAppearance({ ...prev, uiZoom: Math.min(150, prev.uiZoom + 10) }),
+        );
+      } else if (key === "-") {
+        e.preventDefault();
+        setAppearance((prev) =>
+          normalizeAppearance({ ...prev, uiZoom: Math.max(80, prev.uiZoom - 10) }),
+        );
+      } else if (key === "0") {
+        e.preventDefault();
+        setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: 100 }));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    handleJumpNextApproval,
+    handleToggleMaximizeStage,
+    handleTriggerTerminalSearch,
+    toggleLeftSidebar,
+    togglePreviewStage,
+    toggleRightSidebar,
+    showCmdPalette,
+    showQuickOpen,
+    showSettings,
+    showAddModal,
+    showSessionModal,
+    focusedSession,
+  ]);
+
+  const handleSelectFile = (relPath: string, opts?: { pin?: boolean }) => {
+    if (!focusedSession) return;
+    openPreviewInWorkbench(
+      focusedSession.id,
+      focusedSession.project_id,
+      { kind: "file", relPath },
+      { preview: !opts?.pin },
+    );
   };
 
-  const handleSelectFile = async (relPath: string) => {
+  const handleSelectDiff = (
+    repoRelPath: string,
+    filePath?: string,
+    staged = false,
+    opts?: { pin?: boolean },
+  ) => {
     if (!focusedSession) return;
-    setShowPreview(true);
-    setPreviewLoading(true);
-    setPreviewError(null);
-    try {
-      const res = await harborApi.readSessionFile(focusedSession.id, relPath);
-      setPreviewTarget({ kind: "file", data: res });
-    } catch (err) {
-      setPreviewTarget(null);
-      setPreviewError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPreviewLoading(false);
-    }
+    openPreviewInWorkbench(
+      focusedSession.id,
+      focusedSession.project_id,
+      { kind: "diff", repoRelPath, filePath, staged },
+      { preview: !opts?.pin },
+    );
   };
 
-  const handleSelectDiff = async (repoRelPath: string, filePath?: string, staged = false) => {
+  const handleSelectCommitDiff = (
+    repoRelPath: string,
+    commitHash: string,
+    opts?: { pin?: boolean },
+  ) => {
     if (!focusedSession) return;
-    setShowPreview(true);
-    setPreviewLoading(true);
-    setPreviewError(null);
-    try {
-      const res = await harborApi.getSessionGitDiff(focusedSession.id, repoRelPath, filePath, staged);
-      setPreviewTarget({ kind: "diff", data: res });
-    } catch (err) {
-      setPreviewTarget(null);
-      setPreviewError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPreviewLoading(false);
-    }
+    openPreviewInWorkbench(
+      focusedSession.id,
+      focusedSession.project_id,
+      { kind: "diff", repoRelPath, staged: false, commit: commitHash },
+      { preview: !opts?.pin },
+    );
   };
+
+  const handleOpenFileFromLink = useCallback(
+    (
+      sessionId: string,
+      relPath: string,
+      opts?: { startLine?: number; endLine?: number; pin?: boolean },
+    ) => {
+      const targetSess =
+        sessionsRef.current.find((s) => s.id === sessionId) ?? focusedSession;
+      if (!targetSess) return;
+      openPreviewInWorkbench(
+        sessionId,
+        targetSess.project_id,
+        { kind: "file", relPath },
+        {
+          startLine: opts?.startLine,
+          endLine: opts?.endLine ?? null,
+          preview: !opts?.pin,
+        },
+      );
+    },
+    [focusedSession, openPreviewInWorkbench],
+  );
 
   const handleSendToTui = async (text: string) => {
     if (!effectivePasteSessionId) return;
+    if (activeProject) {
+      updateProjectLayout(activeProject.id, (prev) =>
+        pinTerminalTabBySession(prev, effectivePasteSessionId),
+      );
+    }
     try {
       await harborApi.pasteSession(effectivePasteSessionId, { text, submit: false });
     } catch {
@@ -723,16 +1639,13 @@ export function App() {
         (wrapRef !== leftWrapRef && showLeft
           ? (leftWrapRef.current?.offsetWidth ?? leftWidth)
           : 0) +
-        (wrapRef !== previewWrapRef && showPreview
-          ? (previewWrapRef.current?.offsetWidth ?? previewWidth)
-          : 0) +
         (wrapRef !== rightWrapRef && showRight
           ? (rightWrapRef.current?.offsetWidth ?? rightWidth)
           : 0);
-      const resizerCount = (showLeft ? 1 : 0) + (showPreview ? 1 : 0) + (showRight ? 1 : 0);
+      const resizerCount = (showLeft ? 1 : 0) + (showRight ? 1 : 0);
       const viewportLimit = Math.max(
         min,
-        window.innerWidth - 260 - 46 - 12 - otherSideWidths - resizerCount * 6,
+        window.innerWidth - 320 - 46 - 12 - otherSideWidths - resizerCount * 6,
       );
       const effectiveMax = Math.min(max, viewportLimit);
 
@@ -765,20 +1678,17 @@ export function App() {
   };
 
   const rawLeft = showLeft ? leftWidth : 0;
-  const rawPreview = showPreview ? previewWidth : 0;
   const rawRight = showRight ? rightWidth : 0;
-  const resizerAllowance =
-    ((showLeft ? 1 : 0) + (showPreview ? 1 : 0) + (showRight ? 1 : 0)) * 6;
+  const resizerAllowance = ((showLeft ? 1 : 0) + (showRight ? 1 : 0)) * 6;
   const railAndGutterAllowance = 46 + 12; // 40px activity rail + 6px gap + 12px outer padding
   const maxSideBudget = Math.max(
     240,
-    viewportWidth - 260 - railAndGutterAllowance - resizerAllowance,
+    viewportWidth - 320 - railAndGutterAllowance - resizerAllowance,
   );
-  const totalSide = rawLeft + rawPreview + rawRight;
+  const totalSide = rawLeft + rawRight;
   const scale = totalSide > maxSideBudget ? maxSideBudget / totalSide : 1;
 
   const displayLeftWidth = Math.round(rawLeft * scale);
-  const displayPreviewWidth = Math.round(rawPreview * scale);
   const displayRightWidth = Math.round(rawRight * scale);
 
   const windowControls = getDesktopWindowControls();
@@ -840,23 +1750,15 @@ export function App() {
         <div className="topbar-right">
           <button
             className={`icon-btn ${showLeft ? "active" : ""}`}
-            onClick={() => setShowLeft((v) => !v)}
+            onClick={toggleLeftSidebar}
             aria-label="Toggle Left Sidebar"
             title="Toggle Left Sidebar (Cmd/Ctrl+B)"
           >
             <PanelLeft size={14} />
           </button>
           <button
-            className={`icon-btn ${showPreview ? "active" : ""}`}
-            onClick={() => setShowPreview((v) => !v)}
-            title="Toggle Preview Stage (Cmd/Ctrl+E)"
-          >
-            <Columns2 size={14} />
-            Preview
-          </button>
-          <button
             className={`icon-btn ${showRight ? "active" : ""}`}
-            onClick={() => setShowRight((v) => !v)}
+            onClick={toggleRightSidebar}
             aria-label="Toggle Right Sidebar"
             title="Toggle Right Sidebar (Cmd/Ctrl+J)"
           >
@@ -905,7 +1807,7 @@ export function App() {
           <button
             type="button"
             className={`rail-btn ${showLeft ? "active" : ""}`}
-            onClick={() => setShowLeft((v) => !v)}
+            onClick={toggleLeftSidebar}
             aria-label="Toggle Projects and Sessions sidebar"
             title="Projects & Sessions (Cmd/Ctrl+B)"
           >
@@ -922,8 +1824,21 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`rail-btn ${showQuickOpen ? "active" : ""}`}
+            onClick={() => {
+              setQuickOpenMode("files");
+              setShowQuickOpen(true);
+            }}
+            aria-label="Quick Open Files and Search"
+            title="Quick Open & Search (Ctrl/Cmd+P)"
+          >
+            <FileSearch size={16} />
+          </button>
+          <button
+            type="button"
             className={`rail-btn ${showRight && rightRequestedTab?.tab === "git" ? "active" : ""}`}
             onClick={() => {
+              setStageMaximized(false);
               setShowRight(true);
               setRightRequestedTab({ tab: "git", seq: Date.now() });
             }}
@@ -977,17 +1892,31 @@ export function App() {
                 activeProjectId={activeProjectId}
                 activeSessionId={focusedSession?.id ?? null}
                 onSelectProject={handleSelectProject}
+                onTogglePinProject={(p) => void handleTogglePinProject(p)}
+                onRenameProject={(pid, name) => void handleRenameProject(pid, name)}
+                onArchiveProject={(pid, archived) => void handleArchiveProject(pid, archived)}
+                onReorderProjects={(orderedIds, pinSync) =>
+                  void handleReorderProjects(orderedIds, pinSync)
+                }
                 onDeleteProject={(id) => void handleDeleteProject(id)}
                 onSelectSession={(projectId, sessionId) => {
                   if (projectId !== activeProjectId) {
                     setActiveProjectId(projectId);
                   }
-                  updateProjectView(projectId, (prev) => ({
-                    ...prev,
-                    activeSessionId: sessionId,
-                    focusedSessionId: sessionId,
-                  }));
+                  updateProjectLayout(projectId, (prev) =>
+                    focusOrOpenTerminalTab(prev, sessionId, { preview: true }),
+                  );
                 }}
+                onPinSession={(projectId, sessionId) => {
+                  if (projectId !== activeProjectId) {
+                    setActiveProjectId(projectId);
+                  }
+                  updateProjectLayout(projectId, (prev) =>
+                    focusOrOpenTerminalTab(prev, sessionId, { preview: false }),
+                  );
+                }}
+                onRenameSession={(sid, title) => void handleRenameSession(sid, title)}
+                onArchiveSession={(sid, archived) => void handleArchiveSession(sid, archived)}
                 onRestartSession={(s) => void handleRestartSession(s, false)}
                 onDeleteSession={(id) => void handleDeleteSession(id)}
                 onOpenAddProjectModal={() => {
@@ -995,6 +1924,8 @@ export function App() {
                   setShowAddModal(true);
                 }}
                 onOpenNewSessionModal={openNewSessionModal}
+                onDragStartSession={(sid) => setDragPayload({ kind: "session", sessionId: sid })}
+                onDragEndWorkbench={() => setDragPayload(null)}
               />
             </div>
             <div
@@ -1004,41 +1935,74 @@ export function App() {
           </>
         )}
 
-        <AgentStage
+        <WorkbenchStage
           project={activeProject}
-          sessions={sessions}
-          activeSessionId={activeSessionId}
-          secondarySessionId={secondarySessionId}
-          focusedSessionId={focusedSessionId}
-          splitMode={splitMode}
+          sessions={activeProjectSessions}
+          allSessions={sessions}
+          layout={currentLayout}
+          focusedSession={focusedSession}
+          effectivePasteSessionId={effectivePasteSessionId}
+          stageMaximized={stageMaximized}
+          searchTrigger={searchTrigger}
           appearance={appearance}
           presets={presets}
           spawnError={spawnError}
-          onSelectSession={(id) => {
-            if (activeProject) {
-              updateProjectView(activeProject.id, (prev) => ({
-                ...prev,
-                activeSessionId: id,
-              }));
-            }
+          sessionPreviews={sessionPreviews}
+          previewScrollMap={previewScrollRef.current}
+          scrollToLineReq={scrollToLineReq}
+          annotationsBySession={annotationsBySession}
+          dragPayload={dragPayload}
+          onDragStartTab={(fromPaneId, tabId) =>
+            setDragPayload({ kind: "tab", fromPaneId, tabId })
+          }
+          onDragEnd={() => setDragPayload(null)}
+          onDropPayloadOnPane={handleDropPayloadOnPane}
+          onFocusPane={(paneId, tabId) => {
+            if (!activeProject) return;
+            updateProjectLayout(activeProject.id, (prev) =>
+              focusPaneAndTab(prev, paneId, tabId),
+            );
           }}
-          onSelectSecondary={(id) => {
-            if (activeProject) {
-              updateProjectView(activeProject.id, (prev) => ({
-                ...prev,
-                secondarySessionId: id,
-              }));
-            }
+          onPinTab={(paneId, tabId) => {
+            if (!activeProject) return;
+            updateProjectLayout(activeProject.id, (prev) => pinTabInLayout(prev, paneId, tabId));
           }}
-          onFocusSession={(id) => {
-            if (activeProject) {
-              updateProjectView(activeProject.id, (prev) => ({
-                ...prev,
-                focusedSessionId: id,
-              }));
-            }
+          onPinSessionTab={(sessionId) => {
+            if (!activeProject) return;
+            updateProjectLayout(activeProject.id, (prev) =>
+              pinTerminalTabBySession(prev, sessionId),
+            );
           }}
-          onToggleSplit={handleToggleSplit}
+          onSplitPane={handleSplitPane}
+          onCloseTab={(paneId, tab) => {
+            if (!activeProject) return;
+            if (tab.kind === "preview") {
+              lastClosedPreviewRef.current = {
+                projectId: activeProject.id,
+                sessionId: tab.sessionId,
+                descriptor: tab.descriptor,
+              };
+            }
+            updateProjectLayout(activeProject.id, (prev) =>
+              closeTabInLayout(prev, paneId, tab.id),
+            );
+          }}
+          onCloseOtherTabs={(paneId, tabId) => {
+            if (!activeProject) return;
+            updateProjectLayout(activeProject.id, (prev) =>
+              closeOtherTabsInPane(prev, paneId, tabId),
+            );
+          }}
+          onUpdateSplitRatio={(splitId, ratio) => {
+            if (!activeProject) return;
+            updateProjectLayout(activeProject.id, (prev) =>
+              updateSplitRatio(prev, splitId, ratio),
+            );
+          }}
+          onToggleMaximizeStage={handleToggleMaximizeStage}
+          onTriggerTerminalSearch={handleTriggerTerminalSearch}
+          onRenameSession={(sid, title) => void handleRenameSession(sid, title)}
+          onArchiveSession={(sid, archived) => void handleArchiveSession(sid, archived)}
           onStopSession={(id) => void handleStopSession(id)}
           onRestartSession={(s, resume) => void handleRestartSession(s, Boolean(resume))}
           onDeleteSession={(id) => void handleDeleteSession(id)}
@@ -1051,51 +2015,61 @@ export function App() {
             setAddError(null);
             setShowAddModal(true);
           }}
+          onOpenFileLink={(s, relPath, opts) => handleOpenFileFromLink(s.id, relPath, opts)}
+          onPreviewFileSaved={(sid, relPath, nextContent, newSize) =>
+            handlePreviewFileSaved(sid, relPath, nextContent, newSize)
+          }
+          onAddAnnotation={(sessionKey, ann) =>
+            setAnnotationsBySession((prev) => ({
+              ...prev,
+              [sessionKey]: [...(prev[sessionKey] ?? []), ann],
+            }))
+          }
+          onRemoveAnnotation={(sessionKey, id) =>
+            setAnnotationsBySession((prev) => ({
+              ...prev,
+              [sessionKey]: (prev[sessionKey] ?? []).filter((a) => a.id !== id),
+            }))
+          }
+          onClearAnnotations={(sessionKey) =>
+            setAnnotationsBySession((prev) => ({ ...prev, [sessionKey]: [] }))
+          }
+          onUpdatePreviewViewMeta={(sid, previewKey, patch) =>
+            updateSessionPreview(sid, (prev) => {
+              const nextTabs = (prev.tabs ?? []).map((t) =>
+                t.key === previewKey ? { ...t, view: { ...t.view, ...patch } } : t,
+              );
+              const activeKey = prev.activeTabKey ?? previewDescriptorKey(prev.descriptor);
+              return {
+                ...prev,
+                view: activeKey === previewKey ? { ...prev.view, ...patch } : prev.view,
+                tabs: nextTabs,
+              };
+            })
+          }
+          onPreviewScrollChange={(sid, previewKey, scrollTop) => {
+            const scrollKey = `${sid}::${previewKey}`;
+            previewScrollRef.current[scrollKey] = scrollTop;
+            previewScrollRef.current[sid] = scrollTop;
+            schedulePersistPreviews();
+          }}
+          onToggleDiffStaged={(sid, repoRelPath, filePath, staged) => {
+            const targetSess = sessionsRef.current.find((s) => s.id === sid) ?? focusedSession;
+            if (!targetSess) return;
+            openPreviewInWorkbench(
+              targetSess.id,
+              targetSess.project_id,
+              {
+                kind: "diff",
+                repoRelPath,
+                filePath,
+                staged,
+              },
+              { preview: true },
+            );
+          }}
+          onSendToTui={(text) => void handleSendToTui(text)}
         />
-
-        {showPreview && (
-          <>
-            <div
-              className="resizer"
-              onMouseDown={startResize(
-                previewWrapRef,
-                setPreviewWidth,
-                previewWidth,
-                -1,
-                280,
-                920,
-              )}
-            />
-            <div
-              ref={previewWrapRef}
-              style={{
-                width: displayPreviewWidth,
-                maxWidth: "45vw",
-                flexShrink: 0,
-                display: "flex",
-                overflow: "hidden",
-              }}
-            >
-              <PreviewStage
-                target={previewTarget}
-                loading={previewLoading}
-                error={previewError}
-                hasActiveSession={effectivePasteSessionId !== null}
-                onToggleDiffStaged={(staged) => {
-                  if (previewTarget?.kind === "diff") {
-                    void handleSelectDiff(
-                      previewTarget.data.repo_rel_path,
-                      previewTarget.data.file_path ?? undefined,
-                      staged,
-                    );
-                  }
-                }}
-                onSendToTui={(text) => void handleSendToTui(text)}
-                onClose={() => setShowPreview(false)}
-              />
-            </div>
-          </>
-        )}
 
         {showRight && (
           <>
@@ -1115,10 +2089,7 @@ export function App() {
             >
               <RightSidebar
                 session={focusedSession}
-                activeFilePath={
-                  previewTarget?.kind === "file" ? previewTarget.data.rel_path : null
-                }
-                forwardsRevision={forwardsRevision}
+                activeFilePath={activePreviewFilePath}
                 requestedTab={rightRequestedTab}
                 onOpenNewSession={() => {
                   if (activeProject) {
@@ -1128,12 +2099,28 @@ export function App() {
                     setShowAddModal(true);
                   }
                 }}
-                onSelectFile={handleSelectFile}
-                onSelectDiff={(repo, file, staged) =>
-                  void handleSelectDiff(repo, file, staged)
+                onSelectFile={(relPath, opts) => {
+                  if (opts?.startLine && focusedSession) {
+                    handleOpenFileFromLink(focusedSession.id, relPath, opts);
+                  } else {
+                    handleSelectFile(relPath, { pin: opts?.pin });
+                  }
+                }}
+                onSelectDiff={(repo, file, staged, opts) =>
+                  void handleSelectDiff(repo, file, staged, opts)
+                }
+                onSelectCommitDiff={(repo, commit, opts) =>
+                  void handleSelectCommitDiff(repo, commit, opts)
                 }
                 onQuickPasteRef={(relPath) => void handleSendToTui(`@${relPath} `)}
-                onRunCommand={(s, cmd) => void handleRunCommand(s, cmd)}
+                onSendToTui={(text) => void handleSendToTui(text)}
+                onDragStartFile={(sid, relPath) =>
+                  setDragPayload({ kind: "file", sessionId: sid, relPath })
+                }
+                onDragStartDiff={(sid, repoRelPath, filePath, staged = false) =>
+                  setDragPayload({ kind: "diff", sessionId: sid, repoRelPath, filePath, staged })
+                }
+                onDragEndWorkbench={() => setDragPayload(null)}
               />
             </div>
           </>
@@ -1162,9 +2149,43 @@ export function App() {
                     : "local"}
             </span>
           )}
+          {waitingSessions.length > 0 && (
+            <button
+              type="button"
+              className="status-btn status-approval"
+              onClick={handleJumpNextApproval}
+              title="Jump to next session awaiting approval (Alt+A)"
+            >
+              <span className="dot dot-warn dot-pulse" />
+              {waitingSessions.length} waiting approval
+            </button>
+          )}
         </div>
 
         <div className="statusbar-group">
+          {focusedSession &&
+            (focusedSession.node.kind === "ssh" ||
+              focusedSession.commands.length > 0 ||
+              focusedSession.forwards.length > 0) && (
+              <div style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  className={`status-btn ${showRunPopover ? "active" : ""}`}
+                  onClick={() => setShowRunPopover((v) => !v)}
+                  title="Directory commands, SSH port forwards & log tail"
+                >
+                  {focusedSession.node.kind === "ssh" ? "Forwards & Run" : "Commands"}
+                </button>
+                <StatusRunPopover
+                  open={showRunPopover}
+                  session={focusedSession}
+                  forwardsRevision={forwardsRevision}
+                  onClose={() => setShowRunPopover(false)}
+                  onRunCommand={(s, cmd) => void handleRunCommand(s, cmd)}
+                  onTailLog={(s, logPath) => void handleTailLog(s, logPath)}
+                />
+              </div>
+            )}
           <button
             type="button"
             className="status-btn"
@@ -1188,18 +2209,28 @@ export function App() {
         open={showCmdPalette}
         projects={projects}
         sessions={sessions}
+        waitingApprovalCount={waitingSessions.length}
         onClose={() => setShowCmdPalette(false)}
         onSelectProject={(projectId) => handleSelectProject(projectId)}
         onSelectSession={(projectId, sessionId) => {
           if (projectId !== activeProjectId) {
             setActiveProjectId(projectId);
           }
-          updateProjectView(projectId, (prev) => ({
-            ...prev,
-            activeSessionId: sessionId,
-            focusedSessionId: sessionId,
-          }));
+          updateProjectLayout(projectId, (prev) =>
+            focusOrOpenTerminalTab(prev, sessionId, { preview: false }),
+          );
         }}
+        onJumpNextApproval={handleJumpNextApproval}
+        onTriggerTerminalSearch={handleTriggerTerminalSearch}
+        onOpenQuickOpen={() => {
+          setQuickOpenMode("files");
+          setShowQuickOpen(true);
+        }}
+        onOpenWorkspaceSearch={() => {
+          setQuickOpenMode("text");
+          setShowQuickOpen(true);
+        }}
+        onToggleMaximizeStage={handleToggleMaximizeStage}
         onOpenAddProject={() => {
           setAddError(null);
           setShowAddModal(true);
@@ -1213,14 +2244,30 @@ export function App() {
           }
         }}
         onOpenSettings={() => setShowSettings(true)}
-        onToggleLeft={() => setShowLeft((v) => !v)}
-        onTogglePreview={() => setShowPreview((v) => !v)}
-        onToggleRight={() => setShowRight((v) => !v)}
+        onToggleLeft={toggleLeftSidebar}
+        onTogglePreview={togglePreviewStage}
+        onToggleRight={toggleRightSidebar}
         onToggleSplit={handleToggleSplit}
         onZoomDelta={(delta) =>
           setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: prev.uiZoom + delta }))
         }
         onZoomReset={() => setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: 100 }))}
+      />
+
+      <QuickOpenModal
+        open={showQuickOpen}
+        initialMode={quickOpenMode}
+        session={focusedSession}
+        onClose={() => setShowQuickOpen(false)}
+        onSelectFile={(relPath, lineNumber) => {
+          if (focusedSession) {
+            handleOpenFileFromLink(
+              focusedSession.id,
+              relPath,
+              lineNumber ? { startLine: lineNumber, pin: true } : { pin: true },
+            );
+          }
+        }}
       />
 
       <SettingsModal
@@ -1279,17 +2326,13 @@ export function App() {
             </div>
 
             {newProjMode === "ssh" && (
-              <div className="field">
-                <label htmlFor="project-ssh-host">SSH Host Alias (from ~/.ssh/config)</label>
-                <input
-                  id="project-ssh-host"
-                  list="harbor-ssh-hosts"
-                  value={newSshHost}
-                  onChange={(e) => setNewSshHost(e.target.value)}
-                  placeholder="gpu-dev"
-                  required
-                />
-              </div>
+              <SshTargetPicker
+                inputId="project-ssh-host"
+                value={newSshHost}
+                sshHosts={sshHosts}
+                onChange={setNewSshHost}
+                onSaveHost={handleSaveSshHost}
+              />
             )}
 
             {newProjMode === "remote_daemon" && (
@@ -1310,18 +2353,33 @@ export function App() {
                 <label htmlFor="project-path">
                   {newProjMode === "local" ? "Initial Directory Path" : "Remote Directory Path"}
                 </label>
-                <input
-                  id="project-path"
-                  value={newPath}
-                  onChange={(e) => setNewPath(e.target.value)}
-                  placeholder={
-                    newProjMode === "local"
-                      ? "/home/user/ws/my-project"
-                      : "/workspace/remote-proj"
-                  }
-                  autoFocus
-                  required
-                />
+                <div className="input-with-btn">
+                  <input
+                    id="project-path"
+                    value={newPath}
+                    onChange={(e) => setNewPath(e.target.value)}
+                    placeholder={
+                      newProjMode === "local"
+                        ? "/home/user/ws/my-project"
+                        : "/workspace/remote-proj"
+                    }
+                    autoFocus
+                    required
+                  />
+                  {newProjMode === "local" && canPickDirectory() && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => {
+                        void pickDesktopDirectory(newPath).then((picked) => {
+                          if (picked) setNewPath(picked);
+                        });
+                      }}
+                    >
+                      Browse
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1439,17 +2497,13 @@ export function App() {
             )}
 
             {sessionMode === "ssh" && (
-              <div className="field">
-                <label htmlFor="session-ssh-host">SSH Host Alias</label>
-                <input
-                  id="session-ssh-host"
-                  list="harbor-ssh-hosts"
-                  value={sessionSshHost}
-                  onChange={(e) => setSessionSshHost(e.target.value)}
-                  placeholder="gpu-dev"
-                  required
-                />
-              </div>
+              <SshTargetPicker
+                inputId="session-ssh-host"
+                value={sessionSshHost}
+                sshHosts={sshHosts}
+                onChange={setSessionSshHost}
+                onSaveHost={handleSaveSshHost}
+              />
             )}
 
             {sessionMode === "remote_daemon" && (
@@ -1467,16 +2521,31 @@ export function App() {
 
             <div className="field">
               <label htmlFor="session-path">Directory Path</label>
-              <input
-                id="session-path"
-                value={sessionPath}
-                onChange={(e) => setSessionPath(e.target.value)}
-                placeholder={
-                  sessionMode === "local" ? "/home/user/ws/proj" : "/workspace/remote-proj"
-                }
-                autoFocus
-                required
-              />
+              <div className="input-with-btn">
+                <input
+                  id="session-path"
+                  value={sessionPath}
+                  onChange={(e) => setSessionPath(e.target.value)}
+                  placeholder={
+                    sessionMode === "local" ? "/home/user/ws/proj" : "/workspace/remote-proj"
+                  }
+                  autoFocus
+                  required
+                />
+                {sessionMode === "local" && canPickDirectory() && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => {
+                      void pickDesktopDirectory(sessionPath).then((picked) => {
+                        if (picked) setSessionPath(picked);
+                      });
+                    }}
+                  >
+                    Browse
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="field">

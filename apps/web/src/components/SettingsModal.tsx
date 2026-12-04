@@ -4,8 +4,10 @@ import {
   DEFAULT_APPEARANCE,
   formatFontStackChoice,
   type AppearanceSettings,
+  type TerminalCursorStyle,
   type TerminalRendererMode,
 } from "../utils/appearance";
+import { getTerminalTheme, TERMINAL_THEMES } from "../utils/terminalThemes";
 
 interface SettingsModalProps {
   open: boolean;
@@ -99,8 +101,8 @@ export function SettingsModal({
               id="settings-font-size"
               type="range"
               min={11}
-              max={20}
-              step={0.5}
+              max={22}
+              step={1}
               value={appearance.terminalFontSize}
               onChange={(e) => setPatch({ terminalFontSize: Number(e.target.value) })}
               style={{ padding: 0, border: "none", background: "transparent" }}
@@ -121,6 +123,104 @@ export function SettingsModal({
               onChange={(e) => setPatch({ terminalLineHeight: Number(e.target.value) })}
               style={{ padding: 0, border: "none", background: "transparent" }}
             />
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+          <div className="field">
+            <label htmlFor="settings-letter-spacing">
+              Letter Spacing ({appearance.terminalLetterSpacing} px)
+            </label>
+            <input
+              id="settings-letter-spacing"
+              type="range"
+              min={-1}
+              max={2}
+              step={0.5}
+              value={appearance.terminalLetterSpacing}
+              onChange={(e) => setPatch({ terminalLetterSpacing: Number(e.target.value) })}
+              style={{ padding: 0, border: "none", background: "transparent" }}
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="settings-padding">
+              Terminal Padding ({appearance.terminalPadding} px)
+            </label>
+            <input
+              id="settings-padding"
+              type="range"
+              min={4}
+              max={18}
+              step={2}
+              value={appearance.terminalPadding}
+              onChange={(e) => setPatch({ terminalPadding: Number(e.target.value) })}
+              style={{ padding: 0, border: "none", background: "transparent" }}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+          <div className="field">
+            <label>Cursor Style & Blink</label>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div className="seg-tabs" style={{ padding: 0, borderBottom: "none", flex: 1 }}>
+                {(
+                  [
+                    ["bar", "Bar"],
+                    ["block", "Block"],
+                    ["underline", "Line"],
+                  ] as Array<[TerminalCursorStyle, string]>
+                ).map(([style, label]) => (
+                  <button
+                    key={style}
+                    type="button"
+                    className={`seg-tab ${appearance.terminalCursorStyle === style ? "active" : ""}`}
+                    onClick={() => setPatch({ terminalCursorStyle: style })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <label className="settings-check" title="Blink terminal cursor">
+                <input
+                  type="checkbox"
+                  checked={appearance.terminalCursorBlink}
+                  onChange={(e) => setPatch({ terminalCursorBlink: e.target.checked })}
+                />
+                <span>Blink</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="field">
+            <label>Typography & Selection</label>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, minHeight: 28 }}>
+              <label
+                className="settings-check"
+                title="Enables font ligatures (liga/calt); automatically uses the DOM renderer for multi-cell glyph shaping."
+              >
+                <input
+                  type="checkbox"
+                  aria-label="Enable font ligatures"
+                  checked={appearance.terminalLigatures}
+                  onChange={(e) => setPatch({ terminalLigatures: e.target.checked })}
+                />
+                <span>Ligatures (DOM)</span>
+              </label>
+              <label
+                className="settings-check"
+                title="Automatically copy text selected in the terminal to clipboard"
+              >
+                <input
+                  type="checkbox"
+                  aria-label="Copy selected text automatically"
+                  checked={appearance.copyOnSelect}
+                  onChange={(e) => setPatch({ copyOnSelect: e.target.checked })}
+                />
+                <span>Copy on Select</span>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -183,6 +283,72 @@ export function SettingsModal({
                 </button>
               ))}
             </div>
+          </div>
+        </div>
+
+        <div className="field">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <label>Terminal Color Theme ({TERMINAL_THEMES.length} Presets)</label>
+            {(appearance.terminalCustomBg || appearance.terminalCustomCursor) && (
+              <button
+                type="button"
+                className="mini-link-btn"
+                onClick={() => setPatch({ terminalCustomBg: null, terminalCustomCursor: null })}
+              >
+                Reset Custom Colors
+              </button>
+            )}
+          </div>
+          <div className="theme-grid">
+            {TERMINAL_THEMES.map((theme) => {
+              const selected = appearance.terminalTheme === theme.id;
+              return (
+                <button
+                  key={theme.id}
+                  type="button"
+                  className={`theme-card ${selected ? "active" : ""}`}
+                  onClick={() => setPatch({ terminalTheme: theme.id })}
+                  title={theme.description}
+                >
+                  <span className="theme-card-name">{theme.name}</span>
+                  <span className="theme-swatches" aria-hidden="true">
+                    {theme.swatches.map((hex, i) => (
+                      <span
+                        key={i}
+                        className="theme-swatch"
+                        style={{ backgroundColor: hex }}
+                      />
+                    ))}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="custom-color-row">
+            <label className="settings-check">
+              <span>Custom BG</span>
+              <input
+                type="color"
+                value={
+                  appearance.terminalCustomBg ||
+                  getTerminalTheme(appearance.terminalTheme).xterm.background ||
+                  "#141518"
+                }
+                onChange={(e) => setPatch({ terminalCustomBg: e.target.value })}
+              />
+            </label>
+            <label className="settings-check">
+              <span>Custom Cursor</span>
+              <input
+                type="color"
+                value={
+                  appearance.terminalCustomCursor ||
+                  getTerminalTheme(appearance.terminalTheme).xterm.cursor ||
+                  "#e5a05c"
+                }
+                onChange={(e) => setPatch({ terminalCustomCursor: e.target.value })}
+              />
+            </label>
           </div>
         </div>
 

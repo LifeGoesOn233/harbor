@@ -1,7 +1,10 @@
 import {
+  AlertTriangle,
   Columns2,
+  FileSearch,
   Folder,
   FolderPlus,
+  Maximize2,
   PanelLeft,
   PanelRight,
   Plus,
@@ -13,7 +16,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project, SessionSummary } from "../generated";
-import { sessionDotClass } from "../utils/sessionUi";
+import { SessionStateGlyph } from "./SessionStateBadge";
 
 interface CommandItem {
   id: string;
@@ -28,9 +31,15 @@ interface CommandPaletteProps {
   open: boolean;
   projects: Project[];
   sessions: SessionSummary[];
+  waitingApprovalCount: number;
   onClose: () => void;
   onSelectProject: (projectId: string) => void;
   onSelectSession: (projectId: string, sessionId: string) => void;
+  onJumpNextApproval: () => void;
+  onTriggerTerminalSearch: () => void;
+  onOpenQuickOpen?: () => void;
+  onOpenWorkspaceSearch?: () => void;
+  onToggleMaximizeStage: () => void;
   onOpenAddProject: () => void;
   onOpenNewSession: () => void;
   onOpenSettings: () => void;
@@ -46,9 +55,15 @@ export function CommandPalette({
   open,
   projects,
   sessions,
+  waitingApprovalCount,
   onClose,
   onSelectProject,
   onSelectSession,
+  onJumpNextApproval,
+  onTriggerTerminalSearch,
+  onOpenQuickOpen,
+  onOpenWorkspaceSearch,
+  onToggleMaximizeStage,
   onOpenAddProject,
   onOpenNewSession,
   onOpenSettings,
@@ -82,7 +97,7 @@ export function CommandPalette({
         label: s.title,
         hint: `${projName} · ${s.root_path}`,
         badge: s.node.kind === "remote_daemon" ? "NODE" : s.node.kind === "ssh" ? "SSH" : undefined,
-        icon: <span className={`dot ${sessionDotClass(s.state)}`} />,
+        icon: <SessionStateGlyph state={s.state} exitCode={s.exit_code} />,
         run: () => onSelectSession(s.project_id, s.id),
       });
     }
@@ -91,9 +106,20 @@ export function CommandPalette({
       out.push({
         id: `project:${p.id}`,
         label: `Switch to ${p.name}`,
-        hint: p.locations[0]?.root_path ?? "abstract project",
+        hint: p.locations[0]?.root_path ?? "No locations yet",
         icon: <Folder size={14} color="var(--accent)" />,
         run: () => onSelectProject(p.id),
+      });
+    }
+
+    if (waitingApprovalCount > 0) {
+      out.unshift({
+        id: "act:next-approval",
+        label: "Jump to Next Waiting Approval",
+        hint: `${waitingApprovalCount} waiting for approval`,
+        badge: "Alt+A",
+        icon: <AlertTriangle size={14} color="var(--status-warn)" />,
+        run: onJumpNextApproval,
       });
     }
 
@@ -108,9 +134,41 @@ export function CommandPalette({
       {
         id: "act:new-project",
         label: "Create Project",
-        hint: "Register a folder or abstract project group",
+        hint: "Add local, SSH, or Harbor Node project",
         icon: <FolderPlus size={14} />,
         run: onOpenAddProject,
+      },
+      {
+        id: "act:quick-open",
+        label: "Quick Open File",
+        hint: "Fuzzy find any file in active session workspace",
+        badge: "Ctrl+P",
+        icon: <FileSearch size={14} />,
+        run: () => onOpenQuickOpen?.(),
+      },
+      {
+        id: "act:workspace-search",
+        label: "Search in Workspace",
+        hint: "Full-text search across repositories",
+        badge: "Ctrl+Shift+P",
+        icon: <Search size={14} />,
+        run: () => onOpenWorkspaceSearch?.(),
+      },
+      {
+        id: "act:term-search",
+        label: "Find in Terminal",
+        hint: "Search active terminal buffer",
+        badge: "Ctrl+Shift+F",
+        icon: <Search size={14} />,
+        run: onTriggerTerminalSearch,
+      },
+      {
+        id: "act:max-stage",
+        label: "Toggle Maximize Terminal Stage",
+        hint: "Hide or restore sidebars and preview",
+        badge: "Ctrl+Shift+M",
+        icon: <Maximize2 size={14} />,
+        run: onToggleMaximizeStage,
       },
       {
         id: "act:settings",
@@ -181,9 +239,15 @@ export function CommandPalette({
   }, [
     projects,
     sessions,
+    waitingApprovalCount,
     query,
     onSelectProject,
     onSelectSession,
+    onJumpNextApproval,
+    onTriggerTerminalSearch,
+    onOpenQuickOpen,
+    onOpenWorkspaceSearch,
+    onToggleMaximizeStage,
     onOpenNewSession,
     onOpenAddProject,
     onOpenSettings,
