@@ -1,0 +1,32 @@
+services:
+  dev-remote:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: harbor-dev-remote
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:2222:22"
+      - "127.0.0.1:4748:4748"
+    environment:
+      # Optional: paste your public key or set HARBOR_DEV_PUBKEY in .env;
+      # fallback password for `harbor` user in this local-only loopback container is `harbor`.
+      HARBOR_DEV_PUBKEY: "${HARBOR_DEV_PUBKEY:-}"
+      GLM_API_KEY: "${GLM_API_KEY:-}"
+      GLM_ANTHROPIC_BASE_URL: "${GLM_ANTHROPIC_BASE_URL:-https://open.bigmodel.cn/api/anthropic}"
+      GLM_CODEX_BASE_URL: "${GLM_CODEX_BASE_URL:-https://open.bigmodel.cn/api/v1}"
+      GLM_MODEL: "${GLM_MODEL:-glm-5.3-flash}"
+      GLM_OPUS_MODEL: "${GLM_OPUS_MODEL:-glm-5.3}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      AGY_CUSTOM_MODEL_URL: "${AGY_CUSTOM_MODEL_URL:-}"
+    volumes:
+      - harbor-dev-remote-ws:/home/harbor/workspace
+      - harbor-dev-remote-git:/home/harbor/git-repos
+      - ../../target/release/harbor-daemon:/usr/local/bin/harbor-daemon:ro
+      - ${HARBOR_DEV_CLAUDE_BIN:-/dev/null}:/opt/host-bin/claude:ro
+      - ${HARBOR_DEV_CODEX_BIN:-/dev/null}:/opt/host-bin/codex:ro
+      - ${HARBOR_DEV_AGY_BIN:-/dev/null}:/opt/host-bin/agy:ro
+
+volumes:
+  harbor-dev-remote-ws:
+  harbor-dev-remote-git:

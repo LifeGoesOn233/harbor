@@ -56,3 +56,19 @@ capture-ui:
 release-build:
     cargo build --release -p harbor-daemon -p harbor-cli
     pnpm --filter @harbor/web build
+
+# Install Linux desktop entry (~/.local/share/applications/harbor.desktop)
+install-desktop:
+    bash scripts/install-desktop-linux.sh
+
+# Remove Linux desktop entry
+uninstall-desktop:
+    bash scripts/install-desktop-linux.sh --uninstall
+
+# Start persistent SSH + Harbor Node Docker test container
+dev-remote-up:
+    docker compose -f docker/dev-remote/compose.yml up -d --build
+
+# Stop persistent SSH + Harbor Node Docker test container
+dev-remote-down:
+    docker compose -f docker/dev-remote/compose.yml down

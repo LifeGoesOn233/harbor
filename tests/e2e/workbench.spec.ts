@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import fs from "node:fs";
+import path from "node:path";
 import {
   assertNoHorizontalOverflow,
   createTempFixtures,
@@ -41,6 +43,16 @@ test.afterAll(async () => {
   await daemon?.stop();
   fixtures?.cleanup();
 });
+
+async function focusProject(page: import("@playwright/test").Page, projectName: string) {
+  const group = page.locator(".project-group", { hasText: projectName });
+  const existingRow = group.locator(".sidebar-session-row").first();
+  if (await existingRow.isVisible().catch(() => false)) {
+    await existingRow.click();
+  } else {
+    await group.locator(".project-card").click();
+  }
+}
 
 test.describe("Harbor Web Workbench", () => {
   test("creates project, launches session, inspects files & git diff, and preserves layout bounds", async ({
@@ -116,8 +128,7 @@ test.describe("Harbor Web Workbench", () => {
     await ensureProjectRegistered(daemon.url, fixtures.betaPath, "proj-beta");
     await gotoHarbor(page, vite.url);
 
-    const alphaCard = page.locator(".project-card", { hasText: "proj-alpha" });
-    await alphaCard.click();
+    await focusProject(page, "proj-alpha");
 
     // Launch Shell #1 in proj-alpha (or attach if none exists yet)
     const emptyAlphaShell = page
@@ -135,22 +146,49 @@ test.describe("Harbor Web Workbench", () => {
     await typeInActiveTerminal(page, "echo HARBOR_ALPHA_KEEPALIVE_101", alphaSessionId);
     await waitForTerminalText(page, alphaSessionId, "HARBOR_ALPHA_KEEPALIVE_101");
 
-    // Select line range L2-L4 on README.md in PreviewStage and click To TUI
+    // README.md single-click opens as VS Code-style ephemeral italic preview; Preview toolbar actions live in .wb-pane-header (no redundant .preview-toolbar)
     await page.locator(".seg-tabs button", { hasText: /^Files$/ }).click();
     await page.locator(".tree-row", { hasText: "README.md" }).first().click();
     const preview = page.locator(".pane-preview");
+    await expect(preview.locator(".markdown-preview")).toContainText("Line 1: Harbor E2E Alpha");
+    await expect(preview.locator(".preview-toolbar")).toHaveCount(0);
+    await expect(preview.locator(".wb-pane-header").getByRole("button", { name: "To TUI" })).toBeVisible();
+
+    const readmeTabBtn = preview.locator(".wb-pane-tabs .wb-tab-preview", { hasText: "README.md" });
+    await expect(readmeTabBtn).toHaveAttribute("data-tab-preview", "true");
+
+    // Single-clicking .harbor.toml replaces the ephemeral preview tab in-place
+    await page.locator(".tree-row", { hasText: ".harbor.toml" }).first().click();
+    await expect(preview.locator(".wb-tab-preview")).toHaveCount(1);
+    const tomlTabBtn = preview.locator(".wb-pane-tabs .wb-tab-preview", { hasText: ".harbor.toml" });
+    await expect(tomlTabBtn).toHaveAttribute("data-tab-preview", "true");
+
+    // Double-clicking README.md in Explorer pins it as permanent (non-preview), so single-clicking .harbor.toml opens beside it
+    await page.locator(".tree-row", { hasText: "README.md" }).first().dblclick();
+    await expect(readmeTabBtn).toHaveAttribute("data-tab-preview", "false");
+    await page.locator(".tree-row", { hasText: ".harbor.toml" }).first().click();
+    await expect(preview.locator(".wb-tab-preview")).toHaveCount(2);
+    await expect(readmeTabBtn).toHaveAttribute("data-tab-preview", "false");
+    await expect(tomlTabBtn).toHaveAttribute("data-tab-preview", "true");
+
+    // Double-clicking the preview tab header promotes it to permanent, then close .harbor.toml so README.md is focused
+    await tomlTabBtn.dblclick();
+    await expect(tomlTabBtn).toHaveAttribute("data-tab-preview", "false");
+    await tomlTabBtn.locator(".tab-close-btn").click();
+    await expect(preview.locator(".wb-tab-preview")).toHaveCount(1);
+
+    await preview.getByRole("button", { name: "Source", exact: true }).click();
     await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
 
     await preview.locator("button.code-ln", { hasText: /^2$/ }).click();
     await preview.locator("button.code-ln", { hasText: /^4$/ }).click({ modifiers: ["Shift"] });
-    await preview.getByRole("button", { name: "To TUI" }).click();
+    await preview.locator(".wb-pane-header").getByRole("button", { name: "To TUI" }).click();
     await waitForTerminalText(page, alphaSessionId, "@README.md#L2-L4");
     await alphaPane.locator(".xterm-host").click();
     await page.keyboard.press("Control+c");
 
-    // Switch to proj-beta, spawn shell, write distinct output
-    const betaCard = page.locator(".project-card", { hasText: "proj-beta" });
-    await betaCard.click();
+    // Switch to proj-beta -> per-project isolation keeps proj-alpha tabs & preview separate
+    await focusProject(page, "proj-beta");
     const emptyBetaShell = page
       .locator(".agent-stage-body")
       .getByRole("button", { name: "Shell", exact: true });
@@ -165,22 +203,143 @@ test.describe("Harbor Web Workbench", () => {
 
     await typeInActiveTerminal(page, "echo HARBOR_BETA_202", betaSessionId);
     await waitForTerminalText(page, betaSessionId, "HARBOR_BETA_202");
+    await expect(preview).toBeHidden();
+    await expect(page.locator(`.wb-pane .tab-btn[data-session-id="${alphaSessionId}"]`)).toBeHidden();
 
-    // Switch back to proj-alpha -> original terminal buffer is still intact (Keep-Alive)
-    await alphaCard.click();
+    // Switch back to proj-alpha via its session row -> original terminal buffer AND preview file + L2-L4 selection are preserved
+    const alphaSidebarRow = page.locator(`.sidebar-session-row[data-session-id="${alphaSessionId}"]`);
+    await alphaSidebarRow.click();
     await expect(
       page.locator(`.terminal-pane-wrap[data-session-id="${alphaSessionId}"]`),
     ).toBeVisible();
     await waitForTerminalText(page, alphaSessionId, "HARBOR_ALPHA_KEEPALIVE_101");
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
+    await expect(preview.locator(".code-line.selected")).toHaveCount(3);
 
-    // Launch a second shell in proj-alpha and enable Split View
-    await launchSessionAndWait(page, () =>
+    // Closing and reopening Preview via tab close + Ctrl+E preserves the file
+    await preview.locator(".wb-tab-preview.active .tab-close-btn").click();
+    await expect(preview).toBeHidden();
+    await page.keyboard.press("Control+e");
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
+
+    // Wait for localStorage save, reload page, re-select alpha session -> layout v3 + preview & L2-L4 re-hydrate
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.localStorage.getItem("harbor.sessionPreviews.v1") ?? ""),
+      )
+      .toContain("README.md");
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.localStorage.getItem("harbor.workbenchLayouts.v3") ?? ""),
+      )
+      .toContain(alphaSessionId);
+    await page.reload();
+    await expect(page.locator(".daemon-pill .dot-ok")).toBeVisible();
+    await alphaSidebarRow.click();
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
+    await expect(preview.locator(".code-line.selected")).toHaveCount(3);
+
+    // Ctrl+Click a plain-text file link (README.md:5) in terminal -> jumps to Preview line 5
+    await preview.locator(".wb-tab-preview.active .tab-close-btn").click();
+    await expect(preview).toBeHidden();
+    await page.locator(`.wb-pane .tab-btn[data-session-id="${alphaSessionId}"]`).click();
+    await typeInActiveTerminal(
+      page,
+      "printf '\\033[2J\\033[HREADME.md:5 %s%s\\n' LINK READY",
+      alphaSessionId,
+    );
+    await waitForTerminalText(page, alphaSessionId, "LINKREADY");
+    const screenBox = await alphaPane.locator(".xterm-screen").boundingBox();
+    expect(screenBox).not.toBeNull();
+    if (screenBox) {
+      const linkX = screenBox.x + 24;
+      const linkY = screenBox.y + 9;
+      await page.mouse.move(linkX + 120, linkY + 40);
+      await page.mouse.move(linkX, linkY, { steps: 4 });
+      await expect(alphaPane.locator(".term-link-hint")).toContainText("README.md#L5");
+      await page.keyboard.down("Control");
+      await page.mouse.click(linkX, linkY);
+      await page.keyboard.up("Control");
+      await expect(preview).toBeVisible();
+      await expect(preview.locator(".code-line.selected")).toHaveAttribute("data-line", "5");
+    }
+
+    // Launch a second shell in proj-alpha, then verify non-destructive tab close & VS Code session preview/pinned tabs
+    const secondAlphaId = await launchSessionAndWait(page, () =>
       page.locator('button[title="New Shell in current directory"]').click(),
     );
-    await page.locator('button[title="Toggle Split TUI View (2 agents side by side)"]').click();
+    expect(secondAlphaId).not.toBe(alphaSessionId);
 
-    await expect(page.locator(".terminal-grid.split")).toBeVisible();
+    const alphaTabBtn = page.locator(`.wb-pane .tab-btn[data-session-id="${alphaSessionId}"]`);
+    const secondTabBtn = page.locator(`.wb-pane .tab-btn[data-session-id="${secondAlphaId}"]`);
+    const secondSidebarRow = page.locator(`.sidebar-session-row[data-session-id="${secondAlphaId}"]`);
+
+    // Close both tabs via × (sessions keep running in LeftSidebar!)
+    await alphaTabBtn.locator('button[aria-label^="Close tab "]').click();
+    await expect(alphaTabBtn).toBeHidden();
+    await expect(alphaSidebarRow).toBeVisible();
+    await expect(alphaSidebarRow).not.toHaveAttribute("data-session-state", "stopped");
+    await secondTabBtn.locator('button[aria-label^="Close tab "]').click();
+    await expect(secondTabBtn).toBeHidden();
+
+    // Single-click alphaSidebarRow -> opens as ephemeral preview tab with keep-alive buffer intact
+    await alphaSidebarRow.click();
+    await expect(alphaTabBtn).toHaveAttribute("data-tab-preview", "true");
+    await waitForTerminalText(page, alphaSessionId, "LINKREADY");
+
+    // Single-click secondSidebarRow -> replaces alpha's preview tab in-place
+    await secondSidebarRow.click();
+    await expect(alphaTabBtn).toBeHidden();
+    await expect(secondTabBtn).toHaveAttribute("data-tab-preview", "true");
+
+    // Double-click secondSidebarRow -> pins secondTabBtn; single-click alphaSidebarRow -> both coexist!
+    await secondSidebarRow.dblclick();
+    await expect(secondTabBtn).toHaveAttribute("data-tab-preview", "false");
+    await alphaSidebarRow.click();
+    await expect(secondTabBtn).toBeVisible();
+    await expect(alphaTabBtn).toHaveAttribute("data-tab-preview", "true");
+
+    // Portal-safe Drag & Drop: drag README.md preview tab over active portaled TerminalPane center -> mixed pinned tabs
+    const alphaTermPane = page.locator(".wb-pane", {
+      has: page.locator(`.tab-btn[data-session-id="${alphaSessionId}"]`),
+    });
+    const readmeTab = page.locator(".wb-pane .wb-tab-preview", { hasText: "README.md" }).first();
+    const termBodyBox = await alphaTermPane.locator(".wb-pane-body").boundingBox();
+    expect(termBodyBox).not.toBeNull();
+    if (termBodyBox) {
+      await readmeTab.dragTo(alphaTermPane.locator(".wb-pane-body"), {
+        targetPosition: {
+          x: Math.round(termBodyBox.width / 2),
+          y: Math.round(termBodyBox.height / 2),
+        },
+      });
+    }
+    await expect(alphaTermPane.locator(".wb-tab-preview", { hasText: "README.md" })).toBeVisible();
+
+    // Focus alpha terminal again, then drag same-project secondSidebarRow onto terminal pane bottom edge -> vertical split
+    await alphaTermPane.locator(`.tab-btn[data-session-id="${alphaSessionId}"]`).click();
+    await expect(
+      page.locator(`.terminal-pane-wrap[data-session-id="${alphaSessionId}"]`),
+    ).toBeVisible();
+    const postMergeBox = await alphaTermPane.locator(".wb-pane-body").boundingBox();
+    expect(postMergeBox).not.toBeNull();
+    if (postMergeBox) {
+      await secondSidebarRow.dragTo(alphaTermPane.locator(".wb-pane-body"), {
+        targetPosition: {
+          x: Math.round(postMergeBox.width / 2),
+          y: Math.round(postMergeBox.height * 0.88),
+        },
+      });
+    }
+    await expect(page.locator('.wb-split[data-split-direction="vertical"]').first()).toBeVisible();
     await expect(page.locator(".terminal-pane-wrap:visible")).toHaveCount(2);
+
+    // Split Right on the focused terminal pane -> horizontal split also works
+    await alphaTermPane.locator('button[aria-label="Split Right"]').click();
+    await expect(page.locator('.wb-split[data-split-direction="horizontal"]').first()).toBeVisible();
     await assertNoHorizontalOverflow(page);
   });
 
@@ -190,8 +349,7 @@ test.describe("Harbor Web Workbench", () => {
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
     await gotoHarbor(page, vite.url);
 
-    const alphaCard = page.locator(".project-card", { hasText: "proj-alpha" });
-    await alphaCard.click();
+    await focusProject(page, "proj-alpha");
 
     const emptyShell = page
       .locator(".agent-stage-body")
@@ -241,14 +399,587 @@ test.describe("Harbor Web Workbench", () => {
     await typeInActiveTerminal(page, "echo HARBOR_RESTARTED_OK", sessionId);
     await waitForTerminalText(page, sessionId, "HARBOR_RESTARTED_OK");
 
-    // Local .harbor.toml command via Run tab
-    await page.locator(".seg-tabs button", { hasText: /^Run$/ }).click();
+    // Local .harbor.toml command via StatusBar Commands popover
+    await page.locator(".statusbar button.status-btn", { hasText: /^Commands$/ }).click();
+    const statusPopover = page.locator(".status-popover");
+    await expect(statusPopover).toBeVisible();
     const cmdSessionId = await launchSessionAndWait(page, () =>
-      page.locator(".repo-card", { hasText: "Echo Marker" }).click(),
+      statusPopover.locator(".repo-card", { hasText: "Echo Marker" }).click(),
     );
 
     const cmdTab = page.locator(`.tab-btn[data-session-id="${cmdSessionId}"]`);
     await expect(cmdTab).toContainText("Echo Marker");
     await waitForTerminalText(page, cmdSessionId, "HARBOR_LOCAL_CMD_OK");
+  });
+
+  test("pins/renames projects and sessions persistently, searches terminal, splits vertically, maximizes stage, and jumps to approval", async ({
+    page,
+    request,
+  }) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await ensureProjectRegistered(daemon.url, fixtures.betaPath, "proj-beta");
+    await gotoHarbor(page, vite.url);
+
+    // Pin & rename proj-beta
+    const betaCard = page.locator(".project-card", { hasText: "proj-beta" });
+    await betaCard.hover();
+    await betaCard.locator('button[aria-label="Pin proj-beta"]').click();
+    await expect(page.locator(".project-card").first()).toContainText("proj-beta");
+
+    await page.locator(".project-card").first().hover();
+    await page.locator(".project-card").first().locator('button[aria-label="Rename project proj-beta"]').click();
+    await page.locator(".project-card .inline-rename-input").fill("proj-beta-pinned");
+    await page.locator(".project-card .inline-rename-input").press("Enter");
+    await expect(page.locator(".project-card").first()).toContainText("proj-beta-pinned");
+
+    // Ensure a session on proj-beta-pinned so we can jump to its approval later
+    const betaGroup = page.locator(".project-group", { hasText: "proj-beta-pinned" });
+    const betaExistingRow = betaGroup.locator(".sidebar-session-row").first();
+    if (await betaExistingRow.isVisible().catch(() => false)) {
+      await betaExistingRow.click();
+    } else {
+      await betaGroup.locator(".project-card").click();
+    }
+    const emptyBetaPinShell = page
+      .locator(".agent-stage-body")
+      .getByRole("button", { name: "Shell", exact: true });
+    const betaSessionId = await launchSessionAndWait(page, async () => {
+      if (await emptyBetaPinShell.isVisible().catch(() => false)) {
+        await emptyBetaPinShell.click();
+      } else {
+        await page.locator('button[title="New Shell in current directory"]').click();
+      }
+    });
+
+    // Switch to proj-alpha via an existing session if present, launch session, verify CLI/OSC 7501 dynamic title, then manual rename locks title
+    const alphaGroup = page.locator(".project-group", { hasText: "proj-alpha" });
+    const alphaExistingRow = alphaGroup.locator(".sidebar-session-row").first();
+    if (await alphaExistingRow.isVisible().catch(() => false)) {
+      await alphaExistingRow.click();
+    } else {
+      await alphaGroup.locator(".project-card").click();
+    }
+    const alphaSessionId = await launchSessionAndWait(page, () =>
+      page.locator('button[title="New Shell in current directory"]').click(),
+    );
+    const alphaTab = page.locator(`.tab-btn[data-session-id="${alphaSessionId}"]`);
+    const alphaRow = page.locator(`.sidebar-session-row[data-session-id="${alphaSessionId}"]`);
+    await typeInActiveTerminal(page, "printf '\\033]7501;title=Agy · Fix Velocity\\007'", alphaSessionId);
+    await expect(alphaTab).toContainText("Agy · Fix Velocity");
+    await expect(alphaRow).toContainText("Agy · Fix Velocity");
+
+    // Manual inline rename persists & locks against subsequent CLI/OSC overwrites
+    await alphaTab.locator(".tree-name").dblclick();
+    await alphaTab.locator(".inline-rename-input").fill("Primary Build");
+    await alphaTab.locator(".inline-rename-input").press("Enter");
+    await expect(alphaTab).toContainText("Primary Build");
+    await typeInActiveTerminal(page, "printf '\\033]7501;title=Should Not Override\\007'", alphaSessionId);
+    await expect(alphaTab).toContainText("Primary Build");
+
+    // Click active project row to collapse sessions, click again to expand
+    const alphaCardSelected = page.locator(".project-card", { hasText: "proj-alpha" });
+    await expect(alphaRow).toBeVisible();
+    await alphaCardSelected.click();
+    await expect(alphaRow).toBeHidden();
+    await alphaCardSelected.click();
+    await expect(alphaRow).toBeVisible();
+
+    // Reload and confirm pin + renames + reorder persisted in Hub SQLite
+    await page.reload();
+    await expect(page.locator(".daemon-pill")).toContainText("daemon v");
+    await expect(page.locator(".project-card").first()).toContainText("proj-beta-pinned");
+
+    const alphaId = await page.locator(".project-card", { hasText: "proj-alpha" }).getAttribute("data-project-id");
+    const betaId = await page.locator(".project-card", { hasText: "proj-beta-pinned" }).getAttribute("data-project-id");
+    expect(alphaId && betaId).toBeTruthy();
+    await betaCard.hover();
+    await betaCard.locator('button[aria-label="Unpin proj-beta-pinned"]').click();
+    await expect(betaCard.locator('button[aria-label="Pin proj-beta-pinned"]')).toBeVisible();
+    const reorderRes = await request.post(`${daemon.url}/api/projects/reorder`, {
+      data: { project_ids: [alphaId!, betaId!] },
+    });
+    expect(reorderRes.ok()).toBeTruthy();
+    await page.reload();
+    await expect(page.locator(".project-card").first()).toContainText("proj-alpha");
+
+    await page.locator(`.sidebar-session-row[data-session-id="${alphaSessionId}"]`).click();
+    await expect(page.locator(`.tab-btn[data-session-id="${alphaSessionId}"]`)).toContainText(
+      "Primary Build",
+    );
+
+    // In-terminal search (isolated per session)
+    await typeInActiveTerminal(page, "echo HARBOR_SEARCH_MARKER_991", alphaSessionId);
+    await waitForTerminalText(page, alphaSessionId, "HARBOR_SEARCH_MARKER_991");
+    await page.locator('button[aria-label="Find in terminal"]').click();
+    const alphaPane = page.locator(`.terminal-pane-wrap[data-session-id="${alphaSessionId}"]`);
+    const searchInput = alphaPane.locator(".term-search-input");
+    await expect(searchInput).toBeVisible();
+    await searchInput.fill("HARBOR_SEARCH_MARKER_991");
+    await expect(alphaPane.locator(".term-search-count")).toContainText(/^1\/[1-9]/);
+
+    // Switching to another session must keep that session's Find closed (#9)
+    await page.locator(`.sidebar-session-row[data-session-id="${betaSessionId}"]`).click();
+    const betaPane = page.locator(`.terminal-pane-wrap[data-session-id="${betaSessionId}"]`);
+    await expect(betaPane.locator(".term-search-bar")).toBeHidden();
+
+    // Switch back to alpha -> Find was open there -> press Escape to close cleanly
+    await page.locator(`.sidebar-session-row[data-session-id="${alphaSessionId}"]`).click();
+    await expect(searchInput).toBeVisible();
+    await searchInput.press("Escape");
+    await expect(alphaPane.locator(".term-search-bar")).toBeHidden();
+
+    // Vertical split (Split Down) & stage maximize/restore
+    const alphaPaneBox = page.locator(".wb-pane", {
+      has: page.locator(`.tab-btn[data-session-id="${alphaSessionId}"]`),
+    });
+    await alphaPaneBox.locator('button[aria-label="Split Down"]').click();
+    await expect(page.locator('.wb-split[data-split-direction="vertical"]')).toBeVisible();
+
+    await page.locator('button[aria-label="Maximize Terminal Stage"]').first().click();
+    await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeHidden();
+    await page.locator('button[aria-label="Restore Stage"]').first().click();
+    await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeVisible();
+
+    // Approval jump from footer chip back to proj-beta-pinned's waiting session
+    const hookRes = await request.post(`${daemon.url}/api/hooks/agent`, {
+      data: {
+        session_id: betaSessionId,
+        state: "waiting_approval",
+        message: "Phase 1A approval jump check",
+      },
+    });
+    expect(hookRes.ok()).toBeTruthy();
+
+    const approvalBtn = page.locator(".status-btn.status-approval");
+    await expect(approvalBtn).toBeVisible();
+    // State-driven badge appears on the project row right edge without idle [0] box
+    await expect(
+      page.locator(".project-card", { hasText: "proj-beta-pinned" }).locator(".state-chip-warn"),
+    ).toBeVisible();
+    await approvalBtn.click();
+    await expect(page.locator(".project-card.selected")).toContainText("proj-beta-pinned");
+    await expect(
+      page.locator(`.terminal-pane-wrap[data-session-id="${betaSessionId}"]`),
+    ).toBeVisible();
+
+    // Terminal color theme picker in Settings updates --bg-terminal CSS var live
+    await page.locator('button[aria-label="Appearance, Nerd Fonts and Zoom Settings"]').click();
+    const modal = page.locator(".modal");
+    await expect(modal).toBeVisible();
+    await modal.getByRole("button", { name: "Tokyo Night" }).click();
+    const bgTerm = await page.evaluate(() =>
+      document.documentElement.style.getPropertyValue("--bg-terminal").trim(),
+    );
+    expect(bgTerm).toBe("#1a1b26");
+    await modal.getByRole("button", { name: "Done" }).click();
+  });
+
+  test("deduplicates overlapping OSC 8 Ctrl+Click links, constrains/zooms Markdown images, and drives multi-repo Git actions", async ({
+    page,
+  }) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+
+    // Prepare an oversized SVG & valid 1x1 PNG + Markdown report referencing workspace images
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "chart.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="240"><rect width="1600" height="240" fill="#38bdd4"/></svg>\n',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "pixel.png"),
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+X8sAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    );
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "plot-report.md"),
+      "# Plot Report\n\n![oversized chart](chart.svg)\n",
+      "utf8",
+    );
+
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    const emptyShell = page
+      .locator(".agent-stage-body")
+      .getByRole("button", { name: "Shell", exact: true });
+    const sessionId = await launchSessionAndWait(page, async () => {
+      if (await emptyShell.isVisible().catch(() => false)) {
+        await emptyShell.click();
+      } else {
+        await page.locator('button[title="New Shell in current directory"]').click();
+      }
+    });
+    const pane = page.locator(`.terminal-pane-wrap[data-session-id="${sessionId}"]`);
+
+    // 1. P0-1: Overlapping OSC 8 file:// hyperlink + plain text must trigger /fs/read ONLY ONCE on Ctrl+Click
+    let readCount = 0;
+    const onReq = (req: import("@playwright/test").Request) => {
+      if (req.url().includes("/fs/read") && req.url().includes("README.md")) {
+        readCount += 1;
+      }
+    };
+    page.on("request", onReq);
+
+    await typeInActiveTerminal(
+      page,
+      `printf '\\033[2J\\033[H\\033]8;;file://${fixtures.alphaPath}/README.md#L3\\033\\\\README.md:3\\033]8;;\\033\\\\ %s%s\\n' OSC READY`,
+      sessionId,
+    );
+    await waitForTerminalText(page, sessionId, "OSCREADY");
+    const preview = page.locator(".pane-preview");
+    if (await preview.isVisible().catch(() => false)) {
+      await preview.locator(".wb-tab-preview.active .tab-close-btn").click();
+      await expect(preview).toBeHidden();
+    }
+
+    readCount = 0;
+    const screenBox = await pane.locator(".xterm-screen").boundingBox();
+    expect(screenBox).not.toBeNull();
+    if (screenBox) {
+      const linkX = screenBox.x + 24;
+      const linkY = screenBox.y + 9;
+      await page.mouse.move(linkX, linkY);
+      await page.keyboard.down("Control");
+      await page.mouse.click(linkX, linkY);
+      await page.keyboard.up("Control");
+      await expect(preview).toBeVisible();
+      await expect(preview.locator(".code-line.selected")).toHaveAttribute("data-line", "3");
+      await page.waitForTimeout(150);
+      expect(readCount).toBe(1);
+    }
+    page.off("request", onReq);
+
+    // 2. P0-2: Markdown image loads via /fs/raw, fits container bounds, opens lightbox, and standalone PNG renders
+    await page.locator(".seg-tabs button", { hasText: /^Files$/ }).click();
+    await page.locator('button[aria-label="Refresh Explorer"]').click();
+    await page.locator(".tree-row", { hasText: "plot-report.md" }).first().click();
+
+    const mdImg = preview.locator(".markdown-preview img");
+    await expect(mdImg).toBeVisible();
+    await expect
+      .poll(() => mdImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0))
+      .toBeTruthy();
+
+    const mdContainerBox = await preview.locator(".markdown-preview").boundingBox();
+    const mdImgBox = await mdImg.boundingBox();
+    expect(mdContainerBox && mdImgBox).toBeTruthy();
+    if (mdContainerBox && mdImgBox) {
+      expect(mdImgBox.width).toBeLessThanOrEqual(mdContainerBox.width);
+      expect(mdImgBox.height).toBeLessThanOrEqual(465);
+    }
+
+    await mdImg.click();
+    await expect(page.locator(".image-lightbox-backdrop")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".image-lightbox-backdrop")).toBeHidden();
+
+    await page.locator(".tree-row", { hasText: "pixel.png" }).first().click();
+    const standaloneImg = preview.locator(".image-preview-stage img");
+    await expect(standaloneImg).toBeVisible();
+    await expect
+      .poll(() =>
+        standaloneImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0),
+      )
+      .toBeTruthy();
+
+    // 3. P0-3: Multi-repo Git panel interactions (expand clean repo -> commit diff, stage/unstage/commit, branch create)
+    await page.locator(".seg-tabs button", { hasText: /^Git/ }).click();
+    const repoUiCard = page.locator('.repo-card[data-repo-path="repo-ui"]');
+    const repoCoreCard = page.locator('.repo-card[data-repo-path="repo-core"]');
+    await expect(repoUiCard.locator(".repo-name")).toHaveText("repo-ui");
+    await expect(repoCoreCard.locator(".repo-name")).toHaveText("repo-core");
+
+    // Expand clean repo-ui -> view initial commit -> click to open commit diff in PreviewStage
+    await repoUiCard.locator(".repo-header-row").click();
+    const initCommitBtn = repoUiCard.locator(".git-commit-row", { hasText: "initial" });
+    await expect(initCommitBtn).toBeVisible();
+    await initCommitBtn.click();
+    await expect(preview).toContainText("uiVersion = 1");
+
+    // Stage -> Unstage -> Stage & Commit on dirty repo-core
+    await repoCoreCard.locator('button[aria-label="Stage src/lib.rs"]').click();
+    await expect(repoCoreCard.locator('[data-git-section="staged"] .tree-row')).toContainText(
+      "src/lib.rs",
+    );
+    await repoCoreCard.locator('button[aria-label="Unstage src/lib.rs"]').click();
+    await expect(repoCoreCard.locator('[data-git-section="changes"] .tree-row')).toContainText(
+      "src/lib.rs",
+    );
+
+    await repoCoreCard
+      .locator('input[aria-label="Commit message for repo-core"]')
+      .fill("e2e: commit core changes");
+    await repoCoreCard.getByRole("button", { name: "Stage & Commit" }).click();
+    await expect(repoCoreCard).toContainText("Working tree clean");
+    await expect(
+      repoCoreCard.locator(".git-commit-row", { hasText: "e2e: commit core changes" }),
+    ).toBeVisible();
+
+    // Create & switch branch inline on repo-core
+    await repoCoreCard.locator(".repo-branch-pill").click();
+    await expect(repoCoreCard.locator(".git-branch-popover")).toBeVisible();
+    await repoCoreCard
+      .locator('.git-branch-popover input[placeholder="New branch name…"]')
+      .fill("feat/e2e-branch");
+    await repoCoreCard.locator(".git-branch-popover").getByRole("button", { name: "Create" }).click();
+    await expect(repoCoreCard.locator(".repo-branch-pill")).toContainText("feat/e2e-branch");
+  });
+
+  test("covers Wave 1-4 features: fold-only projects, state views/archive, terminal polish, SSH parser, Quick Open, multi-tab preview, JSON tree, split diff, review annotations, and inline CodeMirror edit/save", async ({
+    page,
+    request,
+  }) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await ensureProjectRegistered(daemon.url, fixtures.betaPath, "proj-beta");
+
+    // Prepare JSON fixture & fresh unstaged edit in repo-core so Wave 4 JSON Tree & Split Diff have deterministic inputs
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "config.json"),
+      JSON.stringify({ app: "harbor", features: { splitDiff: true, port: 4747 } }, null, 2),
+    );
+    const libPath = path.join(fixtures.alphaPath, "repo-core", "src", "lib.rs");
+    fs.writeFileSync(
+      libPath,
+      `${fs.readFileSync(libPath, "utf8")}\npub fn wave4_marker() -> &'static str { "wave4-search-token" }\n`,
+    );
+
+    await gotoHarbor(page, vite.url);
+
+    // Ensure proj-alpha has an active session selected
+    const alphaGroup = page.locator(".project-group", { hasText: "proj-alpha" });
+    const alphaCard = alphaGroup.locator(".project-card");
+    const existingAlphaSession = alphaGroup.locator(".sidebar-session-row").first();
+    let alphaSid: string;
+    if (await existingAlphaSession.isVisible().catch(() => false)) {
+      alphaSid = (await existingAlphaSession.getAttribute("data-session-id"))!;
+      await existingAlphaSession.click();
+    } else {
+      await alphaCard.click();
+      alphaSid = await launchSessionAndWait(page, () =>
+        page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
+      );
+    }
+
+    // Also ensure a second session exists on proj-alpha for Archive/Unarchive & State Views
+    const secondSid = await launchSessionAndWait(page, () =>
+      page.locator('button[title="New Shell in current directory"]').click(),
+    );
+
+    // Switch back to alphaSid via sidebar row and verify clicking populated .project-card only folds/unfolds
+    await page.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`).click();
+    await expect(
+      page.locator(`.terminal-pane-wrap[data-session-id="${alphaSid}"]`),
+    ).toBeVisible();
+    await alphaCard.click(); // collapse
+    await expect(page.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`)).toBeHidden();
+    await expect(
+      page.locator(`.terminal-pane-wrap[data-session-id="${alphaSid}"]`),
+    ).toBeVisible();
+    await alphaCard.click(); // expand
+    await expect(page.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`)).toBeVisible();
+
+    // Wave 1: State Views (Needs Input / Done) & Session Archive -> Archived tab -> Unarchive
+    const hookWaitRes = await request.post(`${daemon.url}/api/hooks/agent`, {
+      data: { session_id: alphaSid, state: "waiting_approval", message: "Review wave4" },
+    });
+    expect(hookWaitRes.ok()).toBeTruthy();
+    const hookDoneRes = await request.post(`${daemon.url}/api/hooks/agent`, {
+      data: { session_id: secondSid, state: "done", message: "Wave4 ready" },
+    });
+    expect(hookDoneRes.ok()).toBeTruthy();
+
+    const sidebar = page.locator('aside[aria-label="Projects and Sessions"]');
+    await sidebar.getByRole("tab", { name: /^States/ }).click();
+    await expect(
+      sidebar.locator('[data-state-group="needs_input"] .sidebar-session-row', {
+        hasText: /.*/,
+      }).first(),
+    ).toBeVisible();
+    await expect(
+      sidebar.locator(`[data-state-group="needs_input"] [data-session-id="${alphaSid}"]`),
+    ).toBeVisible();
+    await expect(
+      sidebar.locator(`[data-state-group="done"] [data-session-id="${secondSid}"]`),
+    ).toBeVisible();
+
+    // Archive secondSid -> moves to Archived tab & stops -> Unarchive restores it
+    await sidebar.getByRole("tab", { name: /^Projects$/ }).click();
+    const secondRow = sidebar.locator(`.sidebar-session-row[data-session-id="${secondSid}"]`);
+    await secondRow.hover();
+    await secondRow.locator('button[aria-label^="Archive "]').click();
+    await expect(secondRow).toBeHidden();
+
+    await sidebar.getByRole("tab", { name: /^Archived/ }).click();
+    const archivedRow = sidebar.locator(`.sidebar-session-row[data-session-id="${secondSid}"]`);
+    await expect(archivedRow).toBeVisible();
+    await expect(archivedRow).toHaveAttribute("data-session-state", "stopped");
+    await archivedRow.hover();
+    await archivedRow.locator('button[aria-label^="Unarchive "]').click();
+    await sidebar.getByRole("tab", { name: /^Projects$/ }).click();
+    await expect(sidebar.locator(`.sidebar-session-row[data-session-id="${secondSid}"]`)).toBeVisible();
+
+    // Keep alphaSid focused
+    await sidebar.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`).click();
+
+    // Wave 2: Settings Modal (10 themes, ligatures toggle, cursor style) + Terminal Right-Click Context Menu
+    await page.locator('button[aria-label="Appearance, Nerd Fonts and Zoom Settings"]').click();
+    const settingsModal = page.locator(".modal", { hasText: "Appearance & Terminal Settings" });
+    await expect(settingsModal).toBeVisible();
+    await expect(settingsModal.getByRole("button", { name: "Gruvbox Dark" })).toBeVisible();
+    await expect(settingsModal.getByRole("button", { name: "Dracula" })).toBeVisible();
+    await settingsModal.getByRole("checkbox", { name: "Enable font ligatures" }).click();
+    await settingsModal.getByRole("button", { name: "Block", exact: true }).click();
+    await settingsModal.getByRole("button", { name: "Done", exact: true }).click();
+    await expect(settingsModal).toBeHidden();
+
+    const activeTermHost = page
+      .locator(`.terminal-pane-wrap[data-session-id="${alphaSid}"] .xterm-host`)
+      .first();
+    await activeTermHost.click({ button: "right" });
+    const ctxMenu = page.locator(".term-context-menu");
+    await expect(ctxMenu).toBeVisible();
+    await ctxMenu.getByRole("button", { name: "Find in Terminal" }).click();
+    await expect(page.locator(".term-search-bar")).toBeVisible();
+    await page.locator(".term-search-input").press("Escape");
+
+    // Wave 3: SSH Command Parser in Create Project modal
+    await page.locator('button[title="Create Project"]').click();
+    const addModal = page.locator(".modal");
+    await addModal.getByRole("button", { name: "Remote SSH", exact: true }).click();
+    await addModal
+      .locator("#project-ssh-host")
+      .fill("ssh -p 2222 ubuntu@10.0.0.5 -i ~/.ssh/id_ed25519");
+    await expect(addModal.locator(".ssh-parsed-box")).toContainText("ubuntu@10.0.0.5:2222");
+    await expect(addModal.locator(".ssh-parsed-box")).toContainText("~/.ssh/id_ed25519");
+    await addModal.getByRole("button", { name: "Cancel", exact: true }).click();
+
+    // Wave 4: Quick Open (Ctrl+P), Multi-Tab Preview, Full-Text Search (Ctrl+Shift+P), JSON Tree, Split Diff, Review Annotations, CodeMirror Edit & Save
+    await page.keyboard.press("Control+p");
+    const quickModal = page.locator(".quick-open-modal");
+    await expect(quickModal).toBeVisible();
+    await quickModal.locator('input[aria-label="Quick open file"]').fill("repo-core/src/lib.rs");
+    const libItem = quickModal.locator(".cmd-item", { hasText: "repo-core/src/lib.rs" }).first();
+    await expect(libItem).toBeVisible();
+    await libItem.click();
+
+    const preview = page.locator(".pane-preview");
+    await expect(preview).toBeVisible();
+    await expect(preview).toContainText("wave4_marker");
+    // Git gutter line marker appears on added line in repo-core/src/lib.rs (Source + CodeMirror Edit)
+    await expect(preview.locator('.code-line[data-git-change="added"]').first()).toBeVisible();
+    await preview.getByRole("button", { name: "Edit", exact: true }).click();
+    await expect(preview.locator('.cm-git-gutter [data-git-change="added"]').first()).toBeVisible();
+    await preview.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(preview.locator('[data-testid="cm-editor-host"]')).toBeHidden();
+
+    // Open README.md as second tab -> Option A reuses the existing right preview pane (still 2 .wb-pane total)
+    await page.keyboard.press("Control+p");
+    await quickModal.locator('input[aria-label="Quick open file"]').fill("README.md");
+    const readmeItem = quickModal.locator(".cmd-item", { hasText: "README.md" }).first();
+    await expect(readmeItem).toBeVisible();
+    await readmeItem.click();
+    await expect(page.locator(".wb-pane")).toHaveCount(2);
+    await expect(page.locator(".wb-pane .wb-tab-preview")).toHaveCount(2);
+
+    // Switch back to lib.rs tab
+    await page.locator(".wb-pane .wb-tab-preview", { hasText: "lib.rs" }).click();
+    await expect(preview).toContainText("wave4_marker");
+
+    // Full-Text Workspace Search (Ctrl+Shift+P)
+    await page.keyboard.press("Control+Shift+p");
+    await expect(quickModal).toBeVisible();
+    await quickModal
+      .locator('input[aria-label="Search workspace text"]')
+      .fill("wave4-search-token");
+    const matchItem = quickModal.locator(".cmd-item", { hasText: "repo-core/src/lib.rs" }).first();
+    await expect(matchItem).toBeVisible();
+    await matchItem.click();
+    await expect(preview.locator(".code-line.selected")).toContainText("wave4-search-token");
+
+    // JSON Tree view + Source toggle
+    await page.keyboard.press("Control+p");
+    await quickModal.locator('input[aria-label="Quick open file"]').fill("config.json");
+    await quickModal.locator(".cmd-item", { hasText: "config.json" }).first().click();
+    await expect(preview.locator('[data-testid="json-tree-viewer"]')).toBeVisible();
+    await expect(preview.locator('[data-testid="json-tree-viewer"]')).toContainText("harbor");
+    await preview.getByRole("button", { name: "Source", exact: true }).click();
+    await expect(preview.locator(".code-viewer")).toContainText('"splitDiff": true');
+
+    // Zed/VS Code CodeMirror Merge Diff viewer (Unified & Split, no raw diff --git lines)
+    await page.locator(".seg-tabs button", { hasText: /^Git/ }).click();
+    const repoCoreCard = page.locator('.repo-card[data-repo-path="repo-core"]');
+    await repoCoreCard.locator('[data-git-section="changes"] .tree-row', { hasText: "src/lib.rs" }).click();
+    const cmDiff = preview.locator('[data-testid="cm-diff-viewer"]');
+    await expect(cmDiff).toBeVisible();
+    await expect(cmDiff).toContainText("wave4_marker");
+    await expect(cmDiff).not.toContainText("diff --git");
+    await preview.getByRole("button", { name: "Split", exact: true }).click();
+    await expect(cmDiff.locator(".cm-mergeView")).toBeVisible();
+
+    // Inline Review Annotations -> Send Review (1) to TUI
+    await page.locator(".wb-pane .wb-tab-preview", { hasText: "README.md" }).click();
+    await expect(preview.locator(".markdown-preview")).toBeVisible();
+    await preview.getByRole("button", { name: "Source", exact: true }).click();
+    await preview.locator("button.code-ln", { hasText: /^1$/ }).click();
+    await preview.getByRole("button", { name: "Annotate", exact: true }).click();
+    await preview
+      .locator('.annotation-composer input[placeholder*="review comment"]')
+      .fill("Check header wording");
+    await preview.locator(".annotation-composer").getByRole("button", { name: "Add", exact: true }).click();
+    await expect(preview.locator(".preview-annotations-bar")).toContainText("@README.md#L1");
+    await preview.getByRole("button", { name: /Send Review \(1\) to TUI/ }).click();
+    await waitForTerminalText(page, alphaSid, "@README.md#L1: Check header wording");
+
+    // Inline CodeMirror Edit + Save persists to disk
+    await preview.getByRole("button", { name: "Edit", exact: true }).click();
+    const cmContent = preview.locator('[data-testid="cm-editor-host"] .cm-content');
+    await expect(cmContent).toBeVisible();
+    await cmContent.click();
+    await page.keyboard.press("Control+a");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText("# Updated by Wave 4 E2E\nSaved from Harbor PreviewStage.\n");
+    await preview.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(preview.locator('[data-testid="cm-editor-host"]')).toBeHidden();
+    await expect(preview).toContainText("Updated by Wave 4 E2E");
+    await preview.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(preview.locator(".markdown-preview")).toContainText("Updated by Wave 4 E2E");
+    expect(fs.readFileSync(path.join(fixtures.alphaPath, "README.md"), "utf8")).toContain(
+      "Updated by Wave 4 E2E",
+    );
+
+    // Phase 1.5 TODO Panel (#5) & Project Archive/Unarchive (#6)
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "TODO.md"),
+      "# Sprint\n\n- [ ] Verify Phase 1.5 TODO toggle\n",
+      "utf8",
+    );
+    await page.locator(".seg-tabs button", { hasText: /^TODO$/ }).click();
+    const todoRow = page.locator(".todo-item-row", { hasText: "Verify Phase 1.5 TODO toggle" });
+    await expect(todoRow).toBeVisible();
+    await todoRow.locator("button.todo-check-btn").click();
+    await expect
+      .poll(() => fs.readFileSync(path.join(fixtures.alphaPath, "TODO.md"), "utf8"))
+      .toContain("- [x] Verify Phase 1.5 TODO toggle");
+    // Re-show completed task via `+1 done` button, then send TODO ref to TUI
+    await page.locator(".todo-panel-head .mini-toggle-btn").click();
+    await expect(todoRow).toBeVisible();
+    await todoRow.locator('button[aria-label^="Send TODO"]').click();
+    await waitForTerminalText(page, alphaSid, "@TODO.md#L3");
+
+    // Project Archive -> Archived tab -> Unarchive
+    const betaCard = sidebar.locator(".project-card", { hasText: "proj-beta" });
+    await betaCard.hover();
+    await betaCard.locator('button[aria-label^="Archive project "]').click();
+    await expect(betaCard).toBeHidden();
+    await sidebar.getByRole("tab", { name: /^Archived/ }).click();
+    const archivedProj = sidebar.locator('.project-card[data-project-archived="true"]', {
+      hasText: "proj-beta",
+    });
+    await expect(archivedProj).toBeVisible();
+    await archivedProj.hover();
+    await archivedProj.locator('button[aria-label^="Unarchive project "]').click();
+    await sidebar.getByRole("tab", { name: /^Projects$/ }).click();
+    await expect(sidebar.locator(".project-card", { hasText: "proj-beta" })).toBeVisible();
   });
 });

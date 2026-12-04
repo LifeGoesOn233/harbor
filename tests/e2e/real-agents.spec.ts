@@ -244,6 +244,7 @@ test.describe.serial("Harbor real-agent acceptance (Claude Code + Codex CLI with
     await page.locator(".tree-row", { hasText: "README.md" }).first().click();
     const preview = page.locator(".pane-preview");
     await expect(preview).toContainText("HARBOR_SECRET_CODENAME=ALBATROSS-749");
+    await preview.getByRole("button", { name: "Source", exact: true }).click();
     await preview.locator("button.code-ln", { hasText: /^1$/ }).click();
     await preview.getByRole("button", { name: "To TUI" }).click();
 

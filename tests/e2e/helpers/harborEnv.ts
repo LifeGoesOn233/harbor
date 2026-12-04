@@ -11,11 +11,10 @@ export function resolveBinary(name: "harbor-daemon" | "harbor"): string {
   const candidates = [
     path.join(repoRoot, "target", "debug", exe),
     path.join(repoRoot, "target", "release", exe),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
+  ].filter((candidate) => fs.existsSync(candidate));
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    return candidates[0];
   }
   throw new Error(
     `Missing binary ${exe} in target/debug or target/release. Run: cargo build -p harbor-daemon -p harbor-cli`,

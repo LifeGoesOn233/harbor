@@ -64,8 +64,10 @@ test.describe("Harbor Electron Desktop Shell", () => {
       },
     });
 
+    const pageErrors: string[] = [];
     try {
       const win = await electronApp.firstWindow();
+      win.on("pageerror", (err) => pageErrors.push(err.message));
       await win.waitForLoadState("domcontentloaded");
       await expect(win).toHaveTitle(/Harbor/);
 
@@ -75,18 +77,24 @@ test.describe("Harbor Electron Desktop Shell", () => {
             runtime?: string;
             daemonUrl?: string;
             notify?: (p: unknown) => void;
+            dialog?: { pickDirectory?: (p?: string) => Promise<string | null> };
+            shell?: { openPath?: (p: string) => Promise<string | null> };
           };
         }).__HARBOR_DESKTOP__;
         return {
           runtime: b?.runtime ?? null,
           daemonUrl: b?.daemonUrl ?? null,
           hasNotify: typeof b?.notify === "function",
+          hasPickDirectory: typeof b?.dialog?.pickDirectory === "function",
+          hasOpenPath: typeof b?.shell?.openPath === "function",
         };
       });
       expect(bridgeInfo).toEqual({
         runtime: "electron",
         daemonUrl: daemon.url,
         hasNotify: true,
+        hasPickDirectory: true,
+        hasOpenPath: true,
       });
 
       await expect(win.locator(".daemon-pill")).toContainText("daemon v");
@@ -110,6 +118,13 @@ test.describe("Harbor Electron Desktop Shell", () => {
       );
       await typeInActiveTerminal(win, "echo ELECTRON_SMOKE_OK_77", firstSessionId);
       await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
+      // Regression guard for @xterm/xterm requestMode DECRQM minifier ReferenceError
+      await typeInActiveTerminal(
+        win,
+        "printf '\\033[?2026$p\\033[?2027$pHARBOR_DECRQM_OK\\n'",
+        firstSessionId,
+      );
+      await waitForTerminalText(win, firstSessionId, "HARBOR_DECRQM_OK");
 
       // Trigger preload notify bridge safely
       await win.evaluate(
@@ -151,6 +166,7 @@ test.describe("Harbor Electron Desktop Shell", () => {
         win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`),
       ).toBeVisible();
       await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
+      expect(pageErrors).toEqual([]);
     } finally {
       await electronApp.close();
     }

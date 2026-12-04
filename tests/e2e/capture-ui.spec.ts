@@ -280,6 +280,8 @@ test.describe("Harbor UI Snapshot Gallery", () => {
 
     await page.locator(".tree-row", { hasText: "README.md" }).first().click();
     const preview = page.locator(".pane-preview");
+    await expect(preview.locator(".markdown-preview")).toContainText("Line 1: Harbor E2E Alpha");
+    await preview.getByRole("button", { name: "Source", exact: true }).click();
     await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
     await preview.locator("button.code-ln", { hasText: /^2$/ }).click();
     await preview.locator("button.code-ln", { hasText: /^4$/ }).click({ modifiers: ["Shift"] });
@@ -316,9 +318,9 @@ test.describe("Harbor UI Snapshot Gallery", () => {
     await waitForTerminalText(page, shell2, "Secondary Agent Pane Ready");
 
     // Run short local command that exits cleanly so sidebar also displays an exited dot
-    await page.locator(".seg-tabs button", { hasText: /^Run$/ }).click();
+    await page.locator(".statusbar button.status-btn", { hasText: /^Commands$/ }).click();
     const cmdId = await launchSessionAndWait(page, () =>
-      page.locator(".repo-card", { hasText: "Echo Marker" }).click(),
+      page.locator(".status-popover .repo-card", { hasText: "Echo Marker" }).click(),
     );
     await expect(page.locator(`.sidebar-session-row[data-session-id="${cmdId}"]`)).toHaveAttribute(
       "data-session-state",
@@ -327,8 +329,8 @@ test.describe("Harbor UI Snapshot Gallery", () => {
 
     // Enable split view between shell1 & shell2 and set distinct hook/OSC states
     await page.locator(`.tab-btn[data-session-id="${shell1}"]`).click();
-    await page.locator('button[title="Toggle Split TUI View (2 agents side by side)"]').click();
-    await expect(page.locator(".terminal-grid.split")).toBeVisible();
+    await page.locator('button[aria-label="Split Right"]').first().click();
+    await expect(page.locator('.wb-split[data-split-direction="horizontal"]')).toBeVisible();
 
     await typeInActiveTerminal(
       page,
@@ -355,8 +357,7 @@ test.describe("Harbor UI Snapshot Gallery", () => {
 
     // 06: Docker Fake SSH + SFTP browsing + active Port Forward
     if (fakeSsh) {
-      await page.locator('button[title="Toggle Split TUI View (2 agents side by side)"]').click();
-      await page.locator('button[title="New Session"]').click();
+      await page.locator('button[aria-label="New Session"]').first().click();
       await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
       const sshSessionId = await launchSessionAndWait(page, () =>
         page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
@@ -365,15 +366,11 @@ test.describe("Harbor UI Snapshot Gallery", () => {
       await waitForTerminalText(page, sshSessionId, "Remote GPU Shell Connected");
 
       await page.locator(".seg-tabs button", { hasText: /^Files$/ }).click();
-      await expect(
-        page.locator(".session-context-pill", { hasText: "fake-gpu:/home/harbor/workspace" }),
-      ).toBeVisible();
-
       await page.locator(".tree-row", { hasText: "README.md" }).first().click();
       await expect(preview).toContainText("Harbor Remote Workspace Fixture");
 
-      await page.locator(".seg-tabs button", { hasText: /^Run$/ }).click();
-      const fwdCard = page.locator(".repo-card", { hasText: "Test API" });
+      await page.locator(".statusbar button.status-btn", { hasText: /^Forwards & Run$/ }).click();
+      const fwdCard = page.locator(".status-popover .repo-card", { hasText: "Test API" });
       await fwdCard.getByRole("button", { name: "Start" }).click();
       await expect(fwdCard.getByRole("button", { name: "Stop" })).toBeVisible();
       await expect(fwdCard.locator(".dot-ok")).toBeVisible();
@@ -439,9 +436,15 @@ test.describe("Harbor UI Snapshot Gallery", () => {
       await win.waitForLoadState("domcontentloaded");
       await expect(win.locator(".daemon-pill .dot-ok")).toBeVisible();
 
-      const alphaCard = win.locator(".project-card", { hasText: "proj-alpha" });
+      const alphaGroup = win.locator(".project-group", { hasText: "proj-alpha" });
+      const alphaCard = alphaGroup.locator(".project-card");
       await expect(alphaCard).toBeVisible();
-      await alphaCard.click();
+      const existingSessionRow = alphaGroup.locator(".sidebar-session-row").first();
+      if (await existingSessionRow.isVisible().catch(() => false)) {
+        await existingSessionRow.click();
+      } else {
+        await alphaCard.click();
+      }
       const emptyShell = win
         .locator(".agent-stage-body")
         .getByRole("button", { name: "Shell", exact: true });
@@ -449,7 +452,9 @@ test.describe("Harbor UI Snapshot Gallery", () => {
         await launchSessionAndWait(win, () => emptyShell.click());
       }
       await win.locator(".tree-row", { hasText: "README.md" }).first().click();
-      await expect(win.locator(".pane-preview")).toContainText("Line 1: Harbor E2E Alpha");
+      await expect(win.locator(".pane-preview .markdown-preview")).toContainText(
+        "Line 1: Harbor E2E Alpha",
+      );
 
       await snap(
         win,
