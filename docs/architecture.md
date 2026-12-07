@@ -11,8 +11,8 @@
 
 ### 1.2 六条核心原则
 1. **Agent-First（主角反转）**：TUI Agent 终端永远占据中心主舞台；文件树、代码预览、多仓 Diff 审阅围绕 Agent 形成反馈闭环，而非把 Agent 塞进编辑器的角落。
-2. **Layout-Agnostic（零约束项目目录）**：一个 Project 本质上就是磁盘上的任意根目录，不强制目录结构——普通单仓、多仓目录、Bare Repo Pool Worktree 组合目录、甚至非 Git 目录全部开箱即用。
-3. **Daemon 与 UI 彻底解耦**：后台常驻独立的 Rust Daemon（`harbor-daemon`）持有所有 PTY 进程与状态；前端（Electron + React/TS）只是薄客户端。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
+2. **Layout-Agnostic（零约束项目目录）**：Project 是可为空的逻辑分组。Session 绑定节点与工作目录，支持任意目录结构——普通单仓、多仓目录、Bare Repo Pool Worktree 组合目录、甚至非 Git 目录全部开箱即用。
+3. **Daemon 与 UI 彻底解耦**：daemon 负责数据和操作，前端负责交互和呈现。daemon 持有 PTY 与共享状态，前端保存本机外观和布局偏好。接口设计见 [ADR 0004](adr/0004-daemon-frontend-responsibilities.md)。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
 4. **Remote 渐进式零侵入**：远程默认走纯标准 **SSH + SFTP**（直接复用 `~/.ssh/config` 与 SSH Agent），**远端无需安装任何 Daemon**，优先满足远端文件查看、日志排查、部署运行与端口转发；架构上为未来可选 Remote Daemon 预留平滑扩展口。
 5. **统一驱动抽象**：本地文件系统与远端 SFTP 共享同一套 `WorkspaceFs` Trait，本地文件与远端文件复用完全一致的文件树与预览窗口。
 6. **Review-to-Agent 闭环**：在代码预览、多仓 Diff 或远端日志中选定内容或写下行级批注，一键通过终端 **Bracketed Paste** 注入指定 TUI Agent，避免手工复制粘贴。
@@ -26,7 +26,7 @@
 ```mermaid
 erDiagram
     REPO_POOL ||--o{ BARE_REPO : "contains (optional)"
-    PROJECT ||--o{ GIT_REPO_REF : "auto-discovers (0..N)"
+    SESSION ||--o{ GIT_REPO_REF : "auto-discovers (0..N)"
     BARE_REPO ||--o{ GIT_REPO_REF : "backs worktree"
     PROJECT ||--o{ REMOTE_TARGET : "attaches (0..K)"
     PROJECT ||--o{ SESSION : "runs (0..L)"
@@ -45,7 +45,6 @@ erDiagram
     PROJECT {
         string id
         string name
-        string root_path
         bool pinned
     }
     GIT_REPO_REF {
@@ -64,7 +63,8 @@ erDiagram
         string id
         string kind
         string harness_id
-        string cwd
+        string node_ref
+        string root_path
         string state
     }
 ```
@@ -83,16 +83,17 @@ erDiagram
 
 ### 2.3 配置与持久化分层
 - **全局应用状态（SQLite：`~/.local/share/harbor/state.db` 或 macOS `~/Library/Application Support/harbor/state.db`）**：
-  - 已注册的 `Projects` 列表、排序、置顶与 UI 面板状态；
+  - 已注册的 `Projects` 列表、排序与置顶；
   - 全局 `RepoPool` 路径配置与缓存元数据；
   - `Agent Presets`（Claude Code / Codex / Agy CLI / 自定义 CLI 的启动命令、参数、恢复命令与 Hook 模板）；
   - Session 元数据与最近打开记录。
-- **可选项目级声明配置（`<project_root>/.harbor.toml`，非强制）**：
+- **前端本机偏好**：字体、字号、面板与 Tab 布局由客户端保存。
+- **可选工作目录声明配置（`<session_root>/.harbor.toml`，非强制）**：
   - 不存在时零报错，所有功能正常；
   - 存在时可声明该项目挂载的 `Remote Targets`、常用部署/构建命令、端口转发预设、额外链接的外部 Repo 路径（类 `.code-workspace`），便于纳入版本控制或跨机器同步。
 
 ```toml
-# 示例：<project_root>/.harbor.toml（全部字段均可选）
+# 示例：<session_root>/.harbor.toml（全部字段均可选）
 name = "proj-a"
 
 [[remotes]]
@@ -152,7 +153,7 @@ cmd = "cargo test"
    - 默认在纯跑 Agent 时可一键折叠（释放最大终端面积）；
    - 点击右侧文件树、Git 变更、搜索结果、远端日志或端口转发链接时自动展开；
    - 统一承载 5 类视图：**代码高亮/轻编辑**（`highlight.js` → 后续可升级 CodeMirror 6 / Monaco）、**多仓分组 Diff 审阅**（统一 Diff + 后续 `@pierre/diffs` 行级批注）、**Markdown / 图片 / SVG 预览**、**实时日志流（Tail）**、**端口转发 Web 预览**。
-4. **右侧边栏（当前 Project 上下文浏览器，`Cmd/Ctrl+J`）**：
+4. **右侧边栏（当前 Session 工作目录浏览器，`Cmd/Ctrl+J`）**：
    - 顶部内置 **Environment Switcher**（一键在 `Local` 与各个 `Remote Target` 之间切换）；
    - 切到 `Local` 时展示本地多仓文件树、多仓 Git Changes（按 Repo 分组，支持 `+ Worktree`、Stage/Commit/切换分支）、`ripgrep` 全局搜索；
    - 切到某个 `Remote Target` 时，同一套 UI 切换为 **SFTP 远端文件树**、远端日志快捷入口、预设部署命令与 SSH 端口转发开关。
@@ -161,7 +162,7 @@ cmd = "cargo test"
 - **文件/选区 → TUI**：在文件树点击引用或在预览器选中代码行范围，触发后以 **Bracketed Paste** 模式将 `@rel/path.rs#L12-L40` 插入当前聚焦的 TUI 输入框（多行不会误触发回车）。
 - **Diff 批注 → TUI**：在多仓 Diff 视图对多处代码行留下 Review 批注，点击「发送到 Agent」即可汇总成带文件路径、行号与 diff 上下文的 Markdown 指令直接喂给 Claude / Codex / Agy。
 - **远端日志 → 本地 TUI**：在远端 SSH 预览窗口选中一段报错日志，一键引用发给本地 TUI Agent 定位根因。
-- **外部 IDE 逃生舱**：需要重度调试或 LSP 重构时，支持一键在 VS Code / Cursor / Zed 中打开当前 Project 或指定文件。
+- **外部 IDE 逃生舱**：需要重度调试或 LSP 重构时，支持一键在 VS Code / Cursor / Zed 中打开当前 Session 工作目录或指定文件。
 
 ---
 
