@@ -114,7 +114,7 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-family: var(--font-mono);
+  font-family: var(--font-ui-detail);
   font-size: var(--ui-text-11-5);
   overflow: hidden;
   text-overflow: ellipsis;

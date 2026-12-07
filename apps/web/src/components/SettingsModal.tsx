@@ -309,6 +309,33 @@ export function SettingsModal({
         </div>
 
         <div className="field">
+          <label htmlFor="settings-ui-font-family">Workbench Font Family</label>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input
+              id="settings-ui-font-family"
+              list="harbor-ui-fonts"
+              value={appearance.uiFontFamily}
+              onChange={(e) => setPatch({ uiFontFamily: e.target.value })}
+              placeholder="System default"
+              style={{ flex: 1, minWidth: 0 }}
+            />
+            <datalist id="harbor-ui-fonts">
+              <option value="system-ui" />
+              <option value="sans-serif" />
+              <option value="serif" />
+              <option value="monospace" />
+            </datalist>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setPatch({ uiFontFamily: DEFAULT_APPEARANCE.uiFontFamily })}
+            >
+              Reset Workbench Font Family
+            </button>
+          </div>
+        </div>
+
+        <div className="field">
           <label htmlFor="settings-ui-font-size">Workbench Font Size ({appearance.uiFontSize} px)</label>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input

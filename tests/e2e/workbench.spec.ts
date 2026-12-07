@@ -170,13 +170,14 @@ test.describe("Harbor Web Workbench", () => {
     await expect(image).toBeVisible();
   });
 
-  test("workbench font size previews, persists and resets independently of terminal and zoom", async ({ page }, info) => {
+  test("workbench font family and size preview, persist and reset independently of terminal, code and zoom", async ({ page }, info) => {
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
     await gotoHarbor(page, vite.url);
     await focusProject(page, "proj-alpha");
     if (!(await page.locator(".terminal-pane-wrap:visible").count())) {
       await launchSessionAndWait(page, () => page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
     }
+    const family = page.getByLabel("Workbench Font Family", { exact: true });
     const settings = page.getByRole("button", { name: "Appearance, Font and Shortcuts Settings" });
     const ui = page.locator("#settings-ui-font-size");
     const term = page.locator(".terminal-pane-wrap:visible .xterm-rows").first();
@@ -186,6 +187,15 @@ test.describe("Harbor Web Workbench", () => {
     await settings.click();
     await expect(ui).toHaveValue("13");
     await page.getByRole("button", { name: "DOM", exact: true }).click();
+    const codeFamily = '"Harbor Test Mono", monospace';
+    const defaultFamily = await tab.evaluate(node => getComputedStyle(node).fontFamily);
+    await page.locator("#settings-font-family").fill(codeFamily);
+    await expect(tab).toHaveCSS("font-family", defaultFamily);
+    await family.fill("Georgia, serif");
+    await expect(sidebar).toHaveCSS("font-family", "Georgia, serif");
+    await expect(tab).toHaveCSS("font-family", "Georgia, serif");
+    await expect(page.locator(".statusbar")).toHaveCSS("font-family", "Georgia, serif");
+    await expect(term).toHaveCSS("font-family", codeFamily);
     await page.locator("#settings-font-size").press("ArrowRight");
     await page.getByTitle("Zoom In", { exact: true }).click();
     await expect(term).toHaveCSS("font-size", "15px");
@@ -210,9 +220,13 @@ test.describe("Harbor Web Workbench", () => {
     await tab.click({ button: "right" });
     const menu = page.getByRole("button", { name: "Close Other Tabs", exact: true });
     await expect(menu).toBeVisible();
+    await expect(menu).toHaveCSS("font-family", "Georgia, serif");
     const largeMenu = await fontSize(menu);
     await page.screenshot({ path: info.outputPath("workbench-font-size.png") });
     const sessionId = await tab.getAttribute("data-session-id");
+    await page.keyboard.press("Escape");
+    await page.locator(".tree-row", { hasText: ".harbor.toml" }).first().click();
+    await expect(page.locator(".pane-preview .cm-content")).toHaveCSS("font-family", codeFamily);
     await page.reload();
     await page.locator(".seg-tab", { hasText: /^States/ }).click();
     await page.locator(`.sidebar-session-row[data-session-id="${sessionId}"]`).click();
@@ -220,6 +234,13 @@ test.describe("Harbor Web Workbench", () => {
     await settings.click();
     await expect(ui).toHaveValue("18");
     expect(await fontSize(sidebar)).toBeCloseTo(initialSidebar * 18 / 13, 2);
+    await expect(family).toHaveValue("Georgia, serif");
+    await expect(tab).toHaveCSS("font-family", "Georgia, serif");
+    await page.getByRole("button", { name: "Reset Workbench Font Family" }).click();
+    await expect(tab).toHaveCSS("font-family", defaultFamily);
+    await expect(sidebar).toHaveCSS("font-family", defaultFamily);
+    await expect(term).toHaveCSS("font-family", codeFamily);
+    await expect(ui).toHaveValue("18");
     await page.getByRole("button", { name: "Reset Workbench Font Size" }).click();
     await expect(ui).toHaveValue("13");
     expect(await fontSize(tab)).toBeCloseTo(initialTab, 2);
