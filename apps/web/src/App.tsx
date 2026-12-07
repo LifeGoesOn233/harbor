@@ -1493,17 +1493,15 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
 
   const handleSendToTui = async (text: string, targetSessionId?: string) => {
     const sid = targetSessionId ?? effectivePasteSessionId;
-    if (!sid) return;
+    if (!sid) throw new Error("No running session selected");
+    await harborApi.pasteSession(sid, { text, submit: false });
     if (activeProject) {
-      updateProjectLayout(activeProject.id, (prev) =>
-        pinTerminalTabBySession(prev, sid),
-      );
+      updateProjectLayout(activeProject.id, (prev) => pinTerminalTabBySession(prev, sid));
     }
-    try {
-      await harborApi.pasteSession(sid, { text, submit: false });
-    } catch {
-      // ignore
-    }
+  };
+
+  const sendFromSidebar = (text: string) => {
+    void handleSendToTui(text).catch((err) => setSpawnError(`Paste failed: ${String(err)}`));
   };
 
   const startResize = (
@@ -1926,9 +1924,6 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
               [sessionKey]: (prev[sessionKey] ?? []).filter((a) => a.id !== id),
             }))
           }
-          onClearAnnotations={(sessionKey) =>
-            setAnnotationsBySession((prev) => ({ ...prev, [sessionKey]: [] }))
-          }
           onUpdatePreviewViewMeta={(sid, previewKey, patch) =>
             updateSessionPreview(sid, (prev) => {
               const nextTabs = (prev.tabs ?? []).map((t) =>
@@ -1963,8 +1958,8 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
               { preview: true },
             );
           }}
-          onSendToTui={(text) => void handleSendToTui(text)}
-          onSendToSession={(sessionId, text) => void handleSendToTui(text, sessionId)}
+          onSendToTui={handleSendToTui}
+          onSendToSession={(sessionId, text) => handleSendToTui(text, sessionId)}
         />
 
         {showRight && (
@@ -2007,8 +2002,8 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
                 onSelectCommitDiff={(repo, commit, opts) =>
                   void handleSelectCommitDiff(repo, commit, opts)
                 }
-                onQuickPasteRef={(relPath) => void handleSendToTui(`@${relPath} `)}
-                onSendToTui={(text) => void handleSendToTui(text)}
+                onQuickPasteRef={(relPath) => sendFromSidebar(`@${relPath} `)}
+                onSendToTui={sendFromSidebar}
                 onDragStartFile={(sid, relPath) =>
                   setDragPayload({ kind: "file", sessionId: sid, relPath })
                 }

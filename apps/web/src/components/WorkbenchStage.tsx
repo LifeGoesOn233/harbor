@@ -145,7 +145,6 @@ export interface WorkbenchStageProps {
   onPreviewFileSaved: (sessionId: string, relPath: string, nextContent: string, newSize: number) => void;
   onAddAnnotation: (sessionKey: string, annotation: PreviewAnnotation) => void;
   onRemoveAnnotation: (sessionKey: string, id: string) => void;
-  onClearAnnotations: (sessionKey: string) => void;
   onUpdatePreviewViewMeta: (
     sessionId: string,
     previewKey: string,
@@ -158,8 +157,8 @@ export interface WorkbenchStageProps {
     filePath: string | undefined,
     staged: boolean,
   ) => void;
-  onSendToTui: (text: string) => void;
-  onSendToSession: (sessionId: string, text: string) => void;
+  onSendToTui: (text: string) => Promise<void>;
+  onSendToSession: (sessionId: string, text: string) => Promise<void>;
 }
 
 function computeDropZone(rect: DOMRect, clientX: number, clientY: number): DropZone {
@@ -230,7 +229,6 @@ export function WorkbenchStage({
   onPreviewFileSaved,
   onAddAnnotation,
   onRemoveAnnotation,
-  onClearAnnotations,
   onUpdatePreviewViewMeta,
   onPreviewScrollChange,
   onToggleDiffStaged,
@@ -615,7 +613,6 @@ export function WorkbenchStage({
         annotations={annotationsBySession[tab.sessionId] ?? []}
         onAddAnnotation={(ann) => onAddAnnotation(tab.sessionId, ann)}
         onRemoveAnnotation={(id) => onRemoveAnnotation(tab.sessionId, id)}
-        onClearAnnotations={() => onClearAnnotations(tab.sessionId)}
         onUpdateViewMeta={(patch) =>
           onUpdatePreviewViewMeta(tab.sessionId, tab.previewKey, patch)
         }
