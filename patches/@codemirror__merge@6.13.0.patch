@@ -1,0 +1,164 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index b447e0181868c4203ea38ace69049b0cf11a6ce1..774d1f8c0894970a8c62e1051210763755140d2e 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -795,6 +795,7 @@ function configChanged(s1, s2) {
+ }
+ const changedLine = view.Decoration.line({ class: "cm-changedLine" });
+ const changedText = view.Decoration.mark({ class: "cm-changedText" });
++const partialText = view.Decoration.mark({ class: "cm-changedText cm-inlineFragment" });
+ const inserted = view.Decoration.mark({ tagName: "ins", class: "cm-insertedLine" });
+ const deleted = view.Decoration.mark({ tagName: "del", class: "cm-deletedLine" });
+ const changedLineGutterMarker = new class extends view.GutterMarker {
+@@ -827,7 +828,7 @@ function buildChunkDeco(chunk, doc, isA, highlight, builder, gutterBuilder) {
+                     let nextTo = from + (isA ? nextChange.toA : nextChange.toB);
+                     let chFrom = Math.max(pos, nextFrom), chTo = Math.min(lineEnd, nextTo);
+                     if (chFrom < chTo)
+-                        builder.add(chFrom, chTo, changedText);
++                        builder.add(chFrom, chTo, chFrom > pos || chTo < lineEnd ? partialText : changedText);
+                     if (nextTo < lineEnd)
+                         changeI++;
+                     else
+@@ -1514,7 +1515,7 @@ function unifiedMergeView(config) {
+             highlightChanges: config.highlightChanges !== false,
+             markGutter: config.gutter !== false,
+             syntaxHighlightDeletions: config.syntaxHighlightDeletions !== false,
+-            syntaxHighlightDeletionsMaxLength: 3000,
++            syntaxHighlightDeletionsMaxLength: config.syntaxHighlightDeletionsMaxLength ?? 3000,
+             deletedChunkMaxLines: 2000,
+             mergeControls: (_a = config.mergeControls) !== null && _a !== void 0 ? _a : true,
+             overrideChunk: config.allowInlineDiffs ? overrideChunkInline : undefined,
+@@ -1564,9 +1565,10 @@ class DeletionWidget extends view.WidgetType {
+     toDOM(view) { return this.dom || (this.dom = this.buildDOM(view)); }
+ }
+ function deletionWidget(state, chunk, hideContent) {
++    let grammar = state.facet(language.language);
+     let known = DeletionWidgets.get(chunk.changes);
+-    if (known)
+-        return known;
++    if (known && known.grammar === grammar)
++        return known.deco;
+     let buildDOM = (view) => {
+         let conf = state.facet(mergeConfig);
+         let dom = document.createElement("div");
+@@ -1595,7 +1597,7 @@ function deletionWidget(state, chunk, hideContent) {
+             return dom;
+         let orig = view.state.field(originalDoc);
+         let text = orig.sliceString(chunk.fromA, chunk.endA);
+-        let lang = conf.syntaxHighlightDeletions && state.facet(language.language);
++        let lang = conf.syntaxHighlightDeletions && grammar;
+         let line = makeLine();
+         let changes = chunk.changes, changeI = 0, inside = false;
+         function makeLine() {
+@@ -1613,6 +1615,11 @@ function deletionWidget(state, chunk, hideContent) {
+                     continue;
+                 }
+                 let nextStop = to, nodeCls = cls + (inside ? " cm-deletedText" : ""), flip = false;
++                if (inside) {
++                    let bounds = orig.lineAt(chunk.fromA + at), change = changes[changeI];
++                    if (chunk.fromA + change.fromA > bounds.from || chunk.fromA + change.toA < bounds.to)
++                        nodeCls += " cm-inlineFragment";
++                }
+                 let newline = text.indexOf("\n", at);
+                 if (newline > -1 && newline < to)
+                     nextStop = newline;
+@@ -1683,7 +1690,7 @@ function deletionWidget(state, chunk, hideContent) {
+         side: -1,
+         widget: new DeletionWidget(buildDOM)
+     });
+-    DeletionWidgets.set(chunk.changes, deco);
++    DeletionWidgets.set(chunk.changes, { grammar, deco });
+     return deco;
+ }
+ /**
+@@ -1738,7 +1745,7 @@ function buildDeletedChunks(state$1) {
+ const deletedChunks = state.StateField.define({
+     create: state => buildDeletedChunks(state),
+     update(deco, tr) {
+-        return tr.state.field(ChunkField, false) != tr.startState.field(ChunkField, false) ? buildDeletedChunks(tr.state) : deco;
++        return tr.state.field(ChunkField, false) != tr.startState.field(ChunkField, false) || tr.state.facet(language.language) !== tr.startState.facet(language.language) ? buildDeletedChunks(tr.state) : deco;
+     },
+     provide: f => view.EditorView.decorations.from(f)
+ });
+diff --git a/dist/index.js b/dist/index.js
+index 9a5cac7c392c9e9437fd9c9c3310ef3cea3ac5f6..93da4d3c263ddfb4ea02a2d8e00a739ba1a9e654 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -793,6 +793,7 @@ function configChanged(s1, s2) {
+ }
+ const changedLine = /*@__PURE__*/Decoration.line({ class: "cm-changedLine" });
+ const changedText = /*@__PURE__*/Decoration.mark({ class: "cm-changedText" });
++const partialText = /*@__PURE__*/Decoration.mark({ class: "cm-changedText cm-inlineFragment" });
+ const inserted = /*@__PURE__*/Decoration.mark({ tagName: "ins", class: "cm-insertedLine" });
+ const deleted = /*@__PURE__*/Decoration.mark({ tagName: "del", class: "cm-deletedLine" });
+ const changedLineGutterMarker = /*@__PURE__*/new class extends GutterMarker {
+@@ -825,7 +826,7 @@ function buildChunkDeco(chunk, doc, isA, highlight, builder, gutterBuilder) {
+                     let nextTo = from + (isA ? nextChange.toA : nextChange.toB);
+                     let chFrom = Math.max(pos, nextFrom), chTo = Math.min(lineEnd, nextTo);
+                     if (chFrom < chTo)
+-                        builder.add(chFrom, chTo, changedText);
++                        builder.add(chFrom, chTo, chFrom > pos || chTo < lineEnd ? partialText : changedText);
+                     if (nextTo < lineEnd)
+                         changeI++;
+                     else
+@@ -1512,7 +1513,7 @@ function unifiedMergeView(config) {
+             highlightChanges: config.highlightChanges !== false,
+             markGutter: config.gutter !== false,
+             syntaxHighlightDeletions: config.syntaxHighlightDeletions !== false,
+-            syntaxHighlightDeletionsMaxLength: 3000,
++            syntaxHighlightDeletionsMaxLength: config.syntaxHighlightDeletionsMaxLength ?? 3000,
+             deletedChunkMaxLines: 2000,
+             mergeControls: (_a = config.mergeControls) !== null && _a !== void 0 ? _a : true,
+             overrideChunk: config.allowInlineDiffs ? overrideChunkInline : undefined,
+@@ -1562,9 +1563,10 @@ class DeletionWidget extends WidgetType {
+     toDOM(view) { return this.dom || (this.dom = this.buildDOM(view)); }
+ }
+ function deletionWidget(state, chunk, hideContent) {
++    let grammar = state.facet(language);
+     let known = DeletionWidgets.get(chunk.changes);
+-    if (known)
+-        return known;
++    if (known && known.grammar === grammar)
++        return known.deco;
+     let buildDOM = (view) => {
+         let conf = state.facet(mergeConfig);
+         let dom = document.createElement("div");
+@@ -1593,7 +1595,7 @@ function deletionWidget(state, chunk, hideContent) {
+             return dom;
+         let orig = view.state.field(originalDoc);
+         let text = orig.sliceString(chunk.fromA, chunk.endA);
+-        let lang = conf.syntaxHighlightDeletions && state.facet(language);
++        let lang = conf.syntaxHighlightDeletions && grammar;
+         let line = makeLine();
+         let changes = chunk.changes, changeI = 0, inside = false;
+         function makeLine() {
+@@ -1611,6 +1613,11 @@ function deletionWidget(state, chunk, hideContent) {
+                     continue;
+                 }
+                 let nextStop = to, nodeCls = cls + (inside ? " cm-deletedText" : ""), flip = false;
++                if (inside) {
++                    let bounds = orig.lineAt(chunk.fromA + at), change = changes[changeI];
++                    if (chunk.fromA + change.fromA > bounds.from || chunk.fromA + change.toA < bounds.to)
++                        nodeCls += " cm-inlineFragment";
++                }
+                 let newline = text.indexOf("\n", at);
+                 if (newline > -1 && newline < to)
+                     nextStop = newline;
+@@ -1681,7 +1688,7 @@ function deletionWidget(state, chunk, hideContent) {
+         side: -1,
+         widget: new DeletionWidget(buildDOM)
+     });
+-    DeletionWidgets.set(chunk.changes, deco);
++    DeletionWidgets.set(chunk.changes, { grammar, deco });
+     return deco;
+ }
+ /**
+@@ -1736,7 +1743,7 @@ function buildDeletedChunks(state) {
+ const deletedChunks = /*@__PURE__*/StateField.define({
+     create: state => buildDeletedChunks(state),
+     update(deco, tr) {
+-        return tr.state.field(ChunkField, false) != tr.startState.field(ChunkField, false) ? buildDeletedChunks(tr.state) : deco;
++        return tr.state.field(ChunkField, false) != tr.startState.field(ChunkField, false) || tr.state.facet(language) !== tr.startState.facet(language) ? buildDeletedChunks(tr.state) : deco;
+     },
+     provide: f => EditorView.decorations.from(f)
+ });

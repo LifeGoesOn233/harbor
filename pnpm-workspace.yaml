@@ -4,3 +4,6 @@ packages:
 allowBuilds:
   esbuild: true
   electron: true
+
+patchedDependencies:
+  '@codemirror/merge@6.13.0': patches/@codemirror__merge@6.13.0.patch

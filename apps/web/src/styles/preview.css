@@ -1058,28 +1058,59 @@
   border-left: 1px solid var(--border-hairline);
 }
 
-.cm-diff-merge-host .cm-changedLine {
-  background: rgba(126, 200, 143, 0.09);
+.cm-diff-merge-host .cm-editor {
+  --diff-line: rgba(126, 200, 143, 0.08);
+  --diff-fragment: rgba(126, 200, 143, 0.25);
 }
 
-.cm-diff-merge-host .cm-changedText {
-  background: rgba(126, 200, 143, 0.24);
-  background-image: none;
-  text-decoration: none;
-  border-radius: 2px;
-}
-
+.cm-diff-merge-host .cm-merge-a,
 .cm-diff-merge-host .cm-deletedChunk {
-  background: rgba(224, 108, 108, 0.09);
+  --diff-line: rgba(224, 108, 108, 0.08);
+  --diff-fragment: rgba(224, 108, 108, 0.25);
 }
 
-.cm-diff-merge-host .cm-deletedChunk del,
-.cm-diff-merge-host .cm-deletedChunk .cm-deletedText,
-.cm-diff-merge-host .cm-deletedChunk .cm-changedText {
-  background: rgba(224, 108, 108, 0.24);
-  background-image: none;
+.cm-diff-merge-host .cm-editor:is(.cm-merge-a, .cm-merge-b) .cm-changedLine,
+.cm-diff-merge-host .cm-editor .cm-deletedChunk {
+  background: var(--diff-line);
+}
+
+.cm-diff-merge-host .cm-editor .cm-content :is(.cm-changedText, .cm-deletedText, del) {
+  background: none;
   text-decoration: none;
+}
+
+.cm-diff-merge-host .cm-editor .cm-content .cm-inlineFragment {
+  background: var(--diff-fragment);
   border-radius: 2px;
+}
+
+.cm-diff-merge-host .cm-editor .cm-changeGutter {
+  width: 1.5ch;
+  padding: 0;
+  text-align: center;
+}
+
+.cm-diff-merge-host .cm-editor .cm-changeGutter .cm-gutterElement {
+  background: transparent;
+  color: var(--status-ok);
+}
+
+.cm-diff-merge-host .cm-changedLineGutter::before { content: "+"; }
+.cm-diff-merge-host .cm-merge-a .cm-changedLineGutter::before {
+  content: "−";
+  color: var(--status-err);
+}
+
+/* Unified deletions share one widget gutter cell across the entire block. */
+.cm-diff-merge-host .cm-editor .cm-changeGutter .cm-deletedLineGutter {
+  background: linear-gradient(to bottom, transparent calc(50% - 0.5px), var(--status-err) 0 calc(50% + 0.5px), transparent 0) center top / 0.8ch 1lh repeat-y;
+}
+
+@media (forced-colors: active) {
+  .cm-diff-merge-host .cm-editor .cm-changeGutter .cm-deletedLineGutter {
+    forced-color-adjust: none;
+    --status-err: CanvasText;
+  }
 }
 
 .cm-diff-merge-host .cm-collapsedLines {
