@@ -926,8 +926,60 @@ button.repo-card:not(:disabled):active {
 .todo-file-select {
   flex: 1;
   min-width: 0;
-  font-size: var(--ui-text-11-5);
-  padding: 3px 6px;
+  padding: 3px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font: var(--ui-text-11-5) / 1.5 var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@supports (appearance: base-select) {
+  .todo-file-select,
+  .todo-file-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .todo-file-select::picker(select) {
+    min-inline-size: anchor-size(width);
+    max-inline-size: min(400px, calc(100vw - 16px));
+    max-block-size: min(50vh, 320px);
+    margin-block: 3px;
+    padding: 4px;
+    overflow-y: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+    box-shadow: 0 8px 24px rgb(0 0 0 / 40%);
+  }
+
+  .todo-file-select option {
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    font: var(--ui-text-11-5) / 1.5 var(--font-mono);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+
+  .todo-file-select option:checked {
+    background: var(--bg-active);
+    color: var(--text-primary);
+  }
+
+  .todo-file-select option::checkmark {
+    color: var(--accent);
+  }
+
+  .todo-file-select option:is(:hover, :focus-visible) {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
 }
 
 .todo-file-link {
