@@ -236,11 +236,18 @@ export const TerminalPane = memo(function TerminalPane({
       }
     };
 
+    let hoveredLink = false;
+    let reservedLinkPress = false;
+    const showHoveredLink = (hint: string | null) => {
+      hoveredLink = Boolean(hint);
+      setLinkHint(hint);
+    };
     const handledLinkEvents = new WeakSet<Event>();
     let lastLinkActivateAt = 0;
     let lastLinkActivateKey = "";
     const claimLinkEvent = (event: MouseEvent, dedupeKey: string): boolean => {
-      if (!(event.ctrlKey || event.metaKey)) return false;
+      if (event.button !== 0 || !(event.ctrlKey || event.metaKey)) return false;
+      if (term.modes.mouseTrackingMode !== "none" && !reservedLinkPress) return false;
       if (handledLinkEvents.has(event)) return false;
       const now = performance.now();
       if (dedupeKey && dedupeKey === lastLinkActivateKey && now - lastLinkActivateAt < 180) {
@@ -285,16 +292,16 @@ export const TerminalPane = memo(function TerminalPane({
         },
         hover: (_event, uri) => {
           if (/^https?:\/\//i.test(uri)) {
-            setLinkHint(`${LINK_MOD_HINT} to follow link`);
+            showHoveredLink(`${LINK_MOD_HINT} to follow link`);
             return;
           }
           if (/^file:\/\//i.test(uri)) {
             const parsed = parseFileUri(uri);
-            if (parsed) setLinkHint(formatLinkHint(parsed));
+            if (parsed) showHoveredLink(formatLinkHint(parsed));
           }
         },
         leave: () => {
-          setLinkHint(null);
+          showHoveredLink(null);
         },
       },
     });
@@ -317,11 +324,11 @@ export const TerminalPane = memo(function TerminalPane({
         {
           hover: (_event, uri) => {
             if (/^https?:\/\//i.test(uri)) {
-              setLinkHint(`${LINK_MOD_HINT} to follow link`);
+              showHoveredLink(`${LINK_MOD_HINT} to follow link`);
             }
           },
           leave: () => {
-            setLinkHint(null);
+            showHoveredLink(null);
           },
         },
       ),
@@ -376,10 +383,10 @@ export const TerminalPane = memo(function TerminalPane({
               activateFileLink(match.link);
             },
             hover: () => {
-              if (hint) setLinkHint(hint);
+              if (hint) showHoveredLink(hint);
             },
             leave: () => {
-              setLinkHint(null);
+              showHoveredLink(null);
             },
           });
         }
@@ -387,6 +394,21 @@ export const TerminalPane = memo(function TerminalPane({
       },
     });
     term.open(el);
+    // The linkifier records the press on the screen, then xterm's outer element
+    // forwards it to the PTY and subscribes to document mouseup. Claim only the
+    // link gesture between those listeners, leaving the linkifier's release intact.
+    const screen = el.querySelector<HTMLElement>(".xterm-screen");
+    const reserveLinkPress = (event: MouseEvent) => {
+      reservedLinkPress = hoveredLink && term.modes.mouseTrackingMode !== "none" &&
+        event.button === 0 && event.buttons === 1 && (event.ctrlKey || event.metaKey);
+      if (reservedLinkPress) {
+        event.preventDefault();
+        event.stopPropagation();
+        onFocusRef.current(session.id);
+        term.focus();
+      }
+    };
+    screen?.addEventListener("mousedown", reserveLinkPress);
     const releaseIme = containTerminalIme(el);
 
     termRef.current = term;
@@ -573,6 +595,7 @@ export const TerminalPane = memo(function TerminalPane({
       readers.delete(session.id);
       releaseWebgl(session.id);
       ro.disconnect();
+      screen?.removeEventListener("mousedown", reserveLinkPress);
       releaseIme();
       selectionDisposable.dispose();
       dataDisposable.dispose();
