@@ -83,25 +83,6 @@ const SHARED_DIFF_THEME = EditorView.theme(
       {
         backgroundColor: "rgba(218, 160, 109, 0.22)",
       },
-    "&.cm-merge-b .cm-changedText, .cm-changedLine .cm-changedText": {
-      backgroundColor: "rgba(126, 200, 143, 0.22)",
-      backgroundImage: "none",
-      textDecoration: "none",
-      borderRadius: "2px",
-    },
-    "&.cm-merge-a .cm-changedText, .cm-deletedChunk .cm-deletedText, .cm-deletedChunk del, .cm-deletedChunk .cm-changedText":
-      {
-        backgroundColor: "rgba(224, 108, 108, 0.22)",
-        backgroundImage: "none",
-        textDecoration: "none",
-        borderRadius: "2px",
-      },
-    ".cm-changedLine": {
-      backgroundColor: "rgba(126, 200, 143, 0.08)",
-    },
-    ".cm-deletedChunk": {
-      backgroundColor: "rgba(224, 108, 108, 0.08)",
-    },
   },
   { dark: true },
 );
@@ -186,6 +167,8 @@ function FileDiffSection({
             gutter: true,
             mergeControls: false,
             syntaxHighlightDeletions: true,
+            // Bound synchronous parsing while retaining tokens in multi-function deletions.
+            syntaxHighlightDeletionsMaxLength: 32_768,
             collapseUnchanged: { margin: 3, minSize: 4 },
           }),
         ],
