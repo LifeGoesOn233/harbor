@@ -10,11 +10,11 @@ use harbor_protocol::{
     GitFileChange, GitFileDiffEntry, GitFileLineChangesResponse, GitFileStatusKind, GitLogResponse,
     GitRepoRef, GitStageRequest, GitStructuredDiffResponse, GitSyncAction,
     GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse, NodeRef,
-    PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project, ProjectGitStatusResponse,
-    ProjectLayoutKind, RegisterProjectRequest, RemoteTarget, ReorderProjectsRequest, RepoGitStatus,
-    RestartSessionRequest, SaveSshHostRequest, SessionKind, SessionLocation, SessionState,
-    SessionSummary, SshHostEntry, UpdateProjectRequest, UpdateSessionRequest, WsClientEvent,
-    WsServerEvent,
+    NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
+    ProjectGitStatusResponse, ProjectLayoutKind, RegisterProjectRequest, RemoteTarget,
+    ReorderProjectsRequest, RepoGitStatus, RestartSessionRequest, RuntimeStatusResponse,
+    SaveSshHostRequest, SessionKind, SessionLocation, SessionState, SessionSummary, SshHostEntry,
+    UpdateProjectRequest, UpdateSessionRequest, WsClientEvent, WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -79,6 +79,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     GitSyncAction::export_all(&cfg)?;
     GitSyncRequest::export_all(&cfg)?;
     GitActionResponse::export_all(&cfg)?;
+    NodeRuntimeStatus::export_all(&cfg)?;
+    RuntimeStatusResponse::export_all(&cfg)?;
     ApiError::export_all(&cfg)?;
     WsServerEvent::export_all(&cfg)?;
     WsClientEvent::export_all(&cfg)?;

@@ -8,12 +8,53 @@ use crate::{CoreError, CoreResult};
 
 /// Maximum bytes returned in a single preview read (512 KiB).
 pub const MAX_PREVIEW_BYTES: usize = 512 * 1024;
-/// Maximum bytes returned by raw binary/image asset streaming (10 MiB).
+/// Maximum bytes returned by buffered raw image/paste endpoints (10 MiB).
 pub const MAX_RAW_FILE_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum bytes allowed for HTTP Range streaming preview (PDF / Video / Audio / Images, 512 MiB).
+pub const MAX_STREAM_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum bytes allowed for lightweight inline editing via `POST /fs/write` (1 MiB).
 pub const MAX_WRITE_FILE_BYTES: usize = 1024 * 1024;
 
-/// Infers a safe MIME type for workspace image/binary assets from file extension.
+/// Parses a standard single HTTP `Range: bytes=...` header against `total_len`.
+/// Returns inclusive `(start, end)` bounds, or `None` if malformed / unsatisfiable.
+pub fn parse_byte_range(range_header: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = range_header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (raw_start, raw_end) = spec.split_once('-')?;
+    let raw_start = raw_start.trim();
+    let raw_end = raw_end.trim();
+
+    if raw_start.is_empty() {
+        let suffix: u64 = raw_end.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+
+    let start: u64 = raw_start.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+
+    if raw_end.is_empty() {
+        Some((start, total_len - 1))
+    } else {
+        let end: u64 = raw_end.parse().ok()?;
+        if start > end {
+            return None;
+        }
+        Some((start, end.min(total_len - 1)))
+    }
+}
+
+/// Infers a safe MIME type for workspace image/media/document assets from file extension.
 pub fn guess_mime_type(rel_path: &str) -> &'static str {
     let ext = Path::new(rel_path)
         .extension()
@@ -28,6 +69,19 @@ pub fn guess_mime_type(rel_path: &str) -> &'static str {
         Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
         Some("avif") => "image/avif",
+        Some("pdf") => "application/pdf",
+        Some("csv") => "text/csv; charset=utf-8",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("ogv") => "video/ogg",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg" | "oga") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
         _ => "application/octet-stream",
     }
 }
@@ -165,6 +219,27 @@ impl LocalWorkspaceFs {
 
         let rel_str = normalized.to_string_lossy().into_owned();
         Ok((rel_str, target))
+    }
+
+    /// Opens a workspace file for chunked/Range HTTP streaming (`<= MAX_STREAM_FILE_BYTES`).
+    pub async fn open_raw_file(
+        &self,
+        rel_path: &str,
+    ) -> CoreResult<(tokio::fs::File, u64, &'static str)> {
+        let (clean_rel, target) = self.resolve_safe_path(rel_path)?;
+        let meta = tokio::fs::metadata(&target).await?;
+        if meta.is_dir() {
+            return Err(CoreError::InvalidPath(format!(
+                "'{clean_rel}' is a directory"
+            )));
+        }
+        if meta.len() > MAX_STREAM_FILE_BYTES {
+            return Err(CoreError::InvalidPath(format!(
+                "'{clean_rel}' exceeds raw stream limit ({MAX_STREAM_FILE_BYTES} bytes)"
+            )));
+        }
+        let file = tokio::fs::File::open(&target).await?;
+        Ok((file, meta.len(), guess_mime_type(&clean_rel)))
     }
 
     /// Reads raw bytes (up to `MAX_RAW_FILE_BYTES`) and inferred MIME type from inside `root_path`.
@@ -386,5 +461,26 @@ mod tests {
         assert!(saved.ends_with(".png"));
         assert_eq!(tokio::fs::read(&saved).await.unwrap(), png_bytes);
         let _ = tokio::fs::remove_file(&saved).await;
+    }
+
+    #[test]
+    fn infers_extended_mime_types_and_parses_byte_ranges() {
+        assert_eq!(guess_mime_type("docs/spec.PDF"), "application/pdf");
+        assert_eq!(guess_mime_type("videos/run.mp4"), "video/mp4");
+        assert_eq!(guess_mime_type("videos/clip.webm"), "video/webm");
+        assert_eq!(guess_mime_type("audio/bell.mp3"), "audio/mpeg");
+        assert_eq!(guess_mime_type("audio/tone.wav"), "audio/wav");
+        assert_eq!(guess_mime_type("data/metrics.csv"), "text/csv; charset=utf-8");
+        assert_eq!(guess_mime_type("img/hero.png"), "image/png");
+        assert_eq!(guess_mime_type("bin/data.bin"), "application/octet-stream");
+
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-20", 100), Some((80, 99)));
+        assert_eq!(parse_byte_range("bytes=0-9999", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=1000-", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-10", 0), None);
+        assert_eq!(parse_byte_range("bytes=0-1, 2-3", 100), None);
+        assert_eq!(parse_byte_range("items=0-5", 100), None);
     }
 }

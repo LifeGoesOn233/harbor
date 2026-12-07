@@ -1,7 +1,6 @@
 import {
   Columns2,
   Cpu,
-  FileCode2,
   FolderGit2,
   GitCompareArrows,
   Maximize2,
@@ -26,6 +25,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { AgentPreset, Project, SessionLocation, SessionSummary } from "../generated";
+import { AgentPresetIcon } from "./icons/AgentPresetIcon";
+import { FileTypeIcon } from "./icons/FileTypeIcon";
 import type { AppearanceSettings } from "../utils/appearance";
 import {
   descriptorShortLabel,
@@ -158,6 +159,7 @@ export interface WorkbenchStageProps {
     staged: boolean,
   ) => void;
   onSendToTui: (text: string) => void;
+  onSendToSession: (sessionId: string, text: string) => void;
 }
 
 function computeDropZone(rect: DOMRect, clientX: number, clientY: number): DropZone {
@@ -233,6 +235,7 @@ export function WorkbenchStage({
   onPreviewScrollChange,
   onToggleDiffStaged,
   onSendToTui,
+  onSendToSession,
 }: WorkbenchStageProps) {
   const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null);
   const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([]);
@@ -281,7 +284,49 @@ export function WorkbenchStage({
     [sessions],
   );
 
+  const liveProjectSessions = useMemo(
+    () => sessions.filter((s) => s.state !== "stopped" && s.state !== "exited"),
+    [sessions],
+  );
+
   const panes = useMemo(() => listPanes(layout.root), [layout.root]);
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
+  const focusedPaneIdRef = useRef(layout.focusedPaneId);
+  focusedPaneIdRef.current = layout.focusedPaneId;
+
+  const handleTerminalFocus = useCallback(
+    (sessionId: string) => {
+      const locPane = panesRef.current.find(
+        (p) =>
+          activeTabInPane(p)?.kind === "terminal" &&
+          activeTabInPane(p)?.sessionId === sessionId,
+      );
+      if (locPane) {
+        onFocusPane(locPane.id);
+      }
+    },
+    [onFocusPane],
+  );
+
+  const handleTerminalUserInput = useCallback(
+    (sessionId: string) => {
+      onPinSessionTab(sessionId);
+    },
+    [onPinSessionTab],
+  );
+
+  const handleTerminalSplit = useCallback(
+    (sessionId: string, dir: SplitDirection) => {
+      const locPane = panesRef.current.find(
+        (p) =>
+          activeTabInPane(p)?.kind === "terminal" &&
+          activeTabInPane(p)?.sessionId === sessionId,
+      );
+      onSplitPane(locPane?.id ?? focusedPaneIdRef.current, dir);
+    },
+    [onSplitPane],
+  );
 
   const visibleSessionIds = useMemo(() => {
     const set = new Set<string>();
@@ -409,6 +454,10 @@ export function WorkbenchStage({
       if (total <= 20) return;
 
       const resizerEl = e.currentTarget;
+      const firstChild = resizerEl.previousElementSibling as HTMLElement | null;
+      const secondChild = resizerEl.nextElementSibling as HTMLElement | null;
+      let latestRatio: number | null = null;
+
       resizerEl.classList.add("dragging");
       const prevSelect = document.body.style.userSelect;
       const prevCursor = document.body.style.cursor;
@@ -418,7 +467,11 @@ export function WorkbenchStage({
       const onMove = (ev: MouseEvent) => {
         const pos = direction === "horizontal" ? ev.clientX - rect.left : ev.clientY - rect.top;
         const ratio = Math.max(0.15, Math.min(0.85, pos / total));
-        onUpdateSplitRatio(splitId, ratio);
+        latestRatio = ratio;
+        if (firstChild && secondChild) {
+          firstChild.style.flex = `${ratio} 1 0%`;
+          secondChild.style.flex = `${1 - ratio} 1 0%`;
+        }
       };
 
       const onUp = () => {
@@ -427,6 +480,9 @@ export function WorkbenchStage({
         resizerEl.classList.remove("dragging");
         document.body.style.userSelect = prevSelect;
         document.body.style.cursor = prevCursor;
+        if (latestRatio !== null) {
+          onUpdateSplitRatio(splitId, latestRatio);
+        }
       };
 
       window.addEventListener("mousemove", onMove);
@@ -510,7 +566,7 @@ export function WorkbenchStage({
                   className="btn-ghost"
                   onClick={() => onLaunchPresetAtLocation(preset, activeLocation)}
                 >
-                  <Terminal size={13} />
+                  <AgentPresetIcon presetId={preset.id} size={13} />
                   {preset.name}
                 </button>
               ))}
@@ -580,6 +636,9 @@ export function WorkbenchStage({
           onPreviewFileSaved(tab.sessionId, relPath, nextContent, newSize)
         }
         onSendToTui={onSendToTui}
+        targetSessions={liveProjectSessions}
+        defaultTargetSessionId={effectivePasteSessionId}
+        onSendToSession={onSendToSession}
         onOpenFileLink={(relPath, opts) => {
           if (previewSession) {
             onOpenFileLink(previewSession, relPath, opts);
@@ -609,7 +668,7 @@ export function WorkbenchStage({
     return (
       <div
         key={pane.id}
-        className={`wb-pane ${isFocused ? "focused" : ""} ${activeTab?.kind === "preview" ? "pane-preview" : ""}`}
+        className={`wb-pane ${isFocused ? "focused" : ""} ${!isSinglePane ? "wb-pane-split" : ""} ${activeTab?.kind === "preview" ? "pane-preview" : ""}`}
         data-pane-id={pane.id}
         data-pane-focused={isFocused ? "true" : "false"}
         onMouseDown={() => onFocusPane(pane.id)}
@@ -880,7 +939,7 @@ export function WorkbenchStage({
                   {tab.descriptor.kind === "diff" ? (
                     <GitCompareArrows size={12} color="var(--status-warn)" />
                   ) : (
-                    <FileCode2 size={12} color="var(--accent)" />
+                    <FileTypeIcon path={tab.descriptor.relPath} size={13} />
                   )}
                   <span className="tree-name">{label}</span>
                   <button
@@ -1181,28 +1240,11 @@ export function WorkbenchStage({
             focused={focusedTerminalSessionId === s.id}
             appearance={appearance}
             searchTriggerSeq={searchTrigger?.sessionId === s.id ? searchTrigger.seq : 0}
-            onFocus={() => {
-              const locPane = panes.find(
-                (p) =>
-                  activeTabInPane(p)?.kind === "terminal" &&
-                  activeTabInPane(p)?.sessionId === s.id,
-              );
-              if (locPane) {
-                onFocusPane(locPane.id);
-              }
-            }}
-            onUserInput={() => onPinSessionTab(s.id)}
-            onStop={onStopSession}
+            onFocus={handleTerminalFocus}
+            onUserInput={handleTerminalUserInput}
             onRestart={onRestartSession}
             onDelete={onDeleteSession}
-            onSplitWithDirection={(dir) => {
-              const locPane = panes.find(
-                (p) =>
-                  activeTabInPane(p)?.kind === "terminal" &&
-                  activeTabInPane(p)?.sessionId === s.id,
-              );
-              onSplitPane(locPane?.id ?? layout.focusedPaneId, dir);
-            }}
+            onSplitWithDirection={handleTerminalSplit}
             onOpenFileLink={onOpenFileLink}
           />,
           getOrCreateHost(s.id),

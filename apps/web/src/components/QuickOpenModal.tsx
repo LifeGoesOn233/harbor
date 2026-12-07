@@ -5,6 +5,9 @@ import type { FsSearchMatch, SessionSummary } from "../generated";
 
 export type QuickOpenMode = "files" | "text";
 
+import { formatShortcut } from "../utils/shortcuts";
+import { FileTypeIcon } from "./icons/FileTypeIcon";
+
 interface QuickOpenModalProps {
   open: boolean;
   initialMode: QuickOpenMode;
@@ -196,7 +199,7 @@ export function QuickOpenModal({
               window.setTimeout(() => inputRef.current?.focus(), 0);
             }}
           >
-            Files (Ctrl+P)
+            Files ({formatShortcut("quickOpen")})
           </button>
           <button
             type="button"
@@ -207,7 +210,7 @@ export function QuickOpenModal({
               window.setTimeout(() => inputRef.current?.focus(), 0);
             }}
           >
-            Search Text (Ctrl+Shift+P)
+            Search Text ({formatShortcut("workspaceSearch")})
           </button>
         </div>
 
@@ -240,6 +243,7 @@ export function QuickOpenModal({
                 onClick={() => pickIndex(idx)}
               >
                 <span className="cmd-item-left">
+                  <FileTypeIcon path={relPath} size={13} />
                   <span className="tree-name" style={{ fontWeight: 500, fontFamily: "var(--font-mono)", fontSize: 12 }}>
                     {relPath.split("/").pop() || relPath}
                   </span>
@@ -257,7 +261,17 @@ export function QuickOpenModal({
                 onClick={() => pickIndex(idx)}
               >
                 <span className="cmd-item-left" style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
-                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--accent)" }}>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 11.5,
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <FileTypeIcon path={m.rel_path} size={12} />
                     {m.rel_path}:{m.line_number}
                   </span>
                   <span className="cmd-item-hint" style={{ maxWidth: "100%" }}>

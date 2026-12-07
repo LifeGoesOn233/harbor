@@ -404,6 +404,7 @@ impl PtyManager {
                                     let excess = sb.len() - MAX_SCROLLBACK_BYTES;
                                     sb.drain(..excess);
                                 }
+                                let _ = reader_session.output_tx.send(chunk);
                             }
 
                             let osc_events = osc_scanner.advance(&buf[..n]);
@@ -441,8 +442,6 @@ impl PtyManager {
                                     dispatch_osc_event(&reader_session, &events_tx, osc_evt);
                                 }
                             }
-
-                            let _ = reader_session.output_tx.send(chunk);
                         }
                         Err(_) => break,
                     }
@@ -534,17 +533,14 @@ impl PtyManager {
             let map = self.sessions.lock().expect("sessions map lock");
             map.get(&id).cloned()?
         };
-        // Subscribe BEFORE snapshotting scrollback to avoid losing bytes between snapshot & live.
+        // Append+broadcast uses this same lock, so no chunk is both replayed and received live.
+        let sb = session.scrollback.lock().expect("scrollback lock");
         let rx = session.output_tx.subscribe();
-        let snapshot = {
-            let sb = session.scrollback.lock().expect("scrollback lock");
-            let mut vec = Vec::with_capacity(sb.len());
-            let (a, b) = sb.as_slices();
-            vec.extend_from_slice(a);
-            vec.extend_from_slice(b);
-            Bytes::from(vec)
-        };
-        Some((snapshot, rx))
+        let mut vec = Vec::with_capacity(sb.len());
+        let (a, b) = sb.as_slices();
+        vec.extend_from_slice(a);
+        vec.extend_from_slice(b);
+        Some((Bytes::from(vec), rx))
     }
 
     pub fn write_input(&self, id: Uuid, data: &[u8]) -> Result<(), String> {

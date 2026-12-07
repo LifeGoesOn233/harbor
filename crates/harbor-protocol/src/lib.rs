@@ -631,6 +631,32 @@ pub struct PortForwardStatus {
     pub error: Option<String>,
 }
 
+/// Live connection health summary for a registered remote `harbor-node` endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NodeRuntimeStatus {
+    pub endpoint: String,
+    pub connected: bool,
+    pub session_count: u32,
+    pub live_session_count: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+/// Aggregated hub runtime telemetry returned by `GET /api/runtime/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RuntimeStatusResponse {
+    pub version: String,
+    pub live_session_count: u32,
+    pub total_session_count: u32,
+    pub active_forward_count: u32,
+    #[serde(default)]
+    pub active_ssh_hosts: Vec<String>,
+    #[serde(default)]
+    pub nodes: Vec<NodeRuntimeStatus>,
+}
+
 /// Payload for `POST /api/hooks/agent` (L1 CLI lifecycle hook callback).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -672,6 +698,7 @@ pub enum WsServerEvent {
     PortForwardsChanged {
         project_id: String,
     },
+    NodesChanged,
     SessionNotification {
         session_id: String,
         project_id: String,

@@ -105,12 +105,67 @@
 
 ## 待处理优化与架构整理（v0.2.x）
 
-- [ ] **Git Diff 视图多余绿色下划线清理**
-  - 排查并移除 `CodeMirrorDiffView`（`@codemirror/merge`）中新增行出现的绿色下划线/底边线（疑似 `<ins>` 默认样式或 `.cm-insertedLine` / 内联差异高亮边框残留），让 Diff 阅读更干净。
-- [ ] **Session 状态图标与语义配色增强**
-  - 重新打磨各会话状态（`working`、`waiting_approval`、`done`、`idle`、`stopped`、`exited`）的图标样式与色彩区分度，提升侧边栏与 Tab 的一眼辨识度。
-- [ ] **系统性架构 Review 与临时 Patch / 短路修复整合**
-  - 全面梳理前期快速迭代引入的临时修复、短路兼容与分散状态逻辑，合并整理为清晰、合理的长期架构，保持前后端代码整洁可维护。
+- [x] **Git Diff 视图多余绿色下划线清理**
+  - 已在 [CodeMirrorDiffView.tsx](apps/web/src/components/CodeMirrorDiffView.tsx) 的 `SHARED_DIFF_THEME` 与 [preview.css](apps/web/src/styles/preview.css) 覆盖 `@codemirror/merge` 默认 `linear-gradient` 2px 底线，消除新增/删改行内多余绿红下划线。
+- [x] **Session 状态图标与语义配色增强**
+  - 在 [tokens.css](apps/web/src/styles/tokens.css)、[SessionStateBadge.tsx](apps/web/src/components/SessionStateBadge.tsx) 与 [layout.css](apps/web/src/styles/layout.css) 中引入清晰分离的 6 态定制 SVG 轮廓与语义色板：`working`（青蓝双弧旋转加载）、`waiting_approval`（明琥珀呼吸感叹徽标）、`done`（翠绿完成对勾）、`exited(0)`（冷灰方框退出）/ `exited(≠0)`（珊瑚红错误叉号）、`stopped`（暖灰停止方块）与 `idle`（空心待命环）。
+- [x] **系统性架构 Review 与临时 Patch / 短路修复整合**
+  - Wave A：完成分屏 DOM 直拖降频、`React.memo` 子树隔离、消除 `workbenchLayouts` 双写 `localStorage` 与 `CodeMirrorEditor` 击键重建 Gutter、`App.tsx` 模态框拆分、`index.css` 七模块拆包及遗留死代码清理。
+  - Wave C：将 1959 行 `routes.rs` 按域拆分为 `routes/{mod,projects,sessions,fs,git,forwards,ws}.rs`，通过 `dispatch_git_action` 去除 6 组重复分支，并消除 `@codemirror/theme-one-dark` 的 `#282c34` 槽位色泄漏，彻底对齐 C3 Warm Obsidian。
+- [x] **可选后端 Daemon 连接切换**
+  - 前端 `api/client.ts` 将冻结的 `DAEMON_BASE` 改为动态 `getActiveDaemonBase()` 与 `harborWs.reconnect()`，并新增 [DaemonSwitcherPopover.tsx](apps/web/src/components/DaemonSwitcherPopover.tsx) 支持预设/自定义 Hub URL 连通性探测（`/api/health`）、持久化多配置档案与实时热切换。
+- [x] **底部状态栏信息重构**
+  - 新增 `GET /api/runtime/status`（`RuntimeStatusResponse`、`NodeRuntimeStatus`、`WsServerEvent::NodesChanged`）、[RemoteNodeClient](crates/harbor-daemon/src/node.rs) 运行态追踪及 [NodesStatusPopover.tsx](apps/web/src/components/NodesStatusPopover.tsx)；底部状态栏展示活跃/总 Session、节点在线状态与 SSH 转发数量，移除冗余字体名称，保留 UI Zoom（`100%`）与 Shortcuts 入口。
+- [x] **轻量级 Editor 语法高亮（免 LSP）**
+  - 引入 CodeMirror 6 只读与编辑统一渲染器（[CodeMirrorDocumentView.tsx](apps/web/src/components/preview/CodeMirrorDocumentView.tsx)），按需动态懒加载多语言（Rust/JS/TS/Python/C/C++/CUDA/Go/YAML/CSS/HTML/XML/URDF/SQL 及 `@codemirror/legacy-modes` Shell/TOML/CMake/Dockerfile/Protobuf/Lua/Properties/Diff/Ruby/Java），零 LSP 依赖与视口虚拟化。
+- [x] **Editor / Previewer 选中行右键发送到指定 Session**
+  - 新增 [SendToSessionMenu.tsx](apps/web/src/components/preview/SendToSessionMenu.tsx)，在代码视图、编辑器、Diff 与 Markdown 预览中选中行/片段后支持右键直发或从活跃 Session 列表中选择指定目标发送。
+- [x] **终端字体与渲染方案深入优化**
+  - 优化 Linux/Electron 下终端渲染：`webglPool` 在 Linux 1x（96 DPI）下 `auto` 模式自动优先清晰 RGB 次像素 DOM 渲染，2x HiDPI 自动走硬件 WebGL；修复粗体字重（`700`）、`rescaleOverlappingGlyphs`、`text-rendering: auto` 与 `document.fonts` / DPR 变化后的字符度量重载。
+- [x] **更丰富的图标体系**
+  - 新增统一 `16×16` 细线条矢量图标组件 [FileTypeIcon.tsx](apps/web/src/components/icons/FileTypeIcon.tsx)（覆盖 Rust/TS/JS/Python/C/C++/CUDA/Go/Markdown/JSON/YAML/TOML/Docker/Shell/SQL/CSV/Image/PDF/Media/Lock/Git 及语义化目录色调）与 [AgentPresetIcon.tsx](apps/web/src/components/icons/AgentPresetIcon.tsx)（Claude Code / Codex CLI / Agy CLI / Shell），全量接入 Explorer、Git Diff 面板、Workbench Tabs、Quick Open、New Session 与 LeftSidebar。
+- [x] **高亮指示条与边框视觉融合打磨**
+  - 打磨 [workbench.css](apps/web/src/styles/workbench.css)、[layout.css](apps/web/src/styles/layout.css) 与 [sidebar.css](apps/web/src/styles/sidebar.css)：移除 `.wb-pane` 外框 `border-top` 防圆角裁切，改为分屏标题栏顶部内嵌渐隐铜色光束（非焦点分屏轻微降对比度），统一极细分隔线、内侧高光与左侧栏/活动条圆角 pill 指示条融合。
+- [x] **扩展多格式文件原生预览（PDF / 图片 / 视频等）**
+  - 后端 `/fs/raw` 与 `/node/fs/raw` 升级为 HTTP `Range`（`206 Partial Content`）流式传输并扩展 MIME 识别；前端新增 [MediaPreview.tsx](apps/web/src/components/preview/MediaPreview.tsx) 与 [CsvTableView.tsx](apps/web/src/components/preview/CsvTableView.tsx)，原生支持 PDF 内嵌查看、图片缩放与透明棋盘格、Video/Audio 播放及 CSV/TSV 表格视图。
+- [x] **全局与终端快捷键整体梳理**
+  - 建立统一快捷键注册表 [shortcuts.ts](apps/web/src/utils/shortcuts.ts)：Linux/Windows 放行全部裸 `Ctrl+A..Z` 直通终端（兼容 `tmux`/readline/Vim/Agent TUI），全局绑定无冲突的 `Ctrl+Shift+K/O/P/F/M`、`Alt+A`、`Ctrl+,` 与 Zoom 键（macOS 保留 `Cmd+*`），并在 [SettingsModal.tsx](apps/web/src/components/SettingsModal.tsx) 新增 `Shortcuts` 标签页提供完整快捷键与放行策略总览。
+- [x] **终端默认行高（`lineHeight`）调整为 `1.0`**
+  - 已在 [appearance.ts](apps/web/src/utils/appearance.ts) 将默认 `terminalLineHeight` 调整为 `1.0`（含 schema v2 一次性迁移），并同步更新 [SettingsModal.tsx](apps/web/src/components/SettingsModal.tsx) 滑块范围为 `1.00 ~ 1.50`。
+- [x] **终端渲染超出边界（底部裁切与右侧溢出）修复**
+  - 分离外层 `.xterm-host` padding 与内层零 padding `.xterm-mount` 容器，并新增 `fitTerminalSafely` 精确扣减实测滚动条与像素边界，彻底解决底行裁半行与右侧列溢出问题。
+
+### 进入 Phase 2 前的实施清单（按依赖顺序）
+
+#### 1. 建立可复现、可诊断的行为基线
+- [x] Linux Electron 冒烟和截图默认后台渲染，不抢桌面焦点；保留显式真机模式。现有画廊用于目视检查，不代表所有行为已验证。
+- [x] **盘点并实跑现有基线**（首轮 11/11；[覆盖、缺口与重跑方法](docs/e2e-baseline.md)）：按「用户承诺 → 失败模式 → 观测证据 → 已有用例或缺口」列清单。记录同一工作区版本下 Web、Electron、SSH、Remote Node 各自结果和重跑命令；跳过、缺依赖和失败分开记录。
+- [x] **建立 `ime-right-edge` 单场景**（修前连续两次复现横移；修后相同断言连续两次通过，原生候选窗仍待实测）：固定字体、窗口、DPR、光标列；保留组词前/中/后三帧、Pane/textarea/预编辑框几何、scrollLeft、PTY 行列与最终输入。页面内 composition 和系统候选窗分开验收，不用粘贴中文冒充输入法。
+每次修复优先扩展现有用例，断言用户结果（PTY 实收、工作树、网络对端、实际解码），不按风险域凑数。保留独立重跑、trace 与关键帧；环境允许时直接跑完整四套，不将搭建 PR/夜间分层 CI 设为门槛。
+
+#### 2. 用基线修复日常痛点
+- [ ] **选区 → 正确 TUI**：顶栏和右键都保留源码行区间；断言指定 PTY 收到正确引用且其他 Session 未收到。投递失败不显示成功、不清空 Review 批注。
+- [ ] **Tab 右键菜单定位**：在右侧分屏文件 Tab 上右键，菜单紧邻点击点，靠近窗口边缘向内展开，不被 Pane 裁切；用后台 E2E 验位置并留图。
+- [ ] **Ctrl+Click 终端链接后疑似残留拖选**（用户实测，待复现）：文件链接打开预览后，释放鼠标与 Ctrl，仅移动指针却出现/扩大终端选区。补测「点击 → 打开一次预览 → 松键松鼠标 → 无按键移动」，验证选区不增长、后续正常拖选仍有效；区分焦点转移与鼠标事件丢失，不预设根因。
+- [ ] **中文 IME 靠右边界**：已修复后台可复现的组词横移，原场景连续 2/2 通过、PTY 实收一次 `中文\n`。剩余验收：Linux 桌面输入法的原生候选窗定位与选词。
+
+- [ ] **MP4 当前回归**：Quick Open 打开 `clip.mp4` 后找不到 `<video>`，独立重跑也失败；先定位播放器为何未出现，再用真实短片检查解码与 seek，不把缺元素归因于编码。
+
+#### 3. 完成约定的文件工作流与视觉统一
+- [ ] **统一选中与焦点指示条**：侧栏 Session、活动 Tab 和分屏标题栏统一用实心纯色 bar，不用渐变或两端淡出；用双分屏截图核对焦点切换前后。
+- [ ] **本地文件右键动作**：文件树与文件 Tab 均支持「在文件管理器中显示并选中」「用默认应用打开」「复制相对路径」「复制绝对路径」。针对被右键的文件，相对路径以所属 Session 工作目录为基准；仅当路径属于桌面本机才允许原生打开；远端 Hub 的 Local Session 也不是桌面本机。
+- [ ] **静态 HTML 画廊预览**：打开 `index.html` 默认隔离渲染，可切源码，相对样式与截图可加载；不执行任意项目脚本，不做 Dev Server 浏览器。用真实画廊在本地与 Remote Node 验收。
+- [ ] **独立视频文件预览**：从文件树或 Quick Open 直接打开 `.mp4`，用真实短片在本地与 Remote Node 验首帧、播放/暂停和跳转；不支持的编码有明确提示。Markdown 不要求内嵌视频播放器。
+
+#### 4. 最后一关：全项目架构评估、精简重构与 Phase 2 准入
+- [ ] **启动条件**：先完成并验收本轮约定的修复和功能（步骤 1–3），记录 Web、Electron、SSH、Remote Node 基线及 Linux 真机 IME 结果，再开展整体重构。
+- [ ] **评估整个项目，而非只拆前端状态**：检查工作台与桌面壳、终端/编辑器集成、Hub/Node、协议与持久化，以及构建测试和模块依赖。列出可删除的复杂性、影响可靠性的耦合、会阻碍 Phase 2 的结构问题。
+- [ ] **选方案并实施**：比较保留并优化、重划边界、替换技术栈或整体重写，不预设保留 React，也不为重写而重写。根据行为证据、迁移成本与长期维护成本记录决策；完成选定方案、数据/协议迁移与必要的回退验证，删除被替代的旧路径。
+- [ ] **退出条件**：用同一套本地/远端/桌面基线对照前后行为，复核真实日常使用，同步架构文档与交接说明；不得把本轮已认定必须解决的架构问题或半套迁移交给 Phase 2。
+
+### 非阻塞需求（不自动追加为 Phase 2 门槛）
+- [ ] **独立调节工作台 UI 字号**：在设置中调节侧栏、Tab、菜单等界面文字大小，即时预览、重启后保留并可恢复默认；不改变终端字号，不用整页 Zoom 代替。
+- [ ] **Mermaid 时序图预览（新增能力）**：Markdown 中的 `mermaid` 围栏目前按代码显示；按需加载渲染器，让 `sequenceDiagram` 在 Preview 显示图形，Source 保留原文。
 
 ---
 
@@ -118,12 +173,12 @@
 
 > 原规划或讨论中需要向外部 Agent CLI（`claude`、`codex`、`agy` 等）注入配置/Hook 或依赖其内部会话格式的改造，全部集中在此阶段推进：
 
+- [ ] **任务草稿与上下文收集（Phase 2）**：将用户选取的终端摘录、源码行、Diff 批注收进可编辑、可持久化的草稿；保留来源与目标 Session，失败不清稿。不影响 Phase 1 的单次 `To TUI`。
+- [ ] **人工发起的跨 Agent 交接（Handoff，Phase 2）**：用户确认目标、已验证结论、未决问题和随附材料后交给目标 Session；区分工作树变更与 Agent 自身历史，不把交接等同于精确 Resume。
 - [ ] **轻量无感 Hook 与 `agent_session_id` 动态追踪 / 精确 Resume**
   - 区分 `shell` 与具体 `agent_cli` Session 类型，并增加可选的 `agent_session_id` 字段。
   - 通过轻量不污染全局的 Hook 入口（`harbor hook --ingest` / 会话级配置注入）+ `/proc/<pid>/fd` + `OSC 7501` 捕捉 `/clear`、`/resume` 带来的内部会话 ID 切换，实现带精确 ID 的一键 Resume（如 `agy --resume <id>`、`claude --resume <id>`、`codex resume <id>`）。
   - Settings 提供 Agent CLI 探测与一键模板安装/卸载向导。
-- [ ] **内置 Editor 深化（语法高亮、文件内 Git 改动标注与编辑能力）**
-  - 进一步完善内置编辑器对多语言语法高亮、基础代码编辑辅助以及在编辑器内实时标注 Git modified / added 变更行的支持。
 - [ ] **零侵入 Daemon 调度总线与父子任务编排（CLI + MCP）**
   - 补全 `harbor msg send`、`harbor spawn`、`harbor mcp` 本地 MCP Server 与基于状态信箱的安全唤醒。
   - 前端呈现父子会话层级树、任务卡片与全局调度状态。

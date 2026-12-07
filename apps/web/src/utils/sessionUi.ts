@@ -3,7 +3,7 @@ import type { SessionSummary } from "../generated";
 export function sessionDotClass(state: SessionSummary["state"]): string {
   switch (state) {
     case "working":
-      return "dot-ok dot-pulse";
+      return "dot-ok dot-working dot-pulse";
     case "waiting_approval":
       return "dot-warn dot-pulse";
     case "done":

@@ -64,7 +64,7 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 - [x] **侧边栏交互与按状态整理**：点击有活跃会话的 Project 仅展开/折叠、点击 Session 才切换工作区焦点；支持 `Projects | States | Archived` 按状态分类查看（`Needs Input`、`Working`、`Done`、`Idle / Stopped`）与一键归档（`Archive` / `Unarchive`）。
 - [x] **多仓 Git 管理可用化**：两行式仓库头彻底解决长分支名对仓库名的挤压截断，补全 Stage / Unstage / Discard / Commit、分支列表切换与新建、Commit 记录查看 Diff 及 Fetch / Pull / Push 同步能力。
 - [ ] **全局快搜已落地，`.harbor.toml` 界面内编辑待后续按需补齐**：
-  - [x] 支持跨仓 Quick Open（`Cmd/Ctrl+P`）与跨仓正文全文搜索（`Cmd/Ctrl+Shift+P`，`rg` 优先 + 纯 Rust 回退）。
+  - [x] 支持跨仓 Quick Open（`Cmd+P` / `Ctrl+Shift+O`）与跨仓正文全文搜索（`Cmd/Ctrl+Shift+P`，`rg` 优先 + 纯 Rust 回退）。
   - [ ] 在界面内直接增删改记忆位置及 `.harbor.toml` `Commands` / `Port Forwards` 并一键重载（Run Tab 已支持自定义命令与 `tail -f`）。
 
 #### 1.2 Local + Remote 多 Session 终端掌控
@@ -74,7 +74,7 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 - [x] **Remote 体验与常驻测试环境**：在新建入口提供类似 VS Code Remote-SSH 的「已保存 `~/.ssh/config` Host **或** 直接输入/粘贴 `ssh` 命令」双模式并支持一键保存；提供 Docker Compose 常驻远程测试容器（`docker/dev-remote/`）；支持 Port Forward 快捷 `Open` 链接、SSH 断线/exit 255 提示与一键重连及 `tail -f` 日志跟踪。
 
 #### 1.3 Agent 状态感知与 TUI ↔ Preview 联动
-- [x] **审批直达跳转与桌面注册**：底部状态栏与 `Cmd/Ctrl+K` 命令面板支持 `Alt+A` 一键跳转到等待人工审批的 Session；完成 Linux `.desktop` 桌面应用注册与生产包稳定性修复（外部 Agent CLI 侵入式 Hook / 会话 ID 追踪调整至 Phase 2）。
+- [x] **审批直达跳转与桌面注册**：底部状态栏与 `Cmd+K` / `Ctrl+Shift+K` 命令面板支持 `Alt+A` 一键跳转到等待人工审批的 Session；完成 Linux `.desktop` 桌面应用注册与生产包稳定性修复（外部 Agent CLI 侵入式 Hook / 会话 ID 追踪调整至 Phase 2）。
 - [x] **TUI ↔ Preview 双向直通（Bug 修复与增强）**：
   - Preview → TUI：文件引用、行区间引用、Review 行级批注打包（`Send Review (N) to TUI`）通过 Bracketed Paste 注入；
   - TUI → Preview：修复 `Ctrl/Cmd+Click` 超链接触发两次的重复激活问题（`claimLinkEvent` 去重），完善路径/行号识别并滚到对应行。
@@ -86,17 +86,22 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 
 #### 1.5 前端视觉重塑与兼容性收口
 - [x] **C3 暖炭浮岛视觉体系与桌面兼容性基线**（见 [DESIGN.md](DESIGN.md) 与 [ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)）：完成无边框一体化顶栏（去除 GNOME 原生标题栏）、`40px` Activity Rail、`24px` 底部状态栏、Linux 1x 次像素渲染修复、UI 缩放（`Cmd/Ctrl + = / - / 0`）、自定义 Nerd Font（自动优先 `Maple Mono NF CN`）以及全屏 TUI（Codex/Claude）Alt-Screen 还原与 WebGL 安全降级。
-- [x] **全局命令面板与快捷键**：`Cmd/Ctrl+K` 命令面板与 `Cmd/Ctrl+P` / `Cmd/Ctrl+Shift+P` 快搜支持跨 Project/Session 跳转、设置弹窗（`Cmd/Ctrl+,`）、分屏、预览与缩放调节。
+- [x] **全局命令面板与快捷键**：`Cmd+K` / `Ctrl+Shift+K` 命令面板与 `Cmd+P` / `Ctrl+Shift+O` / `Cmd/Ctrl+Shift+P` 快搜支持跨 Project/Session 跳转、设置弹窗（`Cmd/Ctrl+,`）、分屏、预览与缩放调节。
 - [x] **前端拆包优化与持续目视验收**：
   - [x] 每次前端改动以 `pnpm capture:ui` 导出 8 态画廊目视校验后再交付；
   - [x] 通过 `apps/web/vite.config.ts` `manualChunks` 拆分 `xterm`、`codemirror` 与 `markdown` 独立 chunk，优化前端打包结构。
 
 ---
 
+### v0.2.x 收口（进入 Phase 2 之前）
+
+按[实施清单](../TODO.md)先修投递、菜单、终端选区与 MP4 回归，再完成本地文件操作、隔离的静态 HTML 画廊、独立视频文件播放（Markdown 不嵌入 MP4 播放器）与纯色焦点条。所有约定的修复与需求验收后，以全项目架构评估与治理作为最后一关：从精简现状到替换技术栈、整体重写均可选，完成选定方案并用[行为基线](e2e-baseline.md)验收后再进入 Phase 2。Mermaid 支持单列为非阻塞新增能力，不扩大准入范围。
+
 ### Phase 2（v0.3）：零侵入 Daemon 调度中枢 · Agent Hook / 精确 Resume 与编排
 
 目标：在保持克制、不破坏外部终端体验的前提下，引入轻量 Hook 与 `agent_session_id` 追踪，同时让 `harbor-daemon` 成为跨本地/远端 Agent 的控制总线，支持互发消息、派生子任务与隔离工作区。
 
+- [ ] **任务草稿、上下文收集与跨 Agent 交接（Handoff）**：让用户收集带来源的终端摘录、源码与 Diff 批注，整理目标、进展和待办后，确认并交给另一 Session；不承诺迁移 Agent 私有运行状态。详细需求见 `TODO.md` 的 Phase 2。
 - [ ] **轻量 Agent CLI Hook 集成与 `agent_session_id` 动态追踪 / 精确 Resume**
   - 区分 `shell` 与 `agent_cli` Session 类型，持久化外部 Agent CLI 自身的 `agent_session_id`。
   - 提供一键 Hook 探测/模板向导与统一入口 `harbor hook --ingest`（优先会话级注入，结合 `/proc/<pid>/fd` 与 `OSC 7501` 感知 `/clear`、`/resume` 导致的会话切换），实现带 ID 的精确自动 Resume。

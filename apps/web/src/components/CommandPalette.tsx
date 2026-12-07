@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project, SessionSummary } from "../generated";
+import { formatShortcut } from "../utils/shortcuts";
 import { SessionStateGlyph } from "./SessionStateBadge";
 
 interface CommandItem {
@@ -77,13 +78,27 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setCursor(0);
-      window.setTimeout(() => inputRef.current?.focus(), 0);
-    }
+    if (!open) return;
+    setQuery("");
+    setCursor(0);
+    inputRef.current?.focus();
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 0);
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onWinKey, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("keydown", onWinKey, true);
+    };
   }, [open]);
 
   const items = useMemo<CommandItem[]>(() => {
@@ -117,7 +132,7 @@ export function CommandPalette({
         id: "act:next-approval",
         label: "Jump to Next Waiting Approval",
         hint: `${waitingApprovalCount} waiting for approval`,
-        badge: "Alt+A",
+        badge: formatShortcut("nextApproval") || undefined,
         icon: <AlertTriangle size={14} color="var(--status-warn)" />,
         run: onJumpNextApproval,
       });
@@ -142,7 +157,7 @@ export function CommandPalette({
         id: "act:quick-open",
         label: "Quick Open File",
         hint: "Fuzzy find any file in active session workspace",
-        badge: "Ctrl+P",
+        badge: formatShortcut("quickOpen") || undefined,
         icon: <FileSearch size={14} />,
         run: () => onOpenQuickOpen?.(),
       },
@@ -150,7 +165,7 @@ export function CommandPalette({
         id: "act:workspace-search",
         label: "Search in Workspace",
         hint: "Full-text search across repositories",
-        badge: "Ctrl+Shift+P",
+        badge: formatShortcut("workspaceSearch") || undefined,
         icon: <Search size={14} />,
         run: () => onOpenWorkspaceSearch?.(),
       },
@@ -158,7 +173,7 @@ export function CommandPalette({
         id: "act:term-search",
         label: "Find in Terminal",
         hint: "Search active terminal buffer",
-        badge: "Ctrl+Shift+F",
+        badge: formatShortcut("terminalSearch") || undefined,
         icon: <Search size={14} />,
         run: onTriggerTerminalSearch,
       },
@@ -166,15 +181,15 @@ export function CommandPalette({
         id: "act:max-stage",
         label: "Toggle Maximize Terminal Stage",
         hint: "Hide or restore sidebars and preview",
-        badge: "Ctrl+Shift+M",
+        badge: formatShortcut("maximizeStage") || undefined,
         icon: <Maximize2 size={14} />,
         run: onToggleMaximizeStage,
       },
       {
         id: "act:settings",
-        label: "Appearance, Font & Zoom Settings",
-        hint: "Customize Nerd Font, size, WebGL/DOM renderer",
-        badge: "Ctrl+,",
+        label: "Appearance, Font & Shortcuts Settings",
+        hint: "Customize Nerd Font, renderer, and review keybindings",
+        badge: formatShortcut("settings") || undefined,
         icon: <Settings size={14} />,
         run: onOpenSettings,
       },
@@ -188,42 +203,42 @@ export function CommandPalette({
       {
         id: "act:left",
         label: "Toggle Projects Sidebar",
-        badge: "Ctrl+B",
+        badge: formatShortcut("toggleLeftSidebar") || undefined,
         icon: <PanelLeft size={14} />,
         run: onToggleLeft,
       },
       {
         id: "act:preview",
         label: "Toggle Preview Stage",
-        badge: "Ctrl+E",
+        badge: formatShortcut("togglePreviewStage") || undefined,
         icon: <Terminal size={14} />,
         run: onTogglePreview,
       },
       {
         id: "act:right",
         label: "Toggle Explorer Sidebar",
-        badge: "Ctrl+J",
+        badge: formatShortcut("toggleRightSidebar") || undefined,
         icon: <PanelRight size={14} />,
         run: onToggleRight,
       },
       {
         id: "act:zoom-in",
         label: "Zoom In",
-        badge: "Ctrl+=",
+        badge: formatShortcut("zoomIn") || undefined,
         icon: <ZoomIn size={14} />,
         run: () => onZoomDelta(10),
       },
       {
         id: "act:zoom-out",
         label: "Zoom Out",
-        badge: "Ctrl+-",
+        badge: formatShortcut("zoomOut") || undefined,
         icon: <ZoomOut size={14} />,
         run: () => onZoomDelta(-10),
       },
       {
         id: "act:zoom-reset",
         label: "Reset Zoom to 100%",
-        badge: "Ctrl+0",
+        badge: formatShortcut("zoomReset") || undefined,
         icon: <ZoomIn size={14} />,
         run: onZoomReset,
       },

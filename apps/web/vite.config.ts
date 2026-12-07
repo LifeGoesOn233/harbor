@@ -32,7 +32,16 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (id.includes("@xterm/")) return "xterm";
-          if (id.includes("@codemirror/") || id.includes("@lezer/")) return "codemirror";
+          if (
+            (id.includes("@codemirror/") &&
+              !id.includes("@codemirror/lang-") &&
+              !id.includes("@codemirror/legacy-modes")) ||
+            id.includes("@lezer/common") ||
+            id.includes("@lezer/highlight") ||
+            id.includes("@lezer/lr")
+          ) {
+            return "codemirror";
+          }
           if (id.includes("highlight.js") || id.includes("marked") || id.includes("dompurify")) {
             return "markdown";
           }
