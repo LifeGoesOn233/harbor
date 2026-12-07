@@ -1181,6 +1181,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
               selEnd: endLine,
               visibleLines: Math.max(prev.view.visibleLines, startLine + 200),
               markdownView: "source" as const,
+              htmlView: "source" as const,
               jsonView: "source" as const,
               svgView: "source" as const,
             };

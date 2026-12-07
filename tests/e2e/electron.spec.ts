@@ -43,6 +43,8 @@ test.afterAll(async () => {
 test.describe("Harbor Electron Desktop Shell", () => {
   test("restricts native paths to the desktop Hub and preserves a session draft across refresh", async () => {
     fs.copyFileSync(path.join(repoRoot, "tests/e2e/fixtures/clip.mp4"), path.join(fixtures.betaPath, "clip.mp4"));
+    fs.copyFileSync(path.join(repoRoot, "apps/desktop/icons/32x32.png"), path.join(fixtures.betaPath, "icon.png"));
+    fs.writeFileSync(path.join(fixtures.betaPath, "index.html"), '<img src="icon.png" alt="Project icon"><script>document.title="executed"</script>');
     const app = await launchTestElectron(daemon.port, path.join(fixtures.rootDir, "paths-user-data"));
     try {
       const win = await app.firstWindow();
@@ -62,6 +64,14 @@ test.describe("Harbor Electron Desktop Shell", () => {
       await launchSessionAndWait(win, () => win.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
       const openFolder = win.getByRole("button", { name: "Open directory in file manager" });
       await expect(openFolder).toBeVisible();
+      await win.locator('.tree-row[title="index.html"]').click();
+      const icon = win.frameLocator('iframe[title="Static HTML preview"]').getByAltText("Project icon");
+      await expect(icon).toHaveJSProperty("naturalWidth", 32);
+      expect(await icon.evaluate(() => ({
+        hasBridge: "__HARBOR_DESKTOP__" in window,
+        hasNode: "require" in window,
+        ranScript: document.title === "executed",
+      }))).toEqual({ hasBridge: false, hasNode: false, ranScript: false });
       const clip = win.locator(".tree-row", { hasText: "clip.mp4" });
       const video = win.getByTestId("video-preview-stage");
       const external = video.getByRole("button", { name: "Open Externally" });

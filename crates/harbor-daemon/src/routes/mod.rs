@@ -66,6 +66,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/fs/list", get(fs::list_session_files))
         .route("/api/sessions/{id}/fs/read", get(fs::read_session_file))
         .route("/api/sessions/{id}/fs/raw", get(fs::read_session_raw_file))
+        .route("/api/sessions/{id}/fs/gallery-asset", get(fs::read_session_raw_file))
         .route("/api/sessions/{id}/fs/files", get(fs::quick_open_session_files))
         .route("/api/sessions/{id}/fs/search", get(fs::search_session_files))
         .route(

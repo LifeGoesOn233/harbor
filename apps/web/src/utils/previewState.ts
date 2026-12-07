@@ -13,6 +13,7 @@ export interface PreviewViewMeta {
   markdownView?: "rendered" | "source";
   diffMode?: "unified" | "split";
   jsonView?: "tree" | "source";
+  htmlView?: "rendered" | "source";
   svgView?: "rendered" | "source";
   csvView?: "table" | "source";
 }
@@ -216,6 +217,7 @@ function normalizeViewMeta(value: unknown): PreviewViewMeta {
     selStart,
     selEnd: selStart !== null ? selEnd : null,
     ...(markdownView ? { markdownView } : {}),
+    ...(v.htmlView === "rendered" || v.htmlView === "source" ? { htmlView: v.htmlView } : {}),
     ...(diffMode ? { diffMode } : {}),
     ...(jsonView ? { jsonView } : {}),
     ...(svgView ? { svgView } : {}),

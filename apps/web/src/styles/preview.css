@@ -1,4 +1,11 @@
 /* Preview Stage */
+.html-gallery-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  background: white;
+}
 .preview-toolbar {
   min-height: 34px;
   flex-shrink: 0;
