@@ -1,3 +1,5 @@
+import { FileContextActions } from "./FileContextActions";
+import { ViewportContextMenu } from "./ViewportContextMenu";
 import {
   ArrowDown,
   ArrowUp,
@@ -136,6 +138,8 @@ export const RightSidebar = memo(function RightSidebar({
   const [dirMap, setDirMap] = useState<Record<string, FsEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [fsError, setFsError] = useState<string | null>(null);
+  const [fileMenu, setFileMenu] = useState<{ x: number; y: number; sessionId: string; relPath: string } | null>(null);
+  useEffect(() => setFileMenu(null), [session?.id, tab]);
   const [loadingRoot, setLoadingRoot] = useState(false);
 
   const [gitRepos, setGitRepos] = useState<RepoGitStatus[]>([]);
@@ -596,6 +600,11 @@ export const RightSidebar = memo(function RightSidebar({
             <button
               className={`tree-row ${isActive ? "active" : ""}`}
               style={{ paddingLeft: 6 + depth * 14, flex: 1 }}
+              onContextMenu={e => {
+                if (entry.is_dir || !session) return;
+                e.preventDefault();
+                setFileMenu({ x: e.clientX, y: e.clientY, sessionId: session.id, relPath: entry.rel_path });
+              }}
               draggable={!entry.is_dir && Boolean(sessionId)}
               onDragStart={(e) => {
                 if (entry.is_dir || !sessionId) return;
@@ -1235,6 +1244,11 @@ export const RightSidebar = memo(function RightSidebar({
             )}
           </div>
         </>
+      )}
+      {fileMenu && session && fileMenu.sessionId === session.id && (
+        <ViewportContextMenu x={fileMenu.x} y={fileMenu.y} onClose={() => setFileMenu(null)}>
+          <FileContextActions session={session} relPath={fileMenu.relPath} onClose={() => setFileMenu(null)} />
+        </ViewportContextMenu>
       )}
     </aside>
   );

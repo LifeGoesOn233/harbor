@@ -220,9 +220,17 @@ if (!gotLock) {
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
 
+    ipcMain.handle("harbor:show-item-in-folder", (_event, targetPath) => {
+      if (typeof targetPath !== "string" || !path.isAbsolute(targetPath) || !fs.existsSync(targetPath)) {
+        return "File does not exist";
+      }
+      shell.showItemInFolder(targetPath);
+      return null;
+    });
+
     ipcMain.handle("harbor:open-path", async (_event, targetPath) => {
       const candidate =
-        typeof targetPath === "string" && targetPath.trim().length > 0 ? targetPath.trim() : "";
+        typeof targetPath === "string" && path.isAbsolute(targetPath) ? targetPath : "";
       if (!candidate || !fs.existsSync(candidate)) {
         return "Path does not exist";
       }

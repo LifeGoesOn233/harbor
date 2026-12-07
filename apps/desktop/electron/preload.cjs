@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
     pickDirectory: (defaultPath) => ipcRenderer.invoke("harbor:pick-directory", defaultPath),
   },
   shell: {
+    showItemInFolder: (targetPath) => ipcRenderer.invoke("harbor:show-item-in-folder", targetPath),
     openPath: (targetPath) => ipcRenderer.invoke("harbor:open-path", targetPath),
   },
   files: {

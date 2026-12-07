@@ -66,6 +66,7 @@ interface HarborDesktopBridge {
     pickDirectory: (defaultPath?: string) => Promise<string | null>;
   };
   shell?: {
+    showItemInFolder?: (targetPath: string) => Promise<string | null>;
     openPath: (targetPath: string) => Promise<string | null>;
   };
   files?: {
@@ -109,6 +110,12 @@ export async function pickDesktopDirectory(defaultPath?: string): Promise<string
   } catch {
     return null;
   }
+}
+
+export async function revealDesktopPath(targetPath: string): Promise<string | null> {
+  const reveal = getDesktopBridge()?.shell?.showItemInFolder;
+  if (!reveal) return "Desktop file manager unavailable";
+  return reveal(targetPath);
 }
 
 export function canOpenLocalPath(): boolean {
