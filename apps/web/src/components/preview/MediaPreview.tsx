@@ -40,13 +40,13 @@ export function MediaPreview({
   const [checkerboard, setCheckerboard] = useState(false);
   const [naturalDims, setNaturalDims] = useState<{ w: number; h: number } | null>(null);
   const [mediaDuration, setMediaDuration] = useState<number | null>(null);
-  const [loadErr, setLoadErr] = useState(false);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
 
   useEffect(() => {
     setZoom("fit");
     setNaturalDims(null);
     setMediaDuration(null);
-    setLoadErr(false);
+    setLoadErr(null);
   }, [rawUrl, kind]);
 
   const sizeLabel = formatSize(fileSize);
@@ -197,14 +197,14 @@ export function MediaPreview({
       <div className="video-preview-stage" data-testid="video-preview-stage">
         {loadErr ? (
           <div className="empty-state">
-            <div>Unable to play video in browser ({relPath})</div>
+            <div role="status">{loadErr}</div>
             {openExternallyBtn}
           </div>
         ) : (
           <div className="video-player-wrap">
             <video
               controls
-              preload="metadata"
+              preload="auto"
               src={rawUrl}
               className="video-preview-player"
               onLoadedMetadata={(e) => {
@@ -216,7 +216,16 @@ export function MediaPreview({
                   setMediaDuration(v.duration);
                 }
               }}
-              onError={() => setLoadErr(true)}
+              onError={(e) => {
+                const code = e.currentTarget.error?.code;
+                if (code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
+                  setLoadErr("Unable to play the video. The file may be unavailable or use an unsupported codec.");
+                } else if (code === MediaError.MEDIA_ERR_DECODE) {
+                  setLoadErr("Unable to decode the video. The file may be damaged or use an unsupported codec.");
+                } else {
+                  setLoadErr("Unable to load the video. Try again.");
+                }
+              }}
             />
           </div>
         )}
@@ -233,7 +242,7 @@ export function MediaPreview({
           </div>
           <div className="media-toolbar-actions">
             {loadErr && (
-              <button type="button" className="icon-btn" onClick={() => setLoadErr(false)}>
+              <button type="button" className="icon-btn" onClick={() => setLoadErr(null)}>
                 <RotateCcw size={12} />
                 Retry
               </button>
@@ -259,7 +268,7 @@ export function MediaPreview({
           </div>
         </div>
         {loadErr ? (
-          <div className="error-banner">Unable to play audio in browser.</div>
+          <div className="error-banner">{loadErr}</div>
         ) : (
           <audio
             controls
@@ -271,7 +280,7 @@ export function MediaPreview({
                 setMediaDuration(e.currentTarget.duration);
               }
             }}
-            onError={() => setLoadErr(true)}
+            onError={() => setLoadErr("Unable to play audio in browser.")}
           />
         )}
         {openExternallyBtn && (
