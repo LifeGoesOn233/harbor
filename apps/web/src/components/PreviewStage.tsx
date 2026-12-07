@@ -333,8 +333,15 @@ export const PreviewStage = memo(function PreviewStage({
   }, [lightbox]);
 
   const renderedMarkdownHtml = useMemo(() => {
-    if (!isMarkdown || markdownMode !== "rendered") return "";
-    return renderMarkdownToSafeHtml(fileContent, {
+    if (!isMarkdown || markdownMode !== "rendered") return { __html: "", diagrams: [] };
+    const diagrams: string[] = [];
+    const __html = renderMarkdownToSafeHtml(fileContent, {
+      registerSequence: () => {
+        if (diagrams.length >= 16) return undefined;
+        const marker = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16)).join("-");
+        diagrams.push(marker);
+        return marker;
+      },
       resolveImageSrc: (rawSrc) => {
         const trimmed = rawSrc.trim();
         if (!trimmed) return null;
@@ -352,7 +359,21 @@ export const PreviewStage = memo(function PreviewStage({
         return null;
       },
     });
-  }, [isMarkdown, markdownMode, fileContent, fileRelPath, session]);
+    return { __html, diagrams };
+  }, [isMarkdown, markdownMode, fileContent, fileRelPath, session?.id, session?.root_path, session?.cwd, session?.node.kind]);
+
+  useEffect(() => {
+    const root = viewerRef.current;
+    if (editing || loading || !root || !renderedMarkdownHtml.diagrams.length) return;
+    const controller = new AbortController();
+    const initialTop = root.scrollTop;
+    void import("../utils/sequencePreview").then(({ renderSequences }) => {
+      if (!controller.signal.aborted) {
+        renderSequences(root, renderedMarkdownHtml.diagrams, controller.signal, root.scrollTop === initialTop ? initialScrollTop : 0);
+      }
+    }).catch(() => { /* Keep the original code if the renderer cannot be loaded. */ });
+    return () => controller.abort();
+  }, [editing, loading, viewKey, renderedMarkdownHtml]);
 
   const diffRows = useMemo(() => {
     if (!diffText) return [];
@@ -954,7 +975,7 @@ export const PreviewStage = memo(function PreviewStage({
             onClick={handleMarkdownClick}
             onContextMenu={handleMarkdownContextMenu}
             onErrorCapture={handleMarkdownErrorCapture}
-            dangerouslySetInnerHTML={{ __html: renderedMarkdownHtml }}
+            dangerouslySetInnerHTML={renderedMarkdownHtml}
           />
         ) : !editing && isJson && jsonMode === "tree" ? (
           <div

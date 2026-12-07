@@ -122,6 +122,54 @@ test.describe("Harbor Web Workbench", () => {
     await assertNoHorizontalOverflow(page);
   });
 
+  test("lazily renders Mermaid sequences as inert images and preserves fallback and source", async ({ page }) => {
+    const fence = (text: string) => `\`\`\`mermaid\n${text}\n\`\`\``;
+    const invalid = "sequenceDiagram\nnot a valid message";
+    const unsupported = "flowchart TD\nA --> B";
+    const directive = 'sequenceDiagram\n%%{init: {"securityLevel":"loose"}}%%\nA->>B: disabled';
+    const probe = "https://diagram-resource.invalid/image.png";
+    const valid = `sequenceDiagram\nClient->>Server: Request\nNote over Client: <img src="${probe}">\nServer-->>Client: Response`;
+    const externalRequests: string[] = [];
+    await page.route(`${probe}*`, route => {
+      externalRequests.push(route.request().url());
+      return route.abort();
+    });
+    const source = [invalid, valid, unsupported, directive].map(fence).join("\n\n");
+    fs.writeFileSync(path.join(fixtures.alphaPath, "sequences.md"), source);
+    const rendererRequests: string[] = [];
+    page.on("request", request => {
+      if (/sequencePreview|mermaid\.tiny/.test(request.url())) rendererRequests.push(request.url());
+    });
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    if (!(await page.locator(".terminal-pane-wrap:visible").count())) {
+      await launchSessionAndWait(page, () => page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
+    }
+    await page.locator(".tree-row", { hasText: "README.md" }).first().click();
+    const preview = page.locator(".pane-preview");
+    await expect(preview.locator(".markdown-preview")).toBeVisible();
+    expect(rendererRequests).toEqual([]);
+    await page.locator(".tree-row", { hasText: "sequences.md" }).click();
+    const image = preview.getByRole("img", { name: "Mermaid sequence diagram" });
+    await expect(image).toBeVisible();
+    expect(rendererRequests.length).toBeGreaterThan(0);
+    const diagram = await image.evaluate((img: HTMLImageElement) => {
+      const svg = new DOMParser().parseFromString(decodeURIComponent(img.src.split(",").slice(1).join(",")), "image/svg+xml");
+      return { width: img.naturalWidth, labels: Array.from(svg.querySelectorAll("text"), el => el.textContent), messages: svg.querySelectorAll(".messageLine0, .messageLine1").length };
+    });
+    expect(diagram.width).toBeGreaterThan(0);
+    expect(diagram.labels).toEqual(expect.arrayContaining(["Client", "Server", "Request", "Response"]));
+    expect(diagram.messages).toBe(2);
+    expect(externalRequests).toEqual([]);
+    await expect(preview.locator(".markdown-preview svg, .markdown-preview iframe")).toHaveCount(0);
+    await expect(preview.locator("pre code")).toHaveText([invalid, unsupported, directive]);
+    await preview.getByRole("button", { name: "Source", exact: true }).click();
+    expect((await preview.locator(".cm-line").allTextContents()).join("\n")).toBe(source);
+    await preview.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(image).toBeVisible();
+  });
+
   test("solid focus indicators follow the selected split pane", async ({ page }, info) => {
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
     await gotoHarbor(page, vite.url);

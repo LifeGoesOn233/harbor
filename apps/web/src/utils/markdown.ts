@@ -11,13 +11,22 @@ function escapeHtml(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-function createMarkdownInstance(resolveImageSrc?: (rawSrc: string) => string | null): Marked {
+function createMarkdownInstance({ resolveImageSrc, registerSequence }: MarkdownRenderOptions = {}): Marked {
   return new Marked({
     gfm: true,
     breaks: false,
     renderer: {
       code({ text, lang }: Tokens.Code): string {
         const cleanLang = (lang ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+        // Leave unsupported syntax, per-diagram configuration and large inputs as code.
+        if (
+          cleanLang === "mermaid" && text.length <= 12_000 && text.split(/[;\n]/).length <= 160 &&
+          /^\s*(?:%%[^\n]*\n\s*)*sequenceDiagram[\t ]*(?:[;\n]|$)/.test(text) &&
+          !(text.includes("%%{") && text.includes("}%%"))
+        ) {
+          const marker = registerSequence?.();
+          if (marker) return `<pre class="md-code-block" data-sequence="${marker}"><code>${escapeHtml(text)}</code></pre>\n`;
+        }
         let highlighted: string;
         let langClass = "";
         if (cleanLang && hljs.getLanguage(cleanLang)) {
@@ -43,6 +52,7 @@ function createMarkdownInstance(resolveImageSrc?: (rawSrc: string) => string | n
 }
 
 export interface MarkdownRenderOptions {
+  registerSequence?: () => string | undefined;
   resolveImageSrc?: (rawSrc: string) => string | null;
 }
 
@@ -52,7 +62,7 @@ export function renderMarkdownToSafeHtml(
   opts?: MarkdownRenderOptions,
 ): string {
   try {
-    const parser = createMarkdownInstance(opts?.resolveImageSrc);
+    const parser = createMarkdownInstance(opts);
     const rawHtml = parser.parse(markdown, { async: false }) as string;
     return DOMPurify.sanitize(rawHtml, {
       ALLOWED_URI_REGEXP:
