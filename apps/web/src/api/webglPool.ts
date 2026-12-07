@@ -65,12 +65,21 @@ function disposeLease(sessionId: string, lease: WebglLease) {
   }
 }
 
+export function isLinuxLowDpi(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = `${navigator.platform || ""} ${navigator.userAgent || ""}`;
+  if (!/linux/i.test(ua)) return false;
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio : 1;
+  return dpr < 1.5;
+}
+
 export function acquireWebgl(
   sessionId: string,
   term: Terminal,
   mode: TerminalRendererMode = "auto",
 ): void {
-  const shouldUseWebgl = mode === "webgl" || (mode === "auto" && isHardwareWebglSafe());
+  const shouldUseWebgl =
+    mode === "webgl" || (mode === "auto" && isHardwareWebglSafe() && !isLinuxLowDpi());
   if (!shouldUseWebgl) {
     releaseWebgl(sessionId);
     return;

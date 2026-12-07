@@ -1,0 +1,541 @@
+/* Agent TUI Stage */
+.tab-strip {
+  height: 34px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 8px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.tab-strip-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  flex: 1 1 auto;
+  min-width: 90px;
+  scrollbar-width: none;
+}
+
+.tab-strip-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tab-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tab-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 180px;
+  padding: 0 9px;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .tab-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+.tab-btn.active {
+  background: rgba(237, 233, 226, 0.068);
+  border-color: rgba(237, 233, 226, 0.085);
+  color: var(--text-primary);
+}
+
+.tab-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 1.5px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.tab-close-btn {
+  opacity: 0;
+  padding: 1px;
+  border-radius: var(--radius-sm);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.tab-btn.active .tab-close-btn,
+.tab-btn:focus-within .tab-close-btn,
+.tab-close-btn:focus-visible {
+  opacity: 0.72;
+}
+
+@media (hover: hover) {
+  .tab-btn:hover .tab-close-btn {
+    opacity: 0.85;
+  }
+
+  .tab-close-btn:hover:not(:disabled) {
+    opacity: 1;
+    color: var(--status-err);
+    background: rgba(224, 108, 108, 0.14);
+  }
+}
+
+.mini-select {
+  height: 25px;
+  max-width: 96px;
+  padding: 0 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container agent-stage (max-width: 480px) {
+  .tab-strip {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .tab-btn {
+    padding: 0 7px;
+    gap: 5px;
+  }
+
+  .tab-action-label {
+    display: none;
+  }
+
+  .tab-strip-actions {
+    gap: 2px;
+  }
+
+  .tab-strip-actions .icon-btn {
+    padding: 3px 5px;
+  }
+
+  .mini-select {
+    max-width: 68px;
+    padding: 0 4px;
+    font-size: 11px;
+  }
+}
+
+@container agent-stage (max-width: 360px) {
+  .tab-action-secondary {
+    display: none;
+  }
+}
+
+.tab-btn.dragging {
+  opacity: 0.45;
+}
+
+/* Unified Multi-Tab & Free Split Workbench (Batch B) */
+.wb-root {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.wb-split {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.wb-split-horizontal {
+  flex-direction: row;
+}
+
+.wb-split-vertical {
+  flex-direction: column;
+}
+
+.wb-split-child {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.wb-resizer {
+  flex-shrink: 0;
+  background: transparent;
+  position: relative;
+  z-index: 5;
+}
+
+.wb-resizer::after {
+  content: "";
+  position: absolute;
+  background: var(--border-subtle);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    inset var(--dur-fast) var(--ease-out);
+}
+
+.wb-resizer-horizontal {
+  width: 5px;
+  cursor: col-resize;
+}
+
+.wb-resizer-horizontal::after {
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+}
+
+.wb-resizer-vertical {
+  height: 5px;
+  cursor: row-resize;
+}
+
+.wb-resizer-vertical::after {
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 1px;
+}
+
+.wb-resizer:hover::after,
+.wb-resizer.dragging::after {
+  background: var(--accent);
+}
+
+.wb-resizer-horizontal:hover::after,
+.wb-resizer-horizontal.dragging::after {
+  left: 1.5px;
+  width: 2px;
+}
+
+.wb-resizer-vertical:hover::after,
+.wb-resizer-vertical.dragging::after {
+  top: 1.5px;
+  height: 2px;
+}
+
+.wb-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-terminal);
+  container-type: inline-size;
+  container-name: wb-pane;
+}
+
+.wb-pane-header {
+  position: relative;
+  height: 34px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 6px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-hairline);
+  overflow: hidden;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.wb-pane.wb-pane-split.focused > .wb-pane-header::before {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 0;
+  height: 1.5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--accent) 16%,
+    var(--accent) 84%,
+    transparent
+  );
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+.wb-pane.wb-pane-split:not(.focused) > .wb-pane-header {
+  opacity: 0.78;
+}
+
+.wb-pane.wb-pane-split:not(.focused) .tab-btn.active::after {
+  background: rgba(237, 233, 226, 0.28);
+}
+
+.wb-pane-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  flex: 1 1 auto;
+  min-width: 60px;
+  scrollbar-width: none;
+}
+
+.wb-pane-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.wb-pane-tabs.drop-active {
+  background: rgba(212, 160, 84, 0.14);
+  outline: 1px dashed var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-xs);
+}
+
+.wb-pane-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.wb-pane-actions::-webkit-scrollbar {
+  display: none;
+}
+
+.wb-tab-preview {
+  color: var(--text-secondary);
+}
+
+.wb-tab-preview.active::after {
+  background: var(--accent);
+}
+
+.tab-btn.wb-tab-ephemeral .tree-name {
+  font-style: italic;
+  opacity: 0.88;
+}
+
+.wb-preview-header-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.wb-preview-header-slot:empty {
+  display: none;
+}
+
+.wb-preview-header-slot .icon-btn {
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.wb-preview-header-slot .mini-toggle-btn {
+  padding: 2px 5px;
+  font-size: 10.5px;
+}
+
+@container wb-pane (max-width: 520px) {
+  .wb-preview-header-slot .wb-act-label {
+    display: none;
+  }
+
+  .wb-preview-header-slot .icon-btn {
+    padding: 2px 4px;
+    font-size: 10.5px;
+    gap: 3px;
+  }
+
+  .wb-preview-header-slot .mini-toggle-btn {
+    padding: 2px 4px;
+    font-size: 10px;
+  }
+
+  .wb-pane-actions > .icon-btn {
+    padding: 2px 4px;
+  }
+
+  .wb-pane-tabs {
+    min-width: 44px;
+  }
+}
+
+.wb-actions-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-hairline);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.wb-preview-content {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-preview);
+  overflow: hidden;
+}
+
+.wb-pane-body {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.wb-pane-body .pane-preview {
+  border: none;
+  border-radius: 0;
+  width: 100%;
+  height: 100%;
+  flex: 1;
+}
+
+.wb-term-slot {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.wb-term-portal-host {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.wb-drop-catch-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  pointer-events: auto;
+}
+
+.wb-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+}
+
+.wb-drop-preview {
+  position: absolute;
+  background: rgba(212, 160, 84, 0.16);
+  border: 1.5px solid var(--accent);
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transition: all 80ms ease-out;
+}
+
+.wb-drop-badge {
+  padding: 4px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-chrome);
+  border: 1px solid var(--accent);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+.wb-drop-preview-center {
+  inset: 6px;
+}
+
+.wb-drop-preview-left {
+  top: 6px;
+  bottom: 6px;
+  left: 6px;
+  width: calc(50% - 6px);
+}
+
+.wb-drop-preview-right {
+  top: 6px;
+  bottom: 6px;
+  right: 6px;
+  width: calc(50% - 6px);
+}
+
+.wb-drop-preview-top {
+  top: 6px;
+  left: 6px;
+  right: 6px;
+  height: calc(50% - 6px);
+}
+
+.wb-drop-preview-bottom {
+  bottom: 6px;
+  left: 6px;
+  right: 6px;
+  height: calc(50% - 6px);
+}
+
+@container agent-stage (max-width: 480px) {
+  .wb-pane-header {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .wb-pane-actions {
+    gap: 2px;
+  }
+
+  .wb-pane-actions .icon-btn {
+    padding: 3px 5px;
+  }
+}

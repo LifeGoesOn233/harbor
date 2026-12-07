@@ -4,15 +4,14 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal, type ILink } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { ChevronDown, ChevronUp, Play, RotateCcw, Square, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronUp, Play, RotateCcw, Trash2, X } from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
-  canOpenLocalPath,
   getDroppedFilePath,
   harborApi,
   harborWs,
-  openDesktopPath,
 } from "../api/client";
+import { canOpenOwnedPath, desktopOwnsPaths, openOwnedPath } from "../api/desktopPaths";
 import { acquireWebgl, markWebglHidden, releaseWebgl } from "../api/webglPool";
 import type { SessionSummary } from "../generated";
 import {
@@ -25,8 +24,10 @@ import {
   parseFileUri,
   resolveSessionFileLink,
 } from "../utils/terminalLinks";
+import { containTerminalIme } from "../utils/terminalIme";
+import { fitTerminalSafely } from "../utils/terminalFit";
+import { shouldBypassTerminalKeyEvent } from "../utils/shortcuts";
 import { getTerminalTheme } from "../utils/terminalThemes";
-import { SessionStateGlyph } from "./SessionStateBadge";
 
 interface TerminalPaneProps {
   session: SessionSummary;
@@ -34,15 +35,12 @@ interface TerminalPaneProps {
   focused: boolean;
   appearance: AppearanceSettings;
   canResume?: boolean;
-  order?: number;
-  splitRole?: "left" | "right" | null;
   searchTriggerSeq?: number;
-  onFocus: () => void;
-  onUserInput?: () => void;
-  onStop: (sessionId: string) => void;
+  onFocus: (sessionId: string) => void;
+  onUserInput?: (sessionId: string) => void;
   onRestart: (session: SessionSummary, resume?: boolean) => void;
   onDelete: (sessionId: string) => void;
-  onSplitWithDirection?: (dir: "horizontal" | "vertical") => void;
+  onSplitWithDirection?: (sessionId: string, dir: "horizontal" | "vertical") => void;
   onOpenFileLink?: (
     session: SessionSummary,
     relPath: string,
@@ -65,18 +63,15 @@ const LINK_MOD_HINT =
     ? "Cmd+Click"
     : "Ctrl+Click";
 
-export function TerminalPane({
+export const TerminalPane = memo(function TerminalPane({
   session,
   visible,
   focused,
   appearance,
   canResume,
-  order,
-  splitRole,
   searchTriggerSeq,
   onFocus,
   onUserInput,
-  onStop,
   onRestart,
   onDelete,
   onSplitWithDirection,
@@ -95,8 +90,12 @@ export function TerminalPane({
   sessionRef.current = session;
   const onOpenFileLinkRef = useRef(onOpenFileLink);
   onOpenFileLinkRef.current = onOpenFileLink;
+  const onFocusRef = useRef(onFocus);
+  onFocusRef.current = onFocus;
   const onUserInputRef = useRef(onUserInput);
   onUserInputRef.current = onUserInput;
+  const onSplitWithDirectionRef = useRef(onSplitWithDirection);
+  onSplitWithDirectionRef.current = onSplitWithDirection;
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -162,10 +161,12 @@ export function TerminalPane({
   );
 
   const isStopped = session.state === "stopped";
-  const isLive = !isStopped && session.state !== "exited";
+  const isStoppedRef = useRef(isStopped);
+  isStoppedRef.current = isStopped;
 
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
   const replayGuardUntilRef = useRef(0);
 
@@ -178,11 +179,12 @@ export function TerminalPane({
       if (el.offsetWidth === 0 || el.offsetHeight === 0) return;
 
       try {
-        fit.fit();
+        const fitted = fitTerminalSafely(term, fit, el);
+        if (!fitted) return;
         const last = lastSentSizeRef.current;
-        if (forceSendResize || !last || last.cols !== term.cols || last.rows !== term.rows) {
-          lastSentSizeRef.current = { cols: term.cols, rows: term.rows };
-          harborWs.sendPtyResize(session.id, term.cols, term.rows);
+        if (forceSendResize || !last || last.cols !== fitted.cols || last.rows !== fitted.rows) {
+          lastSentSizeRef.current = { cols: fitted.cols, rows: fitted.rows };
+          harborWs.sendPtyResize(session.id, fitted.cols, fitted.rows);
         }
         if (forceRefresh) {
           term.refresh(0, Math.max(0, term.rows - 1));
@@ -196,12 +198,12 @@ export function TerminalPane({
 
   const ensureSubscribed = useCallback(() => {
     const term = termRef.current;
-    if (isStopped || !term || unsubRef.current !== null) return;
+    if (isStoppedRef.current || !term || unsubRef.current !== null) return;
     replayGuardUntilRef.current = Date.now() + 450;
     unsubRef.current = harborWs.subscribeSession(session.id, (chunk) => {
       term.write(chunk);
     });
-  }, [session.id, isStopped]);
+  }, [session.id]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -218,7 +220,7 @@ export function TerminalPane({
           : "";
         return `${LINK_MOD_HINT} to open ${resolved.relPath}${lineSuffix}`;
       }
-      return canOpenLocalPath() ? `${LINK_MOD_HINT} to open ${resolved.absPath}` : null;
+      return canOpenOwnedPath(sessionRef.current.node.kind) ? `${LINK_MOD_HINT} to open ${resolved.absPath}` : null;
     };
 
     const activateFileLink = (parsed: ParsedFileLink) => {
@@ -229,8 +231,8 @@ export function TerminalPane({
           startLine: resolved.startLine,
           endLine: resolved.endLine,
         });
-      } else if (canOpenLocalPath()) {
-        void openDesktopPath(resolved.absPath);
+      } else {
+        openOwnedPath(sessionRef.current.node.kind, resolved.absPath);
       }
     };
 
@@ -260,7 +262,8 @@ export function TerminalPane({
       lineHeight: app.terminalLineHeight,
       letterSpacing: app.terminalLetterSpacing,
       fontWeight: "400",
-      fontWeightBold: "600",
+      fontWeightBold: "700",
+      rescaleOverlappingGlyphs: true,
       scrollback: 10000,
       macOptionIsMeta: true,
       customGlyphs: true,
@@ -383,6 +386,7 @@ export function TerminalPane({
       },
     });
     term.open(el);
+    const releaseIme = containTerminalIme(el);
 
     termRef.current = term;
     fitRef.current = fit;
@@ -423,7 +427,7 @@ export function TerminalPane({
       // Shift+Enter -> ESC+CR multiline newline for Claude Code / Codex / Agy / readline
       if (ev.key === "Enter" && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
-        if (!isStopped) {
+        if (!isStoppedRef.current) {
           harborWs.sendPtyInput(session.id, "\x1b\r");
         }
         return false;
@@ -437,7 +441,7 @@ export function TerminalPane({
       // Ctrl+Shift+V paste clipboard with bracketed paste markers
       if (ev.ctrlKey && ev.shiftKey && lower === "v") {
         ev.preventDefault();
-        if (!isStopped) {
+        if (!isStoppedRef.current) {
           void navigator.clipboard
             ?.readText()
             .then((txt) => {
@@ -449,22 +453,9 @@ export function TerminalPane({
         }
         return false;
       }
-      // Let Harbor global shortcuts reach window handler without leaking bytes to PTY
-      if (
-        ((ev.metaKey || ev.ctrlKey) &&
-          !ev.altKey &&
-          !ev.shiftKey &&
-          (lower === "k" ||
-            lower === "e" ||
-            lower === "b" ||
-            lower === "j" ||
-            lower === "p" ||
-            lower === ",")) ||
-        ((ev.metaKey || ev.ctrlKey) &&
-          ev.shiftKey &&
-          (lower === "m" || lower === "a" || lower === "p")) ||
-        (ev.altKey && !ev.ctrlKey && !ev.metaKey && lower === "a")
-      ) {
+      // Let Harbor global shortcuts reach window handler without leaking bytes to PTY;
+      // all bare Ctrl+A..Z keys pass straight through to tmux/readline/TUI agents.
+      if (shouldBypassTerminalKeyEvent(ev)) {
         return false;
       }
       return true;
@@ -485,7 +476,7 @@ export function TerminalPane({
     });
 
     const dataDisposable = term.onData((input) => {
-      if (isStopped) return;
+      if (isStoppedRef.current) return;
       if (Date.now() < replayGuardUntilRef.current && TERMINAL_QUERY_REPLY_RE.test(input)) {
         return;
       }
@@ -493,7 +484,7 @@ export function TerminalPane({
     });
 
     const keyDisposable = term.onKey(() => {
-      onUserInputRef.current?.();
+      onUserInputRef.current?.(session.id);
     });
 
     const selectionDisposable = term.onSelectionChange(() => {
@@ -506,19 +497,70 @@ export function TerminalPane({
       }
     });
 
+    const scheduleFontRefit = () => {
+      window.requestAnimationFrame(() => {
+        if (!visibleRef.current) return;
+        const currTerm = termRef.current;
+        if (currTerm) {
+          acquireWebgl(
+            session.id,
+            currTerm,
+            appearanceRef.current.terminalLigatures ? "dom" : appearanceRef.current.terminalRenderer,
+          );
+        }
+        fitAndResize(true, false);
+      });
+    };
+
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    let fontsCancelled = false;
+    void fonts?.ready?.then(() => {
+      if (!fontsCancelled) scheduleFontRefit();
+    });
+    const onFontsLoaded = () => {
+      if (!fontsCancelled) scheduleFontRefit();
+    };
+    fonts?.addEventListener?.("loadingdone", onFontsLoaded);
+
+    let dprMedia: MediaQueryList | null = null;
+    const armDprListener = () => {
+      if (typeof window === "undefined" || !window.matchMedia) return;
+      dprMedia = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      dprMedia.addEventListener("change", onDprChange, { once: true });
+    };
+    const onDprChange = () => {
+      scheduleFontRefit();
+      armDprListener();
+    };
+    armDprListener();
+
     const ro = new ResizeObserver(() => {
       if (!visibleRef.current) return;
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+      }
+      resizeRafRef.current = window.requestAnimationFrame(() => {
+        resizeRafRef.current = null;
+        fitAndResize(false, false);
+      });
       if (resizeTimerRef.current !== null) {
         window.clearTimeout(resizeTimerRef.current);
       }
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null;
         fitAndResize(false, false);
-      }, 100);
+      }, 60);
     });
     ro.observe(el);
 
     return () => {
+      fontsCancelled = true;
+      fonts?.removeEventListener?.("loadingdone", onFontsLoaded);
+      dprMedia?.removeEventListener("change", onDprChange);
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
       if (resizeTimerRef.current !== null) {
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
@@ -530,8 +572,7 @@ export function TerminalPane({
       readers.delete(session.id);
       releaseWebgl(session.id);
       ro.disconnect();
-      unsubRef.current?.();
-      unsubRef.current = null;
+      releaseIme();
       selectionDisposable.dispose();
       dataDisposable.dispose();
       keyDisposable.dispose();
@@ -545,7 +586,7 @@ export function TerminalPane({
       fitRef.current = null;
       lastSentSizeRef.current = null;
     };
-  }, [session.id, isStopped, fitAndResize, openSearch]);
+  }, [session.id, fitAndResize, openSearch]);
 
   useEffect(() => {
     if (!searchTriggerSeq || searchTriggerSeq === lastSearchTriggerRef.current) return;
@@ -559,6 +600,13 @@ export function TerminalPane({
     if (!searchOpen) return;
     runSearch("next", true);
   }, [searchOpen, searchQuery, searchCaseSensitive, searchRegex, runSearch]);
+
+  // A restart reuses the session ID, not the PTY stream. Keep xterm and its
+  // scrollback across runs, but release the old receiver even in a hidden pane.
+  useEffect(() => () => {
+    unsubRef.current?.();
+    unsubRef.current = null;
+  }, [session.id, session.created_at, isStopped]);
 
   // Fit BEFORE subscribing on first visibility so alt-screen TUIs (codex/claude) replay & SIGWINCH cleanly
   useEffect(() => {
@@ -596,7 +644,7 @@ export function TerminalPane({
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [visible, focused, session.id, fitAndResize, ensureSubscribed]);
+  }, [visible, focused, isStopped, session.id, session.created_at, fitAndResize, ensureSubscribed]);
 
   // Live-update typography, cursor, theme & renderer without dropping PTY scrollback
   useEffect(() => {
@@ -631,6 +679,7 @@ export function TerminalPane({
     appearance.terminalTheme,
     appearance.terminalCustomBg,
     appearance.terminalCustomCursor,
+    appearance.uiZoom,
     fitAndResize,
   ]);
 
@@ -681,7 +730,7 @@ export function TerminalPane({
     if (files.length === 0) return;
     const injected: string[] = [];
     for (const file of files) {
-      const localPath = getDroppedFilePath(file);
+      const localPath = desktopOwnsPaths(session.node.kind) ? getDroppedFilePath(file) : null;
       if (localPath) {
         injected.push(shellQuotePath(localPath));
       } else if (file.type.startsWith("image/") && session.node.kind !== "ssh") {
@@ -739,11 +788,11 @@ export function TerminalPane({
 
   return (
     <div
-      className={`terminal-pane-wrap ${focused ? "focused" : ""} ${splitRole ? `split-${splitRole}` : ""}`}
-      style={{ display: visible ? "flex" : "none", order: order ?? 0 }}
+      className={`terminal-pane-wrap ${focused ? "focused" : ""}`}
+      style={{ display: visible ? "flex" : "none" }}
       data-session-id={session.id}
       data-session-state={session.state}
-      onMouseDown={onFocus}
+      onMouseDown={() => onFocusRef.current(session.id)}
       onPasteCapture={(e) => void handlePasteCapture(e)}
       onDragOver={(e) => {
         if (e.dataTransfer?.types.includes("Files")) {
@@ -759,53 +808,20 @@ export function TerminalPane({
       }}
       onDrop={(e) => void handleDropFiles(e)}
     >
-      {Boolean(splitRole) && (
-        <div className="terminal-pane-meta">
-          <span className="terminal-pane-meta-left">
-            <SessionStateGlyph state={session.state} exitCode={session.exit_code} />
-            <span className="terminal-pane-title">{session.title}</span>
-            {session.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
-            {session.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
-            <span className="term-muted terminal-pane-cmd" title={session.command}>
-              {session.command}
-            </span>
-          </span>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-            <span className="term-muted terminal-pane-cwd" title={session.cwd}>
-              {session.cwd}
-            </span>
-            {isLive && (
-              <button
-                className="icon-btn"
-                style={{ padding: "1px 6px", fontSize: 11.5 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onStop(session.id);
-                }}
-                aria-label={`Stop ${session.title}`}
-                title="Stop process (keep session)"
-              >
-                <Square size={9} fill="currentColor" />
-                Stop
-              </button>
-            )}
-          </span>
-        </div>
-      )}
-
       <div
-        ref={containerRef}
         className={`xterm-host ${appearance.terminalLigatures ? "xterm-ligatures" : ""}`}
         onContextMenu={(e) => {
           e.preventDefault();
-          onFocus();
+          onFocusRef.current(session.id);
           const menuW = 190;
           const menuH = 220;
           const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
           const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
           setContextMenu({ x, y });
         }}
-      />
+      >
+        <div ref={containerRef} className="xterm-mount" />
+      </div>
 
       {dragOver && (
         <div className="term-drop-overlay">
@@ -872,7 +888,7 @@ export function TerminalPane({
                 className="term-ctx-item"
                 onClick={() => {
                   setContextMenu(null);
-                  onSplitWithDirection("horizontal");
+                  onSplitWithDirectionRef.current?.(session.id, "horizontal");
                 }}
               >
                 Split Right (Horizontal)
@@ -882,7 +898,7 @@ export function TerminalPane({
                 className="term-ctx-item"
                 onClick={() => {
                   setContextMenu(null);
-                  onSplitWithDirection("vertical");
+                  onSplitWithDirectionRef.current?.(session.id, "vertical");
                 }}
               >
                 Split Down (Vertical)
@@ -1024,4 +1040,4 @@ export function TerminalPane({
       )}
     </div>
   );
-}
+});

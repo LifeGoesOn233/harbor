@@ -1,7 +1,7 @@
-import { _electron as electron, expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
+import { launchTestElectron } from "./helpers/electron";
 import path from "node:path";
 import { startFakeSsh, type FakeSshInstance } from "./helpers/fakeSsh";
 import {
@@ -308,7 +308,11 @@ test.describe("Harbor UI Snapshot Gallery", () => {
     );
 
     // 05: Split view + L1 Hook / L2 OSC / Exited status dots
-    await page.keyboard.press("Control+e");
+    await page.keyboard.press("Control+Shift+K");
+    const palette = page.locator(".cmd-palette");
+    await expect(palette).toBeVisible();
+    await palette.locator("input.cmd-input").fill("Toggle Preview Stage");
+    await palette.locator(".cmd-item", { hasText: "Toggle Preview Stage" }).click();
     await expect(preview).toBeHidden();
 
     const shell2 = await launchSessionAndWait(page, () =>
@@ -409,27 +413,7 @@ test.describe("Harbor UI Snapshot Gallery", () => {
       throw new Error(`Missing ${distHtml}. Run: pnpm build:web`);
     }
 
-    const require = createRequire(path.join(repoRoot, "apps", "desktop", "package.json"));
-    const electronBin = require("electron") as string;
-
-    const cleanEnv: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined && k !== "HARBOR_DEV_URL") {
-        cleanEnv[k] = v;
-      }
-    }
-
-    const electronApp = await electron.launch({
-      executablePath: electronBin,
-      args: [path.join(repoRoot, "apps", "desktop", "electron", "main.mjs"), "--no-sandbox"],
-      env: {
-        ...cleanEnv,
-        HARBOR_HOST: "127.0.0.1",
-        HARBOR_PORT: String(daemon.port),
-        HARBOR_USER_DATA_DIR: userDataDir,
-        HARBOR_ALLOW_MULTI_INSTANCE: "1",
-      },
-    });
+    const electronApp = await launchTestElectron(daemon.port, userDataDir);
 
     try {
       const win = await electronApp.firstWindow();

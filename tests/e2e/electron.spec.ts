@@ -1,6 +1,6 @@
-import { _electron as electron, expect, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import fs from "node:fs";
-import { createRequire } from "node:module";
+import { launchTestElectron } from "./helpers/electron";
 import path from "node:path";
 import {
   createTempFixtures,
@@ -41,28 +41,68 @@ test.afterAll(async () => {
 });
 
 test.describe("Harbor Electron Desktop Shell", () => {
-  test("launches packaged Electron shell, connects to isolated daemon, runs PTY, and handles notification click IPC", async () => {
-    const require = createRequire(path.join(repoRoot, "apps", "desktop", "package.json"));
-    const electronBin = require("electron") as string;
-
-    const cleanEnv: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined && k !== "HARBOR_DEV_URL") {
-        cleanEnv[k] = v;
-      }
+  test("restricts native paths to the desktop Hub and preserves a session draft across refresh", async () => {
+    fs.copyFileSync(path.join(repoRoot, "tests/e2e/fixtures/clip.mp4"), path.join(fixtures.betaPath, "clip.mp4"));
+    const app = await launchTestElectron(daemon.port, path.join(fixtures.rootDir, "paths-user-data"));
+    try {
+      const win = await app.firstWindow();
+      const browse = win.getByRole("button", { name: "Browse", exact: true });
+      const createProject = win.getByTitle("Create Project", { exact: true });
+      await createProject.click();
+      await expect(browse).toBeVisible();
+      await win.getByRole("button", { name: "Remote SSH", exact: true }).click();
+      await expect(browse).toBeHidden();
+      await win.getByRole("button", { name: "Local Folder" }).click();
+      await win.fill("#project-path", fixtures.betaPath);
+      await win.fill("#project-name", "path-owner");
+      await win.locator(".modal").getByRole("button", { name: "Create Project" }).click();
+      const card = win.locator(".project-card", { hasText: "path-owner" });
+      const projectId = await card.getAttribute("data-project-id");
+      await card.click();
+      await launchSessionAndWait(win, () => win.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
+      const openFolder = win.getByRole("button", { name: "Open directory in file manager" });
+      await expect(openFolder).toBeVisible();
+      const clip = win.locator(".tree-row", { hasText: "clip.mp4" });
+      const video = win.getByTestId("video-preview-stage");
+      const external = video.getByRole("button", { name: "Open Externally" });
+      await clip.click();
+      await expect(external).toBeVisible();
+      await win.getByRole("button", { name: "Quick New Session in path-owner", exact: true }).click();
+      await expect(browse).toBeVisible();
+      await win.getByRole("button", { name: "Harbor Node", exact: true }).click();
+      await expect(browse).toBeHidden();
+      await win.fill("#session-path", "/draft/path");
+      await win.fill("#session-title", "unsaved draft");
+      // A project change broadcasts a real background refresh of projects, presets and sessions.
+      expect((await win.request.patch(`${daemon.url}/api/projects/${projectId}`, { data: { name: "path-owner-renamed" } })).ok()).toBe(true);
+      await expect(win.getByRole("heading", { name: "New Session in path-owner-renamed" })).toBeVisible();
+      await expect(win.locator("#session-path")).toHaveValue("/draft/path");
+      await expect(win.locator("#session-title")).toHaveValue("unsaved draft");
+      await expect(browse).toBeHidden();
+      await win.keyboard.press("Escape");
+      // Even a custom URL identical to the preload's loopback endpoint isn't a trusted default profile.
+      await win.locator(".daemon-pill").click();
+      await win.getByPlaceholder("http://10.0.0.5:4747").fill(daemon.url);
+      await win.getByRole("button", { name: "Add & Switch" }).click();
+      await win.locator(".sidebar-session-row").first().click();
+      await expect(openFolder).toBeHidden();
+      await clip.click();
+      await expect(video).toBeVisible();
+      await expect(external).toBeHidden();
+      await win.getByRole("button", { name: "Quick New Session in path-owner-renamed", exact: true }).click();
+      await expect(win.locator("#session-path")).toHaveValue(fixtures.betaPath);
+      await expect(browse).toBeHidden();
+      await win.keyboard.press("Escape");
+      await createProject.click();
+      await expect(win.locator("#project-path")).toBeVisible();
+      await expect(browse).toBeHidden();
+    } finally {
+      await app.close();
     }
+  });
 
-    const electronApp = await electron.launch({
-      executablePath: electronBin,
-      args: [path.join(repoRoot, "apps", "desktop", "electron", "main.mjs"), "--no-sandbox"],
-      env: {
-        ...cleanEnv,
-        HARBOR_HOST: "127.0.0.1",
-        HARBOR_PORT: String(daemon.port),
-        HARBOR_USER_DATA_DIR: userDataDir,
-        HARBOR_ALLOW_MULTI_INSTANCE: "1",
-      },
-    });
+  test("launches packaged Electron shell, connects to isolated daemon, runs PTY, and handles notification click IPC", async () => {
+    const electronApp = await launchTestElectron(daemon.port, userDataDir);
 
     const pageErrors: string[] = [];
     try {

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   findFreePort,
   gotoHarbor,
   launchSessionAndWait,
+  repoRoot,
   resolveBinary,
   startIsolatedDaemon,
   startIsolatedVite,
@@ -113,10 +114,10 @@ test.describe("Harbor Web Workbench", () => {
     }
     await assertNoHorizontalOverflow(page);
 
-    // Toggle preview via keyboard shortcut and verify no overflow
-    await page.keyboard.press("Control+e");
+    // Toggle preview via Command Palette (bare Ctrl+E passes through to terminal on Linux)
+    await togglePreviewViaPalette(page);
     await expect(preview).toBeHidden();
-    await page.keyboard.press("Control+e");
+    await togglePreviewViaPalette(page);
     await expect(preview).toBeVisible();
     await assertNoHorizontalOverflow(page);
   });
@@ -217,10 +218,10 @@ test.describe("Harbor Web Workbench", () => {
     await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
     await expect(preview.locator(".code-line.selected")).toHaveCount(3);
 
-    // Closing and reopening Preview via tab close + Ctrl+E preserves the file
+    // Closing and reopening Preview via tab close + Command Palette preserves the file
     await preview.locator(".wb-tab-preview.active .tab-close-btn").click();
     await expect(preview).toBeHidden();
-    await page.keyboard.press("Control+e");
+    await togglePreviewViaPalette(page);
     await expect(preview).toBeVisible();
     await expect(preview).toContainText("Line 1: Harbor E2E Alpha");
 
@@ -264,7 +265,10 @@ test.describe("Harbor Web Workbench", () => {
       await page.mouse.click(linkX, linkY);
       await page.keyboard.up("Control");
       await expect(preview).toBeVisible();
-      await expect(preview.locator(".code-line.selected")).toHaveAttribute("data-line", "5");
+      const selectedLines = preview.locator(".code-line.selected");
+      // Wait for the previous multi-line selection to be replaced after the file read.
+      await expect(selectedLines).toHaveCount(1);
+      await expect(selectedLines).toHaveAttribute("data-line", "5");
     }
 
     // Launch a second shell in proj-alpha, then verify non-destructive tab close & VS Code session preview/pinned tabs
@@ -377,12 +381,20 @@ test.describe("Harbor Web Workbench", () => {
     await expect(sidebarRow).toHaveAttribute("data-session-state", "waiting_approval");
     await expect(tabBtn).toHaveAttribute("data-session-state", "waiting_approval");
     await expect(sidebarRow.locator(".dot-warn")).toBeVisible();
+    const warnGlyphColor = await sidebarRow
+      .locator(".dot-warn")
+      .evaluate((el) => getComputedStyle(el).color);
 
     // L2 OSC 7501 signal via printf inside PTY
     await typeInActiveTerminal(page, "printf '\\033]7501;state=done;msg=E2E+Done\\007'", sessionId);
     await expect(sidebarRow).toHaveAttribute("data-session-state", "done");
     await expect(tabBtn).toHaveAttribute("data-session-state", "done");
     await expect(sidebarRow.locator(".dot-done")).toBeVisible();
+    await expect(sidebarRow.locator('[data-state-glyph="done"]')).toBeVisible();
+    const doneGlyphColor = await sidebarRow
+      .locator(".dot-done")
+      .evaluate((el) => getComputedStyle(el).color);
+    expect(doneGlyphColor).not.toBe(warnGlyphColor);
 
     // Soft-stop the session -> remains persisted & browsable in Explorer, then Restart under same ID
     const pane = page.locator(`.terminal-pane-wrap[data-session-id="${sessionId}"]`);
@@ -563,7 +575,7 @@ test.describe("Harbor Web Workbench", () => {
     ).toBeVisible();
 
     // Terminal color theme picker in Settings updates --bg-terminal CSS var live
-    await page.locator('button[aria-label="Appearance, Nerd Fonts and Zoom Settings"]').click();
+    await page.locator('button[aria-label="Appearance, Font and Shortcuts Settings"]').click();
     const modal = page.locator(".modal");
     await expect(modal).toBeVisible();
     await modal.getByRole("button", { name: "Tokyo Night" }).click();
@@ -738,10 +750,23 @@ test.describe("Harbor Web Workbench", () => {
       path.join(fixtures.alphaPath, "config.json"),
       JSON.stringify({ app: "harbor", features: { splitDiff: true, port: 4747 } }, null, 2),
     );
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "notes.cpp"),
+      "#include <iostream>\nint main() {\n  return 0;\n}\n",
+    );
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "metrics.csv"),
+      "metric,value,unit\nlatency,12.4,ms\n" + "short\n".repeat(199) + ",".repeat(50) + "late-field," + ",".repeat(2000),
+    );
+    fs.writeFileSync(
+      path.join(fixtures.alphaPath, "sample.pdf"),
+      "%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n",
+    );
+    fs.copyFileSync(path.join(repoRoot, "tests/e2e/fixtures/clip.mp4"), path.join(fixtures.alphaPath, "clip.mp4"));
     const libPath = path.join(fixtures.alphaPath, "repo-core", "src", "lib.rs");
     fs.writeFileSync(
       libPath,
-      `${fs.readFileSync(libPath, "utf8")}\npub fn wave4_marker() -> &'static str { "wave4-search-token" }\n`,
+      `${fs.readFileSync(libPath, "utf8").replace("    42", "    43")}\npub fn wave4_marker() -> &'static str { "wave4-search-token" }\n`,
     );
 
     await gotoHarbor(page, vite.url);
@@ -823,11 +848,14 @@ test.describe("Harbor Web Workbench", () => {
     await sidebar.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`).click();
 
     // Wave 2: Settings Modal (10 themes, ligatures toggle, cursor style) + Terminal Right-Click Context Menu
-    await page.locator('button[aria-label="Appearance, Nerd Fonts and Zoom Settings"]').click();
-    const settingsModal = page.locator(".modal", { hasText: "Appearance & Terminal Settings" });
+    await page.locator('button[aria-label="Appearance, Font and Shortcuts Settings"]').click();
+    const settingsModal = page.locator(".modal", { hasText: "Settings" });
     await expect(settingsModal).toBeVisible();
     await expect(settingsModal.getByRole("button", { name: "Gruvbox Dark" })).toBeVisible();
     await expect(settingsModal.getByRole("button", { name: "Dracula" })).toBeVisible();
+    const lineHeightInput = settingsModal.locator("#settings-line-height");
+    await expect(lineHeightInput).toHaveAttribute("min", "1");
+    await expect(lineHeightInput).toHaveValue("1");
     await settingsModal.getByRole("checkbox", { name: "Enable font ligatures" }).click();
     await settingsModal.getByRole("button", { name: "Block", exact: true }).click();
     await settingsModal.getByRole("button", { name: "Done", exact: true }).click();
@@ -836,6 +864,21 @@ test.describe("Harbor Web Workbench", () => {
     const activeTermHost = page
       .locator(`.terminal-pane-wrap[data-session-id="${alphaSid}"] .xterm-host`)
       .first();
+    const termGeometryOk = await activeTermHost.evaluate((host) => {
+      const mount = host.querySelector(".xterm-mount");
+      const xterm = host.querySelector(".xterm");
+      if (!mount || !xterm) return false;
+      const hRect = host.getBoundingClientRect();
+      const mRect = mount.getBoundingClientRect();
+      const xRect = xterm.getBoundingClientRect();
+      return (
+        mRect.right <= hRect.right + 1 &&
+        mRect.bottom <= hRect.bottom + 1 &&
+        xRect.right <= hRect.right + 1 &&
+        xRect.bottom <= hRect.bottom + 1
+      );
+    });
+    expect(termGeometryOk).toBe(true);
     await activeTermHost.click({ button: "right" });
     const ctxMenu = page.locator(".term-context-menu");
     await expect(ctxMenu).toBeVisible();
@@ -854,8 +897,8 @@ test.describe("Harbor Web Workbench", () => {
     await expect(addModal.locator(".ssh-parsed-box")).toContainText("~/.ssh/id_ed25519");
     await addModal.getByRole("button", { name: "Cancel", exact: true }).click();
 
-    // Wave 4: Quick Open (Ctrl+P), Multi-Tab Preview, Full-Text Search (Ctrl+Shift+P), JSON Tree, Split Diff, Review Annotations, CodeMirror Edit & Save
-    await page.keyboard.press("Control+p");
+    // Wave 4: Quick Open (Ctrl+Shift+O), Multi-Tab Preview, Full-Text Search (Ctrl+Shift+P), JSON Tree, Split Diff, Review Annotations, CodeMirror Edit & Save
+    await page.keyboard.press("Control+Shift+O");
     const quickModal = page.locator(".quick-open-modal");
     await expect(quickModal).toBeVisible();
     await quickModal.locator('input[aria-label="Quick open file"]').fill("repo-core/src/lib.rs");
@@ -865,16 +908,18 @@ test.describe("Harbor Web Workbench", () => {
 
     const preview = page.locator(".pane-preview");
     await expect(preview).toBeVisible();
+    await expect(preview.locator('[data-testid="cm-code-viewer"]')).toBeVisible();
     await expect(preview).toContainText("wave4_marker");
     // Git gutter line marker appears on added line in repo-core/src/lib.rs (Source + CodeMirror Edit)
     await expect(preview.locator('.code-line[data-git-change="added"]').first()).toBeVisible();
     await preview.getByRole("button", { name: "Edit", exact: true }).click();
+    await expect(preview.locator('[data-testid="cm-editor-host"]')).toBeVisible();
     await expect(preview.locator('.cm-git-gutter [data-git-change="added"]').first()).toBeVisible();
     await preview.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(preview.locator('[data-testid="cm-editor-host"]')).toBeHidden();
 
     // Open README.md as second tab -> Option A reuses the existing right preview pane (still 2 .wb-pane total)
-    await page.keyboard.press("Control+p");
+    await page.keyboard.press("Control+Shift+O");
     await quickModal.locator('input[aria-label="Quick open file"]').fill("README.md");
     const readmeItem = quickModal.locator(".cmd-item", { hasText: "README.md" }).first();
     await expect(readmeItem).toBeVisible();
@@ -898,7 +943,7 @@ test.describe("Harbor Web Workbench", () => {
     await expect(preview.locator(".code-line.selected")).toContainText("wave4-search-token");
 
     // JSON Tree view + Source toggle
-    await page.keyboard.press("Control+p");
+    await page.keyboard.press("Control+Shift+O");
     await quickModal.locator('input[aria-label="Quick open file"]').fill("config.json");
     await quickModal.locator(".cmd-item", { hasText: "config.json" }).first().click();
     await expect(preview.locator('[data-testid="json-tree-viewer"]')).toBeVisible();
@@ -916,6 +961,12 @@ test.describe("Harbor Web Workbench", () => {
     await expect(cmDiff).not.toContainText("diff --git");
     await preview.getByRole("button", { name: "Split", exact: true }).click();
     await expect(cmDiff.locator(".cm-mergeView")).toBeVisible();
+    await expect(cmDiff.locator(".cm-changedText").first()).toBeVisible();
+    const diffBgImages = await cmDiff
+      .locator(".cm-changedText")
+      .evaluateAll((els) => els.map((el) => getComputedStyle(el).backgroundImage));
+    expect(diffBgImages.length).toBeGreaterThan(0);
+    expect(diffBgImages.every((bg) => bg === "none")).toBe(true);
 
     // Inline Review Annotations -> Send Review (1) to TUI
     await page.locator(".wb-pane .wb-tab-preview", { hasText: "README.md" }).click();
@@ -981,5 +1032,140 @@ test.describe("Harbor Web Workbench", () => {
     await archivedProj.locator('button[aria-label^="Unarchive project "]').click();
     await sidebar.getByRole("tab", { name: /^Projects$/ }).click();
     await expect(sidebar.locator(".project-card", { hasText: "proj-beta" })).toBeVisible();
+
+    // Wave B: Multi-language lazy CM6 + Right-Click Send to Specific Session + HTTP Range & Native Media/CSV Preview
+    await sidebar.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`).click();
+    const targetSid = await launchSessionAndWait(page, () =>
+      page.locator('button[title="New Shell in current directory"]').click(),
+    );
+    await sidebar.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`).click();
+
+    await page.keyboard.press("Control+Shift+O");
+    await quickModal.locator('input[aria-label="Quick open file"]').fill("notes.cpp");
+    await quickModal.locator(".cmd-item", { hasText: "notes.cpp" }).first().click();
+    await expect(preview.locator('[data-testid="cm-code-viewer"]')).toBeVisible();
+    await expect(preview).toContainText("iostream");
+    // Wave C: CodeMirror gutters must follow Warm Obsidian chrome tokens (not Atom One Dark #282c34)
+    const gutterBg = await preview
+      .locator('[data-testid="cm-code-viewer"] .cm-gutters')
+      .evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(gutterBg).not.toBe("rgb(40, 44, 52)");
+
+    await preview.locator("button.code-ln", { hasText: /^1$/ }).click();
+    await preview.locator('[data-testid="cm-code-viewer"] .cm-content').click({ button: "right" });
+    const sendMenu = page.locator('.send-session-menu[aria-label="Send to Session Menu"]');
+    await expect(sendMenu).toBeVisible();
+    await expect(sendMenu.locator(`[data-send-session-id="${targetSid}"]`)).toBeVisible();
+    await sendMenu.locator(`[data-send-session-id="${targetSid}"]`).click();
+    await waitForTerminalText(page, targetSid, "@notes.cpp#L1");
+
+    const rangeRes = await request.get(
+      `${daemon.url}/api/sessions/${encodeURIComponent(alphaSid)}/fs/raw?path=clip.mp4`,
+      { headers: { Range: "bytes=0-15" } },
+    );
+    expect(rangeRes.status()).toBe(206);
+    expect(rangeRes.headers()["accept-ranges"]).toBe("bytes");
+    expect(rangeRes.headers()["content-type"]).toContain("video/mp4");
+    expect(rangeRes.headers()["content-range"]).toMatch(/^bytes 0-15\/\d+$/);
+    expect((await rangeRes.body()).byteLength).toBe(16);
+
+    await page.keyboard.press("Control+Shift+O");
+    await quickModal.locator('input[aria-label="Quick open file"]').fill("metrics.csv");
+    await quickModal.locator(".cmd-item", { hasText: "metrics.csv" }).first().click();
+    await expect(preview.locator('[data-testid="csv-table-viewer"]')).toBeVisible();
+    await expect(preview.locator('[data-testid="csv-table-viewer"]')).toContainText("latency");
+    const csv = preview.locator('[data-testid="csv-table-viewer"]');
+    expect(await csv.locator("tbody td").count()).toBeLessThanOrEqual(5000);
+    await csv.getByRole("button", { name: "Next rows" }).click();
+    await csv.getByRole("button", { name: "Next rows" }).click();
+    await csv.getByRole("button", { name: "Next columns" }).click();
+    await expect(csv.getByRole("cell", { name: "late-field", exact: true })).toBeVisible();
+
+    await page.keyboard.press("Control+Shift+O");
+    await quickModal.locator('input[aria-label="Quick open file"]').fill("sample.pdf");
+    await quickModal.locator(".cmd-item", { hasText: "sample.pdf" }).first().click();
+    await expect(preview.locator('[data-testid="pdf-preview-stage"] iframe')).toBeVisible();
+
+    await page.keyboard.press("Control+Shift+O");
+    await quickModal.locator('input[aria-label="Quick open file"]').fill("clip.mp4");
+    await quickModal.locator(".cmd-item", { hasText: "clip.mp4" }).first().click();
+    const video = preview.locator('[data-testid="video-preview-stage"] video');
+    await expect(video).toBeVisible();
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.videoWidth)).toBe(96);
+    await video.evaluate(async (el: HTMLVideoElement) => {
+      el.muted = true;
+      await el.play();
+    });
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.currentTime)).toBeGreaterThan(0);
+    await video.evaluate((el: HTMLVideoElement) => { el.pause(); el.currentTime = 1; });
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.paused && !el.seeking && el.currentTime === 1)).toBe(true);
+
+    // Wave C: Bare Ctrl+A..Z passthrough when terminal is focused; Ctrl+Shift+K opens Command Palette
+    await page.locator(`.terminal-pane-wrap[data-session-id="${alphaSid}"] .xterm-helper-textarea`).focus();
+    await page.keyboard.press("Control+k");
+    await page.keyboard.press("Control+b");
+    await page.keyboard.press("Control+e");
+    await expect(page.locator(".cmd-palette")).toBeHidden();
+    await expect(sidebar).toBeVisible();
+    await expect(preview).toBeVisible();
+
+    await page.keyboard.press("Control+Shift+K");
+    await expect(page.locator(".cmd-palette")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".cmd-palette")).toBeHidden();
+
+    // Wave C: Refactored Status Bar metrics, Daemon Switcher, Nodes Popover & Settings Shortcuts tab
+    await expect(page.locator('[data-testid="status-session-counts"]')).toHaveText(/\d+\/\d+ live/);
+    await page.locator('[data-testid="daemon-pill-btn"]').click();
+    await expect(page.locator('[data-testid="daemon-switcher-popover"]')).toBeVisible();
+    await expect(page.locator('[data-testid="daemon-switcher-popover"]')).toContainText("Default Hub");
+    await page.locator('[data-testid="nodes-status-btn"]').click();
+    await expect(page.locator('[data-testid="nodes-status-popover"]')).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    await page.locator(".statusbar button.status-btn", { hasText: /^Shortcuts$/ }).click();
+    const shortcutsPanel = page.locator('[data-testid="settings-shortcuts-panel"]');
+    await expect(shortcutsPanel).toBeVisible();
+    await expect(shortcutsPanel).toContainText("Ctrl+Shift+K");
+    await expect(shortcutsPanel).toContainText("Passed to PTY");
+    await page.keyboard.press("Escape");
+
+    // Wave D: Typed vector icons, semantic session state colors & fused focus bar geometry
+    await page.locator(".seg-tabs button", { hasText: /^Files$/ }).click();
+    await expect(
+      page.locator('[aria-label="Context Explorer"] [data-file-icon-kind="markdown"]').first(),
+    ).toBeVisible();
+    await expect(
+      page.locator('[aria-label="Context Explorer"] [data-file-icon-kind="cpp"]').first(),
+    ).toBeVisible();
+    await expect(
+      page.locator('[aria-label="Context Explorer"] [data-file-icon-kind="json"]').first(),
+    ).toBeVisible();
+    await expect(sidebar.locator("[data-preset-icon]").first()).toBeVisible();
+
+    const wbPaneBorderTop = await page
+      .locator(".wb-pane")
+      .first()
+      .evaluate((el) => getComputedStyle(el).borderTopWidth);
+    expect(wbPaneBorderTop).toBe("0px");
+
+    const semanticColors = await page.evaluate(() => {
+      const cs = getComputedStyle(document.documentElement);
+      return {
+        working: cs.getPropertyValue("--status-working").trim(),
+        done: cs.getPropertyValue("--status-done").trim(),
+        warn: cs.getPropertyValue("--status-warn").trim(),
+      };
+    });
+    expect(semanticColors.working).not.toBe(semanticColors.done);
+    expect(semanticColors.done).not.toBe(semanticColors.warn);
   });
 });
+
+async function togglePreviewViaPalette(page: Page) {
+  await page.keyboard.press("Control+Shift+K");
+  const palette = page.locator(".cmd-palette");
+  await expect(palette).toBeVisible();
+  await palette.locator("input.cmd-input").fill("Toggle Preview Stage");
+  await palette.locator(".cmd-item", { hasText: "Toggle Preview Stage" }).click();
+}

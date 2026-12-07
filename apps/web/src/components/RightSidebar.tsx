@@ -4,8 +4,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  File,
-  Folder,
   FolderOpen,
   GitBranch,
   GitCommitHorizontal,
@@ -16,8 +14,9 @@ import {
   RotateCcw,
   Send,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { canOpenLocalPath, harborApi, openDesktopPath } from "../api/client";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { harborApi } from "../api/client";
+import { canOpenOwnedPath, openOwnedPath } from "../api/desktopPaths";
 import type {
   FsEntry,
   GitBranchesResponse,
@@ -27,6 +26,7 @@ import type {
   RepoGitStatus,
   SessionSummary,
 } from "../generated";
+import { FileTypeIcon, FolderTypeIcon } from "./icons/FileTypeIcon";
 import { TodoPanel } from "./TodoPanel";
 
 type RightTab = "files" | "git" | "todo";
@@ -117,7 +117,7 @@ function statusLetter(kind: GitFileStatusKind): { char: string; cls: string } {
   }
 }
 
-export function RightSidebar({
+export const RightSidebar = memo(function RightSidebar({
   session,
   activeFilePath,
   requestedTab,
@@ -621,16 +621,12 @@ export function RightSidebar({
               {entry.is_dir ? (
                 <>
                   {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  {isOpen ? (
-                    <FolderOpen size={13} color="var(--accent)" />
-                  ) : (
-                    <Folder size={13} color="var(--text-secondary)" />
-                  )}
+                  <FolderTypeIcon name={entry.name} open={isOpen} size={13} />
                 </>
               ) : (
                 <>
                   <span style={{ width: 12, display: "inline-block" }} />
-                  <File size={13} color="var(--text-muted)" />
+                  <FileTypeIcon path={entry.rel_path} size={13} />
                 </>
               )}
               <span className="tree-name">{entry.name}</span>
@@ -696,10 +692,10 @@ export function RightSidebar({
               </button>
             </div>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 2, paddingRight: 6 }}>
-              {session.node.kind === "local" && canOpenLocalPath() && (
+              {canOpenOwnedPath(session.node.kind) && (
                 <button
                   className="icon-btn"
-                  onClick={() => void openDesktopPath(session.root_path)}
+                  onClick={() => openOwnedPath(session.node.kind, session.root_path)}
                   aria-label="Open directory in file manager"
                   title="Open directory in file manager"
                 >
@@ -1033,6 +1029,7 @@ export function RightSidebar({
                                                 }
                                                 title={`Staged: ${chg.path}`}
                                               >
+                                                <FileTypeIcon path={chg.path} size={12} />
                                                 <span className="tree-name">{chg.path}</span>
                                                 <span className={`git-badge ${badge.cls}`}>
                                                   {badge.char}
@@ -1118,6 +1115,7 @@ export function RightSidebar({
                                                 }
                                                 title={chg.path}
                                               >
+                                                <FileTypeIcon path={chg.path} size={12} />
                                                 <span className="tree-name">{chg.path}</span>
                                                 <span className={`git-badge ${badge.cls}`}>
                                                   {badge.char}
@@ -1240,4 +1238,4 @@ export function RightSidebar({
       )}
     </aside>
   );
-}
+});

@@ -21,9 +21,19 @@ export default defineConfig({
   projects: [
     {
       name: "web",
-      testMatch: /workbench\.spec\.ts/,
+      testMatch: /(?:workbench|daemon-profiles)\.spec\.ts/,
       use: {
         browserName: "chromium",
+        launchOptions: chromeExec ? { executablePath: chromeExec } : undefined,
+      },
+    },
+    {
+      name: "ime-right-edge",
+      testMatch: /ime-right-edge\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+        headless: true,
+        deviceScaleFactor: 1,
         launchOptions: chromeExec ? { executablePath: chromeExec } : undefined,
       },
     },

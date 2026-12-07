@@ -1,0 +1,129 @@
+:root {
+  color-scheme: dark;
+
+  /* C3 · Harbor Warm Obsidian Islands Palette */
+  --bg-trough: #0d0c0b;
+  --bg-canvas: #131210;
+  --bg-terminal: #131210;
+  --bg-preview: #161412;
+  --bg-panel: #171513;
+  --bg-chrome: #1a1816;
+  --bg-elevated: #23201d;
+  --bg-hover: rgba(237, 233, 226, 0.055);
+  --bg-active: rgba(217, 138, 84, 0.14);
+
+  --border-hairline: rgba(237, 233, 226, 0.06);
+  --border-subtle: rgba(237, 233, 226, 0.065);
+  --border-strong: rgba(237, 233, 226, 0.14);
+
+  --text-primary: #ede9e2;
+  --text-secondary: #a89f93;
+  --text-muted: #8c8378;
+
+  --accent: #d98a54;
+  --accent-fg: #18130f;
+  --accent-soft: rgba(217, 138, 84, 0.15);
+  --accent-border: rgba(217, 138, 84, 0.36);
+
+  --status-ok: #66c289;
+  --status-working: #5dbcd2;
+  --status-done: #66c289;
+  --status-warn: #f0b44c;
+  --status-err: #e57373;
+  --status-exited: #8f9bb3;
+  --status-stopped: #726b63;
+  --status-idle: #9b9286;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Noto Sans CJK SC", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Maple Mono NF CN", "JetBrainsMono Nerd Font", "JetBrains Mono", "MesloLGS NF", "Symbols Nerd Font Mono", "Noto Sans Mono", "Noto Sans CJK SC", Menlo, Monaco, Consolas, monospace;
+
+  --island-gap: 6px;
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-modal: 12px;
+  --radius-island: 10px;
+
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --dur-fast: 140ms;
+  --dur-mid: 170ms;
+}
+
+::selection {
+  background: rgba(217, 138, 84, 0.3);
+  color: var(--text-primary);
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(237, 233, 226, 0.18) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(237, 233, 226, 0.16);
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(237, 233, 226, 0.28);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  background: var(--bg-trough);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  text-rendering: optimizeLegibility;
+}
+
+/* Keep crisp RGB subpixel hinting on Linux 1x (96 DPI); use grayscale AA on 2x HiDPI */
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {
+  html,
+  body,
+  #root {
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}

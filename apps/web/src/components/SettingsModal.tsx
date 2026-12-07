@@ -1,5 +1,5 @@
 import { Minus, Plus, RotateCcw } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   DEFAULT_APPEARANCE,
   formatFontStackChoice,
@@ -7,12 +7,21 @@ import {
   type TerminalCursorStyle,
   type TerminalRendererMode,
 } from "../utils/appearance";
+import {
+  formatShortcut,
+  isMacPlatform,
+  SHORTCUT_DEFINITIONS,
+  TERMINAL_LOCAL_SHORTCUTS,
+} from "../utils/shortcuts";
 import { getTerminalTheme, TERMINAL_THEMES } from "../utils/terminalThemes";
+
+type SettingsTab = "appearance" | "shortcuts";
 
 interface SettingsModalProps {
   open: boolean;
   appearance: AppearanceSettings;
   systemFonts: string[];
+  initialTab?: SettingsTab;
   onChange: (next: AppearanceSettings) => void;
   onClose: () => void;
 }
@@ -21,9 +30,17 @@ export function SettingsModal({
   open,
   appearance,
   systemFonts,
+  initialTab = "appearance",
   onChange,
   onClose,
 }: SettingsModalProps) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const isMac = isMacPlatform();
+
+  useEffect(() => {
+    if (open) setActiveTab(initialTab);
+  }, [open, initialTab]);
+
   const recommendedFonts = useMemo(() => {
     const monoOrNerd = systemFonts.filter((name) =>
       /(nerd|nf|mono|code|consolas|menlo|iosevka|fira|meslo|hack|sarasa)/i.test(name),
@@ -51,10 +68,77 @@ export function SettingsModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()} style={{ width: 520 }}>
-        <h2>Appearance & Terminal Settings</h2>
+      <div className="modal" onClick={(e) => e.stopPropagation()} style={{ width: 540 }}>
+        <div className="settings-modal-head">
+          <h2 style={{ margin: 0 }}>Settings</h2>
+          <div className="seg-tabs" role="tablist" style={{ padding: 0, borderBottom: "none" }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "appearance"}
+              className={`seg-tab ${activeTab === "appearance" ? "active" : ""}`}
+              onClick={() => setActiveTab("appearance")}
+            >
+              Appearance
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "shortcuts"}
+              className={`seg-tab ${activeTab === "shortcuts" ? "active" : ""}`}
+              onClick={() => setActiveTab("shortcuts")}
+            >
+              Shortcuts
+            </button>
+          </div>
+        </div>
 
-        <div className="field">
+        {activeTab === "shortcuts" ? (
+          <div className="shortcuts-panel" data-testid="settings-shortcuts-panel">
+            <div className="shortcuts-policy-note">
+              {isMac
+                ? "macOS binds Harbor commands to Cmd while forwarding all Ctrl+A..Z keys directly to your shell, tmux, and TUI agents."
+                : "Terminal-first policy: all bare Ctrl+A..Z keys pass straight through to tmux, readline, Vim, and TUI agents. Harbor only claims Ctrl+Shift+*, Alt+A, Ctrl+,, and Zoom keys."}
+            </div>
+
+            <div className="shortcuts-section">
+              <div className="shortcuts-section-title">Global Workbench Shortcuts</div>
+              <div className="shortcuts-table">
+                {SHORTCUT_DEFINITIONS.map((def) => {
+                  const binding = formatShortcut(def.id, isMac);
+                  return (
+                    <div key={def.id} className="shortcut-row">
+                      <div className="shortcut-row-info">
+                        <span className="shortcut-row-label">{def.label}</span>
+                        <span className="shortcut-row-desc">{def.description}</span>
+                      </div>
+                      <span className={`kbd ${binding ? "" : "muted"}`}>
+                        {binding || "Passed to PTY"}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="shortcuts-section">
+              <div className="shortcuts-section-title">Terminal Input & Clipboard</div>
+              <div className="shortcuts-table">
+                {TERMINAL_LOCAL_SHORTCUTS.map((item) => (
+                  <div key={item.label} className="shortcut-row">
+                    <div className="shortcut-row-info">
+                      <span className="shortcut-row-label">{item.label}</span>
+                      <span className="shortcut-row-desc">{item.note}</span>
+                    </div>
+                    <span className="kbd">{item.binding}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="field">
           <label htmlFor="settings-font-family">Terminal & Code Font Family (Nerd Font)</label>
           <input
             id="settings-font-family"
@@ -116,8 +200,8 @@ export function SettingsModal({
             <input
               id="settings-line-height"
               type="range"
-              min={1.15}
-              max={1.6}
+              min={1.0}
+              max={1.5}
               step={0.05}
               value={appearance.terminalLineHeight}
               onChange={(e) => setPatch({ terminalLineHeight: Number(e.target.value) })}
@@ -275,7 +359,7 @@ export function SettingsModal({
                   onClick={() => setPatch({ terminalRenderer: mode })}
                   title={
                     mode === "auto"
-                      ? "Uses DOM fallback when hardware WebGL is unavailable"
+                      ? "Uses crisp subpixel DOM on Linux 1x (96 DPI) and hardware WebGL on HiDPI / GPU-accelerated displays"
                       : undefined
                   }
                 >
@@ -351,16 +435,22 @@ export function SettingsModal({
             </label>
           </div>
         </div>
+          </>
+        )}
 
         <div className="modal-actions" style={{ justifyContent: "space-between" }}>
-          <button
-            type="button"
-            className="btn-ghost"
-            onClick={() => onChange({ ...DEFAULT_APPEARANCE })}
-          >
-            <RotateCcw size={13} />
-            Reset Defaults
-          </button>
+          {activeTab === "appearance" ? (
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => onChange({ ...DEFAULT_APPEARANCE })}
+            >
+              <RotateCcw size={13} />
+              Reset Defaults
+            </button>
+          ) : (
+            <span />
+          )}
           <button type="button" className="btn-primary" onClick={onClose}>
             Done
           </button>
