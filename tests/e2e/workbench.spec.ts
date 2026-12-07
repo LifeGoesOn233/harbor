@@ -659,6 +659,21 @@ test.describe("Harbor Web Workbench", () => {
       await expect(preview.locator(".code-line.selected")).toHaveAttribute("data-line", "3");
       await page.waitForTimeout(150);
       expect(readCount).toBe(1);
+
+      // xterm paints DOM selection highlights on animation frames. After opening a
+      // split, use the current pane bounds rather than the pre-navigation bounds.
+      const selection = pane.locator(".xterm-selection > div");
+      const box = (await pane.locator(".xterm-screen").boundingBox())!;
+      const x = box.x + 16, y = box.y + 8;
+      await page.mouse.move(x + 80, y + 18, { steps: 6 }); // no buttons pressed
+      await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+      await expect(selection, "hover after Ctrl+Click must not drag-select").toHaveCount(0);
+      // Positive control: an intentional drag still selects the printed link text.
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 55, y, { steps: 5 });
+      await page.mouse.up();
+      await expect(selection.first()).toBeVisible();
     }
     page.off("request", onReq);
 
