@@ -122,6 +122,35 @@ test.describe("Harbor Web Workbench", () => {
     await assertNoHorizontalOverflow(page);
   });
 
+  test("solid focus indicators follow the selected split pane", async ({ page }, info) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    if (!(await page.locator(".terminal-pane-wrap:visible").count())) {
+      await launchSessionAndWait(page, () => page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
+    }
+    await page.locator(".tree-row", { hasText: "README.md" }).first().click();
+    for (const [name, selector] of [["preview", ".pane-preview"], ["terminal", ":not(.pane-preview)"]] as const) {
+      const pane = page.locator(`.wb-pane-split${selector}`);
+      await pane.locator(".tab-btn.active").click();
+      await expect(pane).toHaveClass(/focused/);
+      const bars = await page.evaluate(() => [
+        [".wb-pane.focused > .wb-pane-header", "::before"],
+        [".wb-pane.focused .tab-btn.active", "::after"],
+        [".sidebar-session-row.active", "::before"],
+      ].map(([selector, pseudo]) => {
+        const style = getComputedStyle(document.querySelector(selector)!, pseudo);
+        return [style.backgroundColor, style.backgroundImage, style.opacity];
+      }));
+      expect(bars[0][0]).not.toBe("rgba(0, 0, 0, 0)");
+      for (const bar of bars) expect(bar).toEqual([bars[0][0], "none", "1"]);
+      expect(await page.locator(".wb-pane-split:not(.focused) > .wb-pane-header").evaluate(el => getComputedStyle(el, "::before").content)).toBe("none");
+      const screenshot = info.outputPath(`${name}-focused.png`);
+      await page.screenshot({ path: screenshot });
+      await info.attach(`${name}-focused`, { path: screenshot, contentType: "image/png" });
+    }
+  });
+
   test("tab context menu anchors to a split preview and stays inside the viewport", async ({ page }, info) => {
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
     await gotoHarbor(page, vite.url);
