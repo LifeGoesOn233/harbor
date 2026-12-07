@@ -751,17 +751,19 @@ export const PreviewStage = memo(function PreviewStage({
       )}
 
       {target?.kind === "diff" && !target.data.commit && (
-        <div className="mini-toggle">
+        <div className="seg-tabs diff-controls" role="group" aria-label="Changes">
           <button
             type="button"
-            className={`mini-toggle-btn ${!target.data.staged ? "active" : ""}`}
+            aria-pressed={!target.data.staged}
+            className={`seg-tab ${!target.data.staged ? "active" : ""}`}
             onClick={() => onToggleDiffStaged(false)}
           >
             Unstaged
           </button>
           <button
             type="button"
-            className={`mini-toggle-btn ${target.data.staged ? "active" : ""}`}
+            aria-pressed={target.data.staged}
+            className={`seg-tab ${target.data.staged ? "active" : ""}`}
             onClick={() => onToggleDiffStaged(true)}
           >
             Staged
@@ -771,17 +773,19 @@ export const PreviewStage = memo(function PreviewStage({
 
       {target?.kind === "diff" &&
         ((structuredDiff?.files.length ?? 0) > 0 || diffRows.length > 0) && (
-          <div className="mini-toggle">
+          <div className="seg-tabs diff-controls" role="group" aria-label="Diff layout">
             <button
               type="button"
-              className={`mini-toggle-btn ${diffMode === "unified" ? "active" : ""}`}
+              aria-pressed={diffMode === "unified"}
+              className={`seg-tab ${diffMode === "unified" ? "active" : ""}`}
               onClick={() => onUpdateViewMeta({ diffMode: "unified" })}
             >
               Unified
             </button>
             <button
               type="button"
-              className={`mini-toggle-btn ${diffMode === "split" ? "active" : ""}`}
+              aria-pressed={diffMode === "split"}
+              className={`seg-tab ${diffMode === "split" ? "active" : ""}`}
               onClick={() => onUpdateViewMeta({ diffMode: "split" })}
             >
               Split
@@ -843,6 +847,7 @@ export const PreviewStage = memo(function PreviewStage({
             setAnnotatingRef((curr) => (curr ? null : refString));
             setAnnotationDraft("");
           }}
+          aria-pressed={Boolean(annotatingRef)}
           aria-label="Annotate"
           title={`Annotate ${refString} for agent review`}
         >
@@ -860,7 +865,7 @@ export const PreviewStage = memo(function PreviewStage({
           title={`Paste ${refString} directly into active TUI session`}
         >
           {sent ? <Check size={12} /> : <Send size={12} />}
-          {sent ? "Sent" : "To TUI"}
+          <span className="wb-act-label">{sent ? "Sent" : "To TUI"}</span>
         </button>
       )}
 
@@ -900,13 +905,13 @@ export const PreviewStage = memo(function PreviewStage({
             pushAnnotation(annotatingRef, annotationDraft);
           }}
         >
-          <span className="tag tag-accent" style={{ flexShrink: 0 }}>
+          <span className="tag tag-accent" title={annotatingRef}>
             {annotatingRef}
           </span>
           <input
             type="text"
             className="input"
-            style={{ flex: 1, fontSize: "var(--ui-text-12)", padding: "4px 8px" }}
+            aria-label="Review comment"
             placeholder="Write a review comment for this reference..."
             value={annotationDraft}
             autoFocus
@@ -914,16 +919,14 @@ export const PreviewStage = memo(function PreviewStage({
           />
           <button
             type="submit"
-            className="btn-primary"
-            style={{ padding: "4px 10px", fontSize: "var(--ui-text-11-5)" }}
+            className="icon-btn accent-action"
             disabled={!annotationDraft.trim()}
           >
             Add
           </button>
           <button
             type="button"
-            className="btn-ghost"
-            style={{ padding: "4px 8px", fontSize: "var(--ui-text-11-5)" }}
+            className="icon-btn"
             onClick={() => setAnnotatingRef(null)}
           >
             Cancel
