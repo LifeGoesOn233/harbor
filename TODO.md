@@ -170,7 +170,7 @@
 - [x] **Claude Code 完成提示**。Harbor 的 Claude 预设在启动和恢复时注册进程级 Stop hook。已验证连续两轮各提示一次，PTY 静默进入 `idle` 不触发完成提示。
 - [x] **记住 Project 视图**。按 Hub 和 Project 保存折叠状态；双 Hub 回归验证切换只恢复打开的 Tab，关闭最后一个 Tab 刷新后仍为空。显式重开可接回原来的 Shell。
 - [ ] **独立调节工作台 UI 字号**：在设置中调节侧栏、Tab、菜单等界面文字大小，即时预览、重启后保留并可恢复默认；不改变终端字号，不用整页 Zoom 代替。
-- [ ] **Mermaid 时序图预览（新增能力）**：Markdown 中的 `mermaid` 围栏目前按代码显示；按需加载渲染器，让 `sequenceDiagram` 在 Preview 显示图形，Source 保留原文。
+- [x] **Mermaid 时序图预览**。Markdown Preview 按需渲染 `sequenceDiagram`，Source 保留原文。回归检查参与者、消息箭头、外部请求隔离与错误回退。
 
 ---
 

@@ -372,6 +372,12 @@
   cursor: zoom-in;
 }
 
+/* The neutral Mermaid palette uses dark strokes on a transparent SVG. */
+.markdown-preview img[src^="data:image/svg+xml;charset=utf-8,"],
+.image-lightbox-content img[src^="data:image/svg+xml;charset=utf-8,"] {
+  background: #fff;
+}
+
 .md-img-missing {
   display: inline-flex;
   align-items: center;
