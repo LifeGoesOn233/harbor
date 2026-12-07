@@ -1,3 +1,5 @@
+import { FileContextActions } from "./FileContextActions";
+import { ViewportContextMenu } from "./ViewportContextMenu";
 import {
   Columns2,
   Cpu,
@@ -240,7 +242,6 @@ export function WorkbenchStage({
   const [editingTab, setEditingTab] = useState<{ id: string; value: string } | null>(null);
   const [dropHover, setDropHover] = useState<{ paneId: string; zone: DropZone } | null>(null);
   const [tabBarHoverPaneId, setTabBarHoverPaneId] = useState<string | null>(null);
-  const tabMenuRef = useRef<HTMLDivElement>(null);
   const [tabContextMenu, setTabContextMenu] = useState<TabContextMenuState | null>(null);
   const [previewSlots, setPreviewSlots] = useState<Record<string, HTMLDivElement>>({});
 
@@ -282,6 +283,8 @@ export function WorkbenchStage({
     () => new Map(sessions.map((s) => [s.id, s])),
     [sessions],
   );
+
+  const menuFileOwner = tabContextMenu ? sessionMap.get(tabContextMenu.tab.sessionId) : undefined;
 
   const liveProjectSessions = useMemo(
     () => sessions.filter((s) => s.state !== "stopped" && s.state !== "exited"),
@@ -395,42 +398,6 @@ export function WorkbenchStage({
       }
     }
   }, [allSessions]);
-
-  useLayoutEffect(() => {
-    const menu = tabMenuRef.current;
-    if (!menu || !tabContextMenu) return;
-    const place = () => {
-      // clientX/Y and DOMRects are viewport pixels; fixed offsets inherit web UI zoom.
-      const zoom = Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-      const inset = 4;
-      menu.style.maxWidth = `${Math.max(0, window.innerWidth - 2 * inset) / zoom}px`;
-      menu.style.maxHeight = `${Math.max(0, window.innerHeight - 2 * inset) / zoom}px`;
-      const { width, height } = menu.getBoundingClientRect();
-      const x = Math.max(inset, Math.min(tabContextMenu.x, window.innerWidth - inset - width));
-      const y = Math.max(inset, Math.min(tabContextMenu.y, window.innerHeight - inset - height));
-      menu.style.left = `${x / zoom}px`;
-      menu.style.top = `${y / zoom}px`;
-    };
-    place();
-    const observer = new ResizeObserver(place);
-    observer.observe(menu);
-    window.addEventListener("resize", place);
-    return () => { observer.disconnect(); window.removeEventListener("resize", place); };
-  }, [tabContextMenu]);
-
-  useEffect(() => {
-    if (!tabContextMenu) return;
-    const close = () => setTabContextMenu(null);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTabContextMenu(null);
-    };
-    window.addEventListener("click", close);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("click", close);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [tabContextMenu]);
 
   const pooledSessions = useMemo(
     () =>
@@ -1272,12 +1239,8 @@ export function WorkbenchStage({
         ),
       )}
 
-      {tabContextMenu && createPortal(
-        <div
-          ref={tabMenuRef}
-          className="term-context-menu wb-tab-context-menu"
-          onClick={(e) => e.stopPropagation()}
-        >
+      {tabContextMenu && (
+        <ViewportContextMenu x={tabContextMenu.x} y={tabContextMenu.y} onClose={() => setTabContextMenu(null)}>
           {tabContextMenu.tab.kind === "terminal" ? (
             <>
               {tabContextMenu.tab.isPreview && (
@@ -1391,6 +1354,11 @@ export function WorkbenchStage({
             </>
           ) : (
             <>
+              {tabContextMenu.tab.descriptor.kind === "file" && menuFileOwner && <>
+                <FileContextActions session={menuFileOwner}
+                  relPath={tabContextMenu.tab.descriptor.relPath} onClose={() => setTabContextMenu(null)} />
+                <div className="term-ctx-sep" />
+              </>}
               {tabContextMenu.tab.isPreview && (
                 <button
                   type="button"
@@ -1451,8 +1419,7 @@ export function WorkbenchStage({
               </button>
             </>
           )}
-        </div>,
-        document.body,
+        </ViewportContextMenu>
       )}
     </main>
   );

@@ -1,0 +1,44 @@
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+
+export function ViewportContextMenu({ x, y, onClose, children }: {
+  x: number; y: number; onClose: () => void; children: ReactNode;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const place = () => {
+      // clientX/Y and DOMRects are viewport pixels; fixed offsets inherit web UI zoom.
+      const zoom = Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+      const inset = 4;
+      menu.style.maxWidth = `${Math.max(0, window.innerWidth - 2 * inset) / zoom}px`;
+      menu.style.maxHeight = `${Math.max(0, window.innerHeight - 2 * inset) / zoom}px`;
+      const { width, height } = menu.getBoundingClientRect();
+      const left = Math.max(inset, Math.min(x, window.innerWidth - inset - width));
+      const top = Math.max(inset, Math.min(y, window.innerHeight - inset - height));
+      menu.style.left = `${left / zoom}px`;
+      menu.style.top = `${top / zoom}px`;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    window.addEventListener("resize", place);
+    return () => { observer.disconnect(); window.removeEventListener("resize", place); };
+  }, [x, y]);
+
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) onClose();
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [onClose]);
+  return createPortal(<div ref={menuRef} className="term-context-menu wb-tab-context-menu"
+    onClick={e => e.stopPropagation()}>{children}</div>, document.body);
+}

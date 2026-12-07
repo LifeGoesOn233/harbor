@@ -223,6 +223,7 @@ export interface RunningVite {
 export async function startIsolatedVite(opts: {
   webPort: number;
   daemonUrl: string;
+  explicitDaemonUrl?: boolean;
 }): Promise<RunningVite> {
   const url = `http://127.0.0.1:${opts.webPort}`;
   let logs = "";
@@ -234,6 +235,7 @@ export async function startIsolatedVite(opts: {
       env: {
         ...process.env,
         HARBOR_DAEMON_URL: opts.daemonUrl,
+        ...(opts.explicitDaemonUrl && { VITE_HARBOR_DAEMON_URL: opts.daemonUrl }),
         HARBOR_WEB_PORT: String(opts.webPort),
         HARBOR_E2E: "1",
       },
