@@ -9,6 +9,7 @@ import {
   findFreePort,
   gotoHarbor,
   launchSessionAndWait,
+  readTerminalBuffer,
   repoRoot,
   resolveBinary,
   startIsolatedDaemon,
@@ -1491,6 +1492,34 @@ test("Git diff retains syntax across whole-line changes and isolates word replac
       }
       await pane.screenshot({ path: info.outputPath(`${layout.toLowerCase()}.png`) });
     }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await expect(pane).toHaveClass(/wb-pane-split/);
+    const width = (await pane.boundingBox())!.width;
+    expect(width).toBeLessThanOrEqual(520);
+    for (const layout of ["Split", "Unified"]) {
+      await pane.getByRole("button", { name: layout, exact: true }).click();
+      await pane.getByRole("button", { name: "Annotate" }).click();
+      const comment = pane.getByRole("textbox", { name: "Review comment" });
+      await expect(comment).toBeFocused();
+      await comment.fill("Check retry defaults.");
+      for (const control of [comment, pane.getByRole("button", { name: "Add", exact: true }), pane.getByRole("button", { name: "Cancel", exact: true })]) {
+        const bounds = (await control.boundingBox())!;
+        const paneBounds = (await pane.boundingBox())!;
+        expect(bounds.x).toBeGreaterThanOrEqual(paneBounds.x);
+        expect(bounds.x + bounds.width).toBeLessThanOrEqual(paneBounds.x + paneBounds.width);
+      }
+      await pane.screenshot({ path: info.outputPath(`narrow-${layout.toLowerCase()}.png`) });
+      await pane.getByRole("button", { name: layout === "Split" ? "Cancel" : "Add", exact: true }).click();
+      await expect(comment).toBeHidden();
+    }
+    await expect(pane.locator(".preview-annotations-bar")).toContainText("Check retry defaults.");
+    const sessionTab = page.locator(".wb-pane .tab-btn.active[data-session-id]").first();
+    const sessionId = await sessionTab.getAttribute("data-session-id");
+    expect(sessionId).toBeTruthy();
+    await pane.getByRole("button", { name: "To TUI", exact: true }).click();
+    // xterm may soft-wrap the pasted path across rows in a narrow pane.
+    await expect.poll(async () => (await readTerminalBuffer(page, sessionId!)).replace(/\s+/g, ""))
+      .toContain(`@repo-core/${file}`);
     await pane.getByRole("button", { name: "Staged", exact: true }).click();
     await expect(viewer).toContainText("previousPolicy");
     await expect(viewer).not.toContainText("retryPolicy");

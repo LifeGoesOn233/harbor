@@ -847,6 +847,39 @@
   flex-shrink: 0;
 }
 
+.annotation-composer .tag {
+  max-width: 35%;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.annotation-composer .input {
+  flex: 1 1 12ch;
+  min-width: 0;
+  height: 26px;
+  padding: 3px 8px;
+  font-size: var(--ui-text-12);
+}
+
+.annotation-composer .icon-btn {
+  height: 26px;
+  font-size: var(--ui-text-11-5);
+}
+
+@container wb-pane (max-width: 520px) {
+  .annotation-composer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+  .annotation-composer .tag {
+    grid-column: 1 / -1;
+    max-width: 100%;
+    justify-self: start;
+  }
+}
+
 .preview-annotations-bar {
   border-top: 1px solid var(--border-hairline);
   background: var(--bg-panel);
