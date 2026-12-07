@@ -1,4 +1,15 @@
 :root {
+  /* Workbench text only: dimensions, document content and xterm keep their own sizes. */
+  --ui-font-scale: 1;
+  --ui-text-10: calc(10px * var(--ui-font-scale));
+  --ui-text-10-5: calc(10.5px * var(--ui-font-scale));
+  --ui-text-11: calc(11px * var(--ui-font-scale));
+  --ui-text-11-5: calc(11.5px * var(--ui-font-scale));
+  --ui-text-12: calc(12px * var(--ui-font-scale));
+  --ui-text-12-5: calc(12.5px * var(--ui-font-scale));
+  --ui-text-13: calc(13px * var(--ui-font-scale));
+  --ui-text-15: calc(15px * var(--ui-font-scale));
+
   color-scheme: dark;
 
   /* C3 · Harbor Warm Obsidian Islands Palette */
@@ -98,7 +109,7 @@ body,
   background: var(--bg-trough);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: var(--ui-text-13);
   line-height: 1.45;
   text-rendering: optimizeLegibility;
 }

@@ -179,7 +179,7 @@ export function SettingsModal({
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
           <div className="field">
             <label htmlFor="settings-font-size">
-              Font Size ({appearance.terminalFontSize} px)
+              Terminal Font Size ({appearance.terminalFontSize} px)
             </label>
             <input
               id="settings-font-size"
@@ -308,9 +308,32 @@ export function SettingsModal({
           </div>
         </div>
 
+        <div className="field">
+          <label htmlFor="settings-ui-font-size">Workbench Font Size ({appearance.uiFontSize} px)</label>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input
+              id="settings-ui-font-size"
+              type="range"
+              min={11}
+              max={18}
+              step={1}
+              value={appearance.uiFontSize}
+              onChange={(e) => setPatch({ uiFontSize: Number(e.target.value) })}
+              style={{ flex: 1, padding: 0, border: "none", background: "transparent" }}
+            />
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => setPatch({ uiFontSize: DEFAULT_APPEARANCE.uiFontSize })}
+            >
+              Reset Workbench Font Size
+            </button>
+          </div>
+        </div>
+
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
           <div className="field">
-            <label>UI Scale / Zoom (Ctrl/Cmd +/-/0)</label>
+            <label>Page Scale / Zoom (Ctrl/Cmd +/-/0)</label>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <button
                 type="button"

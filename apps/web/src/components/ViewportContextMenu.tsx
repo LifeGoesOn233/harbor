@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-export function ViewportContextMenu({ x, y, onClose, children }: {
-  x: number; y: number; onClose: () => void; children: ReactNode;
+export function ViewportContextMenu({ x, y, onClose, label, children }: {
+  x: number; y: number; onClose: () => void; label?: string; children: ReactNode;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -40,5 +40,6 @@ export function ViewportContextMenu({ x, y, onClose, children }: {
     };
   }, [onClose]);
   return createPortal(<div ref={menuRef} className="term-context-menu wb-tab-context-menu"
-    onClick={e => e.stopPropagation()}>{children}</div>, document.body);
+    role={label ? "menu" : undefined} aria-label={label}
+    onMouseDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>{children}</div>, document.body);
 }

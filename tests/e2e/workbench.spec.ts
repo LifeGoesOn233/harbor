@@ -170,6 +170,63 @@ test.describe("Harbor Web Workbench", () => {
     await expect(image).toBeVisible();
   });
 
+  test("workbench font size previews, persists and resets independently of terminal and zoom", async ({ page }, info) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    if (!(await page.locator(".terminal-pane-wrap:visible").count())) {
+      await launchSessionAndWait(page, () => page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
+    }
+    const settings = page.getByRole("button", { name: "Appearance, Font and Shortcuts Settings" });
+    const ui = page.locator("#settings-ui-font-size");
+    const term = page.locator(".terminal-pane-wrap:visible .xterm-rows").first();
+    const tab = page.locator(".tab-btn.active:visible").first();
+    const sidebar = page.locator(".project-title").first();
+    const done = page.getByRole("button", { name: "Done", exact: true });
+    await settings.click();
+    await expect(ui).toHaveValue("13");
+    await page.getByRole("button", { name: "DOM", exact: true }).click();
+    await page.locator("#settings-font-size").press("ArrowRight");
+    await page.getByTitle("Zoom In", { exact: true }).click();
+    await expect(term).toHaveCSS("font-size", "15px");
+    await expect(page.locator("html")).toHaveCSS("zoom", "1.1");
+    const fontSize = (el: typeof tab) => el.evaluate(node => parseFloat(getComputedStyle(node).fontSize));
+    const initialTab = await fontSize(tab);
+    const initialSidebar = await fontSize(sidebar);
+    await ui.press("End");
+    await expect(ui).toHaveValue("18");
+    expect(await fontSize(tab)).toBeCloseTo(initialTab * 18 / 13, 2);
+    expect(await fontSize(sidebar)).toBeCloseTo(initialSidebar * 18 / 13, 2);
+    await expect(term).toHaveCSS("font-size", "15px");
+    await expect(page.locator("html")).toHaveCSS("zoom", "1.1");
+    await done.click();
+    await page.locator(".xterm-host:visible").first().evaluate(el => el.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, clientX: innerWidth - 2, clientY: innerHeight - 2, button: 2,
+    })));
+    const terminalMenu = page.getByRole("menu", { name: "Terminal Context Menu" });
+    await expect(terminalMenu.getByText("Export Session Log", { exact: false })).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press("Escape");
+    await expect(terminalMenu).toBeHidden();
+    await tab.click({ button: "right" });
+    const menu = page.getByRole("button", { name: "Close Other Tabs", exact: true });
+    await expect(menu).toBeVisible();
+    const largeMenu = await fontSize(menu);
+    await page.screenshot({ path: info.outputPath("workbench-font-size.png") });
+    await page.reload();
+    await settings.click();
+    await expect(ui).toHaveValue("18");
+    expect(await fontSize(sidebar)).toBeCloseTo(initialSidebar * 18 / 13, 2);
+    await page.getByRole("button", { name: "Reset Workbench Font Size" }).click();
+    await expect(ui).toHaveValue("13");
+    expect(await fontSize(tab)).toBeCloseTo(initialTab, 2);
+    expect(await fontSize(sidebar)).toBeCloseTo(initialSidebar, 2);
+    await expect(term).toHaveCSS("font-size", "15px");
+    await expect(page.locator("html")).toHaveCSS("zoom", "1.1");
+    await done.click();
+    await tab.click({ button: "right" });
+    expect(await fontSize(menu)).toBeCloseTo(largeMenu * 13 / 18, 2);
+  });
+
   test("solid focus indicators follow the selected split pane", async ({ page }, info) => {
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
     await gotoHarbor(page, vite.url);
