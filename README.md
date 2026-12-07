@@ -20,7 +20,7 @@ It puts TUI coding agents (`claude`, `codex`, `agy`, and any CLI harness) at the
 
 ## Current v0.2.x priorities (planned, not release claims)
 
-1. Fix false-success review delivery and line-range targeting, misplaced tab menus, lingering terminal selection after Ctrl+Click, and the failing MP4 quick-open scenario.
+1. Fix false-success review delivery and line-range targeting, misplaced tab menus, and lingering terminal selection after Ctrl+Click.
 2. Finish everyday file actions, static HTML gallery preview with isolated relative assets, standalone video file playback/seeking (no embedded MP4 player in Markdown), and consistent solid focus indicators. Mermaid diagram rendering is a separate, non-blocking enhancement; a dev-server browser belongs to Phase 3.
 3. Only after the agreed Phase 1 fixes and features are complete, review the entire architecture: UI and desktop shell, daemon and remote nodes, protocols and storage, build and tests. Simplify, refactor, replace the stack, or rewrite if warranted; finish the chosen migration and verify existing behavior before Phase 2. Persistent task drafts, handoff and exact resume belong to Phase 2.
 

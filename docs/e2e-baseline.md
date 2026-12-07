@@ -21,6 +21,10 @@
 
 `tests/e2e/ime-right-edge.spec.ts` 在 Chromium CDP composition、DOM 渲染器、1440×900 / DPR 1 下连续两次复现。94×48 的 PTY，第 93 列开始组词，`.xterm-mount.scrollLeft` 从 0 增至 28 CSS px，上屏后回到 0；前台 PTY 收到的内容恰为 `中文\n`。修前稳定性断言失败，输入未丢失或重复；修后相同场景连续两次通过。未验证系统候选窗。本轮前/中/后三帧及对应几何数据、result.json、trace.zip 在 `artifacts/baselines/run-to1e4D/ime-right-edge/`。独立重跑：`pnpm exec playwright test --project=ime-right-edge --reporter=list --output="$(mktemp -d)"`。
 
+## 基线 MR 的本地复核
+
+提交 `d970af0` 的 Rust 工作区测试 91 项通过，Clippy、前端类型检查与生产构建通过；Web、SSH、Node、Electron、IME 五个项目共 19 项通过（56.4 秒）。这一结果不代表 GitLab CI 状态或原生候选窗验收。
+
 ## 重跑与诊断
 
 先 `cargo build -p harbor-daemon -p harbor-cli && pnpm build:web`。分别运行 `pnpm test:e2e`（Web）、`pnpm test:e2e:remote`（Docker SSH）、`pnpm test:e2e:node`（Docker Node）、`pnpm test:e2e:electron`（生产 Electron）。单个测试用 `pnpm exec playwright test --project=node -g 'across Hub restart'` 等标题筛选。普通运行不需要开交互 UI，也不使用真实 Agent 账号。
