@@ -122,6 +122,47 @@ test.describe("Harbor Web Workbench", () => {
     await assertNoHorizontalOverflow(page);
   });
 
+  test("tab context menu anchors to a split preview and stays inside the viewport", async ({ page }, info) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    if (!(await page.locator(".terminal-pane-wrap:visible").count())) {
+      await launchSessionAndWait(page, () => page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
+    }
+    await page.locator(".tree-row", { hasText: "README.md" }).first().click();
+    const tab = page.locator(".pane-preview .wb-tab-preview", { hasText: "README.md" });
+    const menu = page.getByRole("button", { name: "Close Other Tabs", exact: true }).locator("..");
+    const tabBox = (await tab.boundingBox())!;
+    const point = { x: Math.floor(tabBox.x + 12), y: Math.floor(tabBox.y + tabBox.height / 2) };
+    await page.mouse.click(point.x, point.y, { button: "right" });
+    await expect(menu).toBeVisible();
+    const box = (await menu.boundingBox())!;
+    expect(Math.abs(box.x - point.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(box.y - point.y)).toBeLessThanOrEqual(2);
+    const screenshot = info.outputPath("split-tab-menu.png");
+    await page.screenshot({ path: screenshot });
+    await info.attach("split-tab-menu", { path: screenshot, contentType: "image/png" });
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+
+    // Exercise the same handler at a viewport corner independently of tab-strip placement.
+    await page.evaluate(() => { document.documentElement.style.zoom = "1.25"; });
+    const viewport = page.viewportSize()!;
+    await tab.evaluate((el, { width, height }) => el.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, clientX: width - 2, clientY: height - 2, button: 2,
+    })), viewport);
+    const edge = (await menu.boundingBox())!;
+    expect(edge.x).toBeGreaterThan(0);
+    expect(edge.y).toBeGreaterThan(0);
+    expect(edge.x + edge.width).toBeLessThanOrEqual(viewport.width);
+    expect(edge.y + edge.height).toBeLessThanOrEqual(viewport.height);
+    expect(viewport.width - (edge.x + edge.width)).toBeLessThan(10);
+    expect(viewport.height - (edge.y + edge.height)).toBeLessThan(10);
+    await menu.getByRole("button", { name: "Keep Open" }).click();
+    await expect(tab).toHaveAttribute("data-tab-preview", "false");
+    await expect(menu).toBeHidden();
+  });
+
   test("preserves terminal keep-alive across project switches, split view, and Preview To TUI paste", async ({
     page,
   }) => {

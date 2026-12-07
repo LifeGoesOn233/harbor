@@ -539,3 +539,11 @@
     padding: 3px 5px;
   }
 }
+
+/* Portalled outside the pane's clipping and query container. */
+.term-context-menu.wb-tab-context-menu {
+  min-width: 0;
+  width: 200px;
+  box-sizing: border-box;
+  overflow: auto;
+}

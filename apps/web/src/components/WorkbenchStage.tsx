@@ -240,6 +240,7 @@ export function WorkbenchStage({
   const [editingTab, setEditingTab] = useState<{ id: string; value: string } | null>(null);
   const [dropHover, setDropHover] = useState<{ paneId: string; zone: DropZone } | null>(null);
   const [tabBarHoverPaneId, setTabBarHoverPaneId] = useState<string | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement>(null);
   const [tabContextMenu, setTabContextMenu] = useState<TabContextMenuState | null>(null);
   const [previewSlots, setPreviewSlots] = useState<Record<string, HTMLDivElement>>({});
 
@@ -394,6 +395,28 @@ export function WorkbenchStage({
       }
     }
   }, [allSessions]);
+
+  useLayoutEffect(() => {
+    const menu = tabMenuRef.current;
+    if (!menu || !tabContextMenu) return;
+    const place = () => {
+      // clientX/Y and DOMRects are viewport pixels; fixed offsets inherit web UI zoom.
+      const zoom = Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+      const inset = 4;
+      menu.style.maxWidth = `${Math.max(0, window.innerWidth - 2 * inset) / zoom}px`;
+      menu.style.maxHeight = `${Math.max(0, window.innerHeight - 2 * inset) / zoom}px`;
+      const { width, height } = menu.getBoundingClientRect();
+      const x = Math.max(inset, Math.min(tabContextMenu.x, window.innerWidth - inset - width));
+      const y = Math.max(inset, Math.min(tabContextMenu.y, window.innerHeight - inset - height));
+      menu.style.left = `${x / zoom}px`;
+      menu.style.top = `${y / zoom}px`;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(menu);
+    window.addEventListener("resize", place);
+    return () => { observer.disconnect(); window.removeEventListener("resize", place); };
+  }, [tabContextMenu]);
 
   useEffect(() => {
     if (!tabContextMenu) return;
@@ -1249,13 +1272,10 @@ export function WorkbenchStage({
         ),
       )}
 
-      {tabContextMenu && (
+      {tabContextMenu && createPortal(
         <div
-          className="sidebar-context-menu"
-          style={{
-            left: Math.min(tabContextMenu.x, window.innerWidth - 190),
-            top: Math.min(tabContextMenu.y, window.innerHeight - 250),
-          }}
+          ref={tabMenuRef}
+          className="term-context-menu wb-tab-context-menu"
           onClick={(e) => e.stopPropagation()}
         >
           {tabContextMenu.tab.kind === "terminal" ? (
@@ -1263,7 +1283,7 @@ export function WorkbenchStage({
               {tabContextMenu.tab.isPreview && (
                 <button
                   type="button"
-                  className="sidebar-ctx-item"
+                  className="term-ctx-item"
                   onClick={() => {
                     const { paneId, tab } = tabContextMenu;
                     setTabContextMenu(null);
@@ -1275,7 +1295,7 @@ export function WorkbenchStage({
               )}
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const { paneId, tab } = tabContextMenu;
                   setTabContextMenu(null);
@@ -1286,7 +1306,7 @@ export function WorkbenchStage({
               </button>
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const { paneId, tab } = tabContextMenu;
                   setTabContextMenu(null);
@@ -1297,7 +1317,7 @@ export function WorkbenchStage({
               </button>
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const pid = tabContextMenu.paneId;
                   setTabContextMenu(null);
@@ -1308,7 +1328,7 @@ export function WorkbenchStage({
               </button>
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const pid = tabContextMenu.paneId;
                   setTabContextMenu(null);
@@ -1317,10 +1337,10 @@ export function WorkbenchStage({
               >
                 Split Down
               </button>
-              <div className="sidebar-ctx-sep" />
+              <div className="term-ctx-sep" />
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const s = sessionMap.get(tabContextMenu.tab.sessionId);
                   setTabContextMenu(null);
@@ -1335,7 +1355,7 @@ export function WorkbenchStage({
                 return (
                   <button
                     type="button"
-                    className="sidebar-ctx-item"
+                    className="term-ctx-item"
                     onClick={() => {
                       const sid = s.id;
                       setTabContextMenu(null);
@@ -1348,7 +1368,7 @@ export function WorkbenchStage({
               })()}
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const sid = tabContextMenu.tab.sessionId;
                   setTabContextMenu(null);
@@ -1359,7 +1379,7 @@ export function WorkbenchStage({
               </button>
               <button
                 type="button"
-                className="sidebar-ctx-item danger"
+                className="term-ctx-item danger"
                 onClick={() => {
                   const sid = tabContextMenu.tab.sessionId;
                   setTabContextMenu(null);
@@ -1374,7 +1394,7 @@ export function WorkbenchStage({
               {tabContextMenu.tab.isPreview && (
                 <button
                   type="button"
-                  className="sidebar-ctx-item"
+                  className="term-ctx-item"
                   onClick={() => {
                     const { paneId, tab } = tabContextMenu;
                     setTabContextMenu(null);
@@ -1386,7 +1406,7 @@ export function WorkbenchStage({
               )}
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const { paneId, tab } = tabContextMenu;
                   setTabContextMenu(null);
@@ -1397,7 +1417,7 @@ export function WorkbenchStage({
               </button>
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const { paneId, tab } = tabContextMenu;
                   setTabContextMenu(null);
@@ -1406,10 +1426,10 @@ export function WorkbenchStage({
               >
                 Close Other Tabs
               </button>
-              <div className="sidebar-ctx-sep" />
+              <div className="term-ctx-sep" />
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const pid = tabContextMenu.paneId;
                   setTabContextMenu(null);
@@ -1420,7 +1440,7 @@ export function WorkbenchStage({
               </button>
               <button
                 type="button"
-                className="sidebar-ctx-item"
+                className="term-ctx-item"
                 onClick={() => {
                   const pid = tabContextMenu.paneId;
                   setTabContextMenu(null);
@@ -1431,7 +1451,8 @@ export function WorkbenchStage({
               </button>
             </>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </main>
   );
