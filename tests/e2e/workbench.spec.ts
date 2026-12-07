@@ -656,6 +656,48 @@ test.describe("Harbor Web Workbench", () => {
     await modal.getByRole("button", { name: "Done" }).click();
   });
 
+  test("a TUI receives ordinary clicks but not the Ctrl-click used to open a link", async ({ page }) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    const shell = page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true });
+    const sid = await launchSessionAndWait(page, async () => {
+      if (await shell.isVisible()) await shell.click();
+      else await page.locator('button[title="New Shell in current directory"]').click();
+    });
+    const opened: string[] = [];
+    await page.exposeFunction("recordOpen", (url: string) => opened.push(url));
+    await page.evaluate(() => { window.open = (url) => {
+      void (window as unknown as { recordOpen(url: string): void }).recordOpen(String(url));
+      return null;
+    }; });
+    const inputLog = `mouse-${sid}.log`;
+    const url = "https://example.org/guide";
+    // A raw foreground process enables the same VT mouse protocol as a TUI.
+    await typeInActiveTerminal(page,
+      `stty raw -echo; printf '\\033[?1000h\\033[?1006h\\033[2J\\033[H${url}    READY'; cat > ${inputLog}`, sid);
+    const pane = page.locator(`.terminal-pane-wrap[data-session-id="${sid}"]`);
+    await expect(pane.locator(".xterm.enable-mouse-events")).toBeVisible();
+    const box = (await pane.locator(".xterm-screen").boundingBox())!;
+    const x = box.x + 24, y = box.y + 8;
+    await page.mouse.move(x, y);
+    await expect(pane.locator(".term-link-hint")).toBeVisible();
+    await page.keyboard.down("Control");
+    await page.mouse.click(x, y);
+    await page.keyboard.up("Control");
+    await expect.poll(() => opened).toEqual([url]);
+    await page.mouse.click(x, y);
+    await page.keyboard.down("Control");
+    await page.mouse.click(box.x + box.width - 15, y);
+    await page.keyboard.up("Control");
+    await page.keyboard.type("END");
+    const captured = () => fs.readFileSync(path.join(fixtures.alphaPath, inputLog), "utf8");
+    await expect.poll(captured).toContain("END");
+    // Exactly one plain press/release on the link, then one Ctrl press/release on blank space.
+    expect(captured()).toMatch(/^\x1b\[<0;(\d+);1M\x1b\[<0;\1;1m\x1b\[<16;(\d+);1M\x1b\[<16;\2;1mEND$/);
+    expect(opened).toEqual([url]);
+  });
+
   test("deduplicates overlapping OSC 8 Ctrl+Click links, constrains/zooms Markdown images, and drives multi-repo Git actions", async ({
     page,
   }) => {
