@@ -89,7 +89,7 @@ export function JsonTreeView({ content }: { content: string }) {
     return (
       <div className="empty-state">
         <div className="error-banner">Invalid JSON: {parsed.error}</div>
-        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+        <div style={{ fontSize: "var(--ui-text-12)", color: "var(--text-muted)" }}>
           Switch to Source mode to inspect or fix syntax errors.
         </div>
       </div>

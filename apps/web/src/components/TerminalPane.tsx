@@ -24,6 +24,7 @@ import {
   parseFileUri,
   resolveSessionFileLink,
 } from "../utils/terminalLinks";
+import { ViewportContextMenu } from "./ViewportContextMenu";
 import { containTerminalIme } from "../utils/terminalIme";
 import { fitTerminalSafely } from "../utils/terminalFit";
 import { shouldBypassTerminalKeyEvent } from "../utils/shortcuts";
@@ -684,20 +685,6 @@ export const TerminalPane = memo(function TerminalPane({
     fitAndResize,
   ]);
 
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [contextMenu]);
-
   const handlePasteCapture = async (e: React.ClipboardEvent<HTMLDivElement>) => {
     if (isStopped) return;
     const items = e.clipboardData?.items;
@@ -814,11 +801,7 @@ export const TerminalPane = memo(function TerminalPane({
         onContextMenu={(e) => {
           e.preventDefault();
           onFocusRef.current(session.id);
-          const menuW = 190;
-          const menuH = 220;
-          const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
-          const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
-          setContextMenu({ x, y });
+          setContextMenu({ x: e.clientX, y: e.clientY });
         }}
       >
         <div ref={containerRef} className="xterm-mount" />
@@ -831,12 +814,11 @@ export const TerminalPane = memo(function TerminalPane({
       )}
 
       {contextMenu && (
-        <div
-          className="term-context-menu"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          role="menu"
-          aria-label="Terminal Context Menu"
-          onMouseDown={(e) => e.stopPropagation()}
+        <ViewportContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          label="Terminal Context Menu"
+          onClose={() => setContextMenu(null)}
         >
           <button
             type="button"
@@ -910,7 +892,7 @@ export const TerminalPane = memo(function TerminalPane({
           <button type="button" className="term-ctx-item" onClick={handleExportLog}>
             Export Session Log (.log)
           </button>
-        </div>
+        </ViewportContextMenu>
       )}
 
       {linkHint && <div className="term-link-hint">{linkHint}</div>}
@@ -948,7 +930,7 @@ export const TerminalPane = memo(function TerminalPane({
           <button
             type="button"
             className={`icon-btn ${searchCaseSensitive ? "active" : ""}`}
-            style={{ padding: "2px 5px", fontSize: 11, fontFamily: "var(--font-mono)" }}
+            style={{ padding: "2px 5px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-mono)" }}
             onClick={() => setSearchCaseSensitive((v) => !v)}
             aria-label="Match case"
             title="Match Case"
@@ -958,7 +940,7 @@ export const TerminalPane = memo(function TerminalPane({
           <button
             type="button"
             className={`icon-btn ${searchRegex ? "active" : ""}`}
-            style={{ padding: "2px 5px", fontSize: 11, fontFamily: "var(--font-mono)" }}
+            style={{ padding: "2px 5px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-mono)" }}
             onClick={() => setSearchRegex((v) => !v)}
             aria-label="Use regular expression"
             title="Regular Expression"
@@ -1012,7 +994,7 @@ export const TerminalPane = memo(function TerminalPane({
           <div style={{ display: "flex", gap: 6 }}>
             <button
               className="btn-primary"
-              style={{ padding: "3px 9px", fontSize: 12 }}
+              style={{ padding: "3px 9px", fontSize: "var(--ui-text-12)" }}
               onClick={() => onRestart(session, false)}
             >
               <RotateCcw size={12} />
@@ -1021,7 +1003,7 @@ export const TerminalPane = memo(function TerminalPane({
             {canResume && (
               <button
                 className="btn-ghost"
-                style={{ padding: "3px 9px", fontSize: 12 }}
+                style={{ padding: "3px 9px", fontSize: "var(--ui-text-12)" }}
                 onClick={() => onRestart(session, true)}
               >
                 <Play size={12} />
@@ -1030,7 +1012,7 @@ export const TerminalPane = memo(function TerminalPane({
             )}
             <button
               className="btn-ghost"
-              style={{ padding: "3px 9px", fontSize: 12 }}
+              style={{ padding: "3px 9px", fontSize: "var(--ui-text-12)" }}
               onClick={() => onDelete(session.id)}
             >
               <Trash2 size={12} />

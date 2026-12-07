@@ -752,7 +752,7 @@ export const RightSidebar = memo(function RightSidebar({
             {tab === "git" && (
               <>
                 {session.node.kind === "ssh" ? (
-                  <div style={{ padding: 10, color: "var(--text-muted)", fontSize: 12 }}>
+                  <div style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}>
                     Git panel requires Local or Harbor Node.
                   </div>
                 ) : gitError ? (
@@ -762,7 +762,7 @@ export const RightSidebar = memo(function RightSidebar({
                     Inspecting Git repositories…
                   </div>
                 ) : gitRepos.length === 0 ? (
-                  <div style={{ padding: 10, color: "var(--text-muted)", fontSize: 12 }}>
+                  <div style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}>
                     No Git repositories detected in this directory.
                   </div>
                 ) : (

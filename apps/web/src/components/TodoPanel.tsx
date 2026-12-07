@@ -164,7 +164,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
 
   if (loading && !content) {
     return (
-      <div style={{ padding: 12, color: "var(--text-muted)", fontSize: 12 }}>
+      <div style={{ padding: 12, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}>
         Scanning for TODO.md…
       </div>
     );
@@ -175,7 +175,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
       <div className="empty-state" style={{ padding: "24px 12px" }}>
         <ListTodo size={22} />
         <div>No TODO.md found</div>
-        <div style={{ fontSize: 11.5, color: "var(--text-muted)", textAlign: "center" }}>
+        <div style={{ fontSize: "var(--ui-text-11-5)", color: "var(--text-muted)", textAlign: "center" }}>
           Add a <code>TODO.md</code> file in your workspace to track tasks here.
         </div>
       </div>
@@ -218,7 +218,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
             <button
               type="button"
               className={`mini-toggle-btn ${showDone ? "active" : ""}`}
-              style={{ fontSize: 10.5, padding: "2px 6px" }}
+              style={{ fontSize: "var(--ui-text-10-5)", padding: "2px 6px" }}
               onClick={() => setShowDone((v) => !v)}
               title="Show or hide completed tasks"
             >
@@ -245,7 +245,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
       )}
 
       {visibleItems.length === 0 ? (
-        <div style={{ padding: "14px 8px", color: "var(--text-muted)", fontSize: 12 }}>
+        <div style={{ padding: "14px 8px", color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}>
           All {doneItems.length} checklist items in {selectedFile} are complete.
         </div>
       ) : (

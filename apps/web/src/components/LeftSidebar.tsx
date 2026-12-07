@@ -509,7 +509,7 @@ export const LeftSidebar = memo(function LeftSidebar({
             <div className="empty-state" style={{ height: "auto", padding: "28px 12px" }}>
               <Archive size={20} />
               <div>No archived items</div>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              <div style={{ fontSize: "var(--ui-text-11-5)", color: "var(--text-muted)" }}>
                 Archive projects or sessions from hover actions or right-click menu.
               </div>
             </div>

@@ -121,7 +121,7 @@ export function StatusRunPopover({
           </div>
           {forwardError && <div className="error-banner">{forwardError}</div>}
           {session.forwards.length === 0 ? (
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "2px 4px" }}>
+            <div style={{ fontSize: "var(--ui-text-11-5)", color: "var(--text-muted)", padding: "2px 4px" }}>
               No port forwards configured
             </div>
           ) : (
@@ -141,7 +141,7 @@ export function StatusRunPopover({
                         <button
                           type="button"
                           className="icon-btn"
-                          style={{ padding: "2px 6px", fontSize: 11 }}
+                          style={{ padding: "2px 6px", fontSize: "var(--ui-text-11)" }}
                           onClick={() =>
                             window.open(
                               `http://127.0.0.1:${spec.local_port}`,
@@ -157,7 +157,7 @@ export function StatusRunPopover({
                       <button
                         type="button"
                         className="icon-btn"
-                        style={{ padding: "2px 6px", fontSize: 11 }}
+                        style={{ padding: "2px 6px", fontSize: "var(--ui-text-11)" }}
                         disabled={busy}
                         onClick={() =>
                           void handleToggleForward(
@@ -183,7 +183,7 @@ export function StatusRunPopover({
                     127.0.0.1:{spec.local_port} → {sshHost}:{spec.remote_port}
                   </div>
                   {live?.error && (
-                    <div style={{ fontSize: 11, color: "var(--status-err)", marginTop: 2 }}>
+                    <div style={{ fontSize: "var(--ui-text-11)", color: "var(--status-err)", marginTop: 2 }}>
                       {live.error}
                     </div>
                   )}
