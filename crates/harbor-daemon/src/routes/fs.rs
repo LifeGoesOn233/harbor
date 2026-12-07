@@ -97,12 +97,15 @@ pub async fn serve_local_raw_file(
     root: &Path,
     rel_path: &str,
     headers: &HeaderMap,
+    gallery: bool,
 ) -> Result<Response, ApiErr> {
     let fs_driver = LocalWorkspaceFs::new(root.to_path_buf());
-    let (mut file, total_len, mime) = fs_driver
-        .open_raw_file(rel_path)
-        .await
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))?;
+    let (mut file, total_len, mime) = if gallery {
+        fs_driver.open_gallery_asset(rel_path).await
+    } else {
+        fs_driver.open_raw_file(rel_path).await
+    }
+    .map_err(|e| api_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))?;
 
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
@@ -151,7 +154,7 @@ pub async fn serve_local_raw_file(
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, content_len.to_string())
-        .header(header::CONTENT_DISPOSITION, "inline")
+        .header(header::CONTENT_DISPOSITION, if gallery { "attachment" } else { "inline" })
         .header(header::CACHE_CONTROL, "no-cache");
     if let Some(cr) = content_range {
         builder = builder.header(header::CONTENT_RANGE, cr);
@@ -164,19 +167,21 @@ pub async fn serve_local_raw_file(
 pub(super) async fn read_session_raw_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    route: axum::extract::MatchedPath,
     headers: HeaderMap,
     Query(query): Query<FsPathQuery>,
 ) -> Result<Response, ApiErr> {
+    let gallery = route.as_str().ends_with("/gallery-asset");
     let session = resolve_session_summary(&state, &id).await?;
     match &session.node {
         NodeRef::Local => {
-            serve_local_raw_file(Path::new(&session.root_path), &query.path, &headers).await
+            serve_local_raw_file(Path::new(&session.root_path), &query.path, &headers, gallery).await
         }
         NodeRef::RemoteDaemon { endpoint } => {
             let client = state.nodes.client_for(endpoint);
             let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
             let upstream = client
-                .read_file_raw(&session.root_path, &query.path, range)
+                .read_file_raw(&session.root_path, &query.path, range, gallery)
                 .await
                 .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg))?;
 
@@ -217,7 +222,7 @@ pub(super) async fn read_session_raw_file(
                 .status(status)
                 .header(header::CONTENT_TYPE, content_type)
                 .header(header::ACCEPT_RANGES, accept_ranges)
-                .header(header::CONTENT_DISPOSITION, "inline")
+                .header(header::CONTENT_DISPOSITION, if gallery { "attachment" } else { "inline" })
                 .header(header::CACHE_CONTROL, "no-cache");
             if let Some(cl) = content_length {
                 builder = builder.header(header::CONTENT_LENGTH, cl);

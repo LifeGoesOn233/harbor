@@ -77,6 +77,7 @@ pub fn build_node_router(state: NodeRuntime) -> Router {
         .route("/node/fs/list", get(node_fs_list))
         .route("/node/fs/read", get(node_fs_read))
         .route("/node/fs/raw", get(node_fs_raw))
+        .route("/node/fs/gallery-asset", get(node_fs_raw))
         .route("/node/fs/files", get(node_fs_files))
         .route("/node/fs/search", get(node_fs_search))
         .route(
@@ -188,10 +189,12 @@ async fn node_fs_read(
 }
 
 async fn node_fs_raw(
+    route: axum::extract::MatchedPath,
     headers: HeaderMap,
     Query(q): Query<NodeFsQuery>,
 ) -> Result<Response, (StatusCode, Json<ApiError>)> {
-    serve_local_raw_file(std::path::Path::new(&q.root_path), &q.path, &headers).await
+    let gallery = route.as_str().ends_with("/gallery-asset");
+    serve_local_raw_file(std::path::Path::new(&q.root_path), &q.path, &headers, gallery).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -797,10 +800,12 @@ impl RemoteNodeClient {
         root_path: &str,
         rel_path: &str,
         range: Option<&str>,
+        gallery: bool,
     ) -> Result<reqwest::Response, String> {
+        let route = if gallery { "gallery-asset" } else { "raw" };
         let mut req = self
             .http
-            .get(format!("{}/node/fs/raw", self.endpoint))
+            .get(format!("{}/node/fs/{route}", self.endpoint))
             .query(&[("root_path", root_path), ("path", rel_path)])
             .timeout(Duration::from_secs(300));
         if let Some(r) = range {

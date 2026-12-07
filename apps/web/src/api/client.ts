@@ -726,6 +726,11 @@ export const harborApi = {
       },
     ),
 
+  sessionGalleryAssetUrl: (sessionId: string, relPath: string) => {
+    const params = new URLSearchParams({ path: relPath });
+    return `${getActiveDaemonBase()}/api/sessions/${encodeURIComponent(sessionId)}/fs/gallery-asset?${params}`;
+  },
+
   sessionRawFileUrl: (sessionId: string, relPath: string) => {
     const params = new URLSearchParams({ path: relPath });
     return `${getActiveDaemonBase()}/api/sessions/${encodeURIComponent(sessionId)}/fs/raw?${params.toString()}`;
