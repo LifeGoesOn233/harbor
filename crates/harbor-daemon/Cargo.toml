@@ -12,6 +12,7 @@ clap.workspace = true
 futures-util.workspace = true
 harbor-core.workspace = true
 harbor-protocol.workspace = true
+png = "0.18.1"
 portable-pty.workspace = true
 reqwest.workspace = true
 russh-sftp.workspace = true
@@ -25,3 +26,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 vte.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

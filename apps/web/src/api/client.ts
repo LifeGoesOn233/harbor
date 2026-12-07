@@ -610,6 +610,14 @@ export const harborApi = {
 
   listProjects: () => requestJson<Project[]>("/api/projects"),
 
+  projectIconUrl: (id: string, revision: string) =>
+    `${getActiveDaemonBase()}/api/projects/${encodeURIComponent(id)}/icon?rev=${encodeURIComponent(revision)}`,
+
+  setProjectIcon: (id: string, png: Blob | null, signal: AbortSignal) =>
+    requestJson<Project>(`/api/projects/${encodeURIComponent(id)}/icon`, png
+      ? { method: "PUT", headers: { "Content-Type": "image/png" }, body: png, signal }
+      : { method: "DELETE", signal }),
+
   registerProject: (payload: RegisterProjectRequest) =>
     requestJson<Project>("/api/projects", {
       method: "POST",

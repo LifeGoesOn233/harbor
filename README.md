@@ -93,3 +93,5 @@ pnpm test:e2e:ui
 On Linux, automated Electron smoke tests and captures use Chromium’s headless Ozone platform: they render the production BrowserWindow without connecting to your desktop display or requiring Xvfb. This does not validate OS candidate windows, native window focus, or compositor-specific rendering. Use the native opt-in above for those checks. Other platforms retain the native Electron window.
 
 `capture:ui` saves numbered PNGs and `index.html` into `artifacts/ui-snapshots/` (override via `HARBOR_UI_SNAPSHOT_DIR`). Remote E2E runs automatically isolate SSH host discovery and OpenSSH client invocations via `HARBOR_SSH_CONFIG` and `HARBOR_SSH_CONTROL_DIR`, leaving `~/.ssh/config` and `~/.ssh/known_hosts` untouched.
+
+Project 动物图标取自 [Twemoji v14.0.2](https://github.com/twitter/twemoji/tree/v14.0.2/assets/72x72)，© Twitter, Inc. 和其他贡献者，采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权。应用内附原始 PNG，可离线使用。

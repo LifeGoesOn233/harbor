@@ -80,7 +80,7 @@ impl AppState {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, pinned, archived, created_at
+                "SELECT id, name, pinned, archived, created_at, icon_revision
                  FROM projects
                  ORDER BY pinned DESC, sort_order ASC, created_at DESC",
             )
@@ -94,6 +94,7 @@ impl AppState {
                     row.get::<_, i64>(2)? != 0,
                     row.get::<_, i64>(3)? != 0,
                     row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -101,13 +102,14 @@ impl AppState {
             .map_err(|e| e.to_string())?;
 
         let mut projects = Vec::with_capacity(rows.len());
-        for (id, name, pinned, archived, created_at) in rows {
+        for (id, name, pinned, archived, created_at, icon_revision) in rows {
             let locations = load_project_locations(&conn, &id)?;
             projects.push(Project {
                 id,
                 name,
                 pinned,
                 archived,
+                icon_revision,
                 locations,
                 created_at,
             });
@@ -115,11 +117,40 @@ impl AppState {
         Ok(projects)
     }
 
+    pub fn project_icon(&self, id: &str) -> Result<Option<(String, Vec<u8>)>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT icon_revision, icon_png FROM projects WHERE id = ?1 AND icon_png IS NOT NULL",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_project_icon(&self, id: &str, png: Option<&[u8]>) -> Result<Option<Project>, String> {
+        let conn = self.db.lock().map_err(|e| e.to_string())?;
+        let revision = png.map(|_| Uuid::new_v4().to_string());
+        let changed = conn.execute(
+            "UPDATE projects SET icon_png = ?1, icon_revision = ?2 WHERE id = ?3",
+            params![png, revision, id],
+        ).map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let _ = self.events_tx.send(WsServerEvent::ProjectsChanged);
+        Self::load_project(&conn, id)
+    }
+
     pub async fn get_project(&self, id: &str) -> Result<Option<Project>, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
+        Self::load_project(&conn, id)
+    }
+
+    fn load_project(conn: &Connection, id: &str) -> Result<Option<Project>, String> {
         let found = conn
             .query_row(
-                "SELECT id, name, pinned, archived, created_at FROM projects WHERE id = ?1",
+                "SELECT id, name, pinned, archived, created_at, icon_revision FROM projects WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok((
@@ -128,6 +159,7 @@ impl AppState {
                         row.get::<_, i64>(2)? != 0,
                         row.get::<_, i64>(3)? != 0,
                         row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
@@ -135,13 +167,14 @@ impl AppState {
             .map_err(|e| e.to_string())?;
 
         match found {
-            Some((id, name, pinned, archived, created_at)) => {
-                let locations = load_project_locations(&conn, &id)?;
+            Some((id, name, pinned, archived, created_at, icon_revision)) => {
+                let locations = load_project_locations(conn, &id)?;
                 Ok(Some(Project {
                     id,
                     name,
                     pinned,
                     archived,
+                    icon_revision,
                     locations,
                     created_at,
                 }))
@@ -832,6 +865,13 @@ fn init_and_migrate_db(conn: &Connection) -> Result<(), Box<dyn std::error::Erro
         conn.execute_batch("ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
     }
 
+    if !table_has_column(conn, "projects", "icon_revision")? {
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_revision TEXT;")?;
+    }
+    if !table_has_column(conn, "projects", "icon_png")? {
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_png BLOB;")?;
+    }
+
     if !table_has_column(conn, "sessions", "title_locked")? {
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;")?;
     }
@@ -1053,6 +1093,7 @@ mod tests {
         let projects = state.list_projects().await.unwrap();
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name, "alpha");
+        assert_eq!(projects[0].icon_revision, None);
         assert!(projects[0].pinned);
         assert_eq!(projects[0].locations.len(), 2);
         assert_eq!(projects[0].locations[0].root_path, "/tmp/alpha");

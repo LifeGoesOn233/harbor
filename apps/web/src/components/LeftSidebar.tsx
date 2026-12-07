@@ -3,7 +3,7 @@ import {
   ArchiveRestore,
   ChevronDown,
   ChevronRight,
-  Folder,
+  ImagePlus,
   FolderGit2,
   Pencil,
   Pin,
@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useState } from "react";
 import type { NodeRef, Project, SessionState, SessionSummary } from "../generated";
+import { ViewportContextMenu } from "./ViewportContextMenu";
+import { ProjectIcon, ProjectIconDialog } from "./ProjectIcon";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
 import { SessionStateGlyph, SessionStatePill } from "./SessionStateBadge";
 
@@ -61,6 +63,7 @@ interface LeftSidebarProps {
   activeSessionId: string | null;
   onSelectProject: (id: string) => void;
   onTogglePinProject: (project: Project) => void;
+  onIconSaved: (updated: Project) => void;
   onRenameProject: (projectId: string, name: string) => void;
   onArchiveProject: (projectId: string, archived: boolean) => void;
   onReorderProjects: (
@@ -107,6 +110,7 @@ export const LeftSidebar = memo(function LeftSidebar({
   onSelectProject,
   onTogglePinProject,
   onRenameProject,
+  onIconSaved,
   onArchiveProject,
   onReorderProjects,
   onDeleteProject,
@@ -157,6 +161,8 @@ export const LeftSidebar = memo(function LeftSidebar({
     id: string;
     value: string;
   } | null>(null);
+  const [iconProjectId, setIconProjectId] = useState<string | null>(null);
+  const iconProject = projects.find(project => project.id === iconProjectId);
   const [ctxMenu, setCtxMenu] = useState<
     | { kind: "project"; project: Project; x: number; y: number }
     | { kind: "session"; session: SessionSummary; x: number; y: number }
@@ -167,20 +173,6 @@ export const LeftSidebar = memo(function LeftSidebar({
     id: string;
     position: "before" | "after";
   } | null>(null);
-
-  useEffect(() => {
-    if (!ctxMenu) return;
-    const close = () => setCtxMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setCtxMenu(null);
-    };
-    window.addEventListener("click", close);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("click", close);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [ctxMenu]);
 
   const activeProjects = useMemo(() => projects.filter((p) => !p.archived), [projects]);
   const archivedProjects = useMemo(() => projects.filter((p) => p.archived), [projects]);
@@ -296,8 +288,8 @@ export const LeftSidebar = memo(function LeftSidebar({
           setCtxMenu({
             kind: "session",
             session: s,
-            x: Math.min(e.clientX, Math.max(8, window.innerWidth - 190)),
-            y: Math.min(e.clientY, Math.max(8, window.innerHeight - 180)),
+            x: e.clientX,
+            y: e.clientY,
           });
         }}
         onKeyDown={(e) => {
@@ -546,14 +538,14 @@ export const LeftSidebar = memo(function LeftSidebar({
                             setCtxMenu({
                               kind: "project",
                               project,
-                              x: Math.min(e.clientX, Math.max(8, window.innerWidth - 190)),
-                              y: Math.min(e.clientY, Math.max(8, window.innerHeight - 180)),
+                              x: e.clientX,
+                              y: e.clientY,
                             });
                           }}
                         >
                           <div className="project-row">
                             <div className="project-title">
-                              <Folder size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                              <ProjectIcon project={project} />
                               <span className="tree-name">{project.name}</span>
                               {pSessions.length > 0 && (
                                 <span className="tag">{pSessions.length}</span>
@@ -658,8 +650,8 @@ export const LeftSidebar = memo(function LeftSidebar({
                     setCtxMenu({
                       kind: "project",
                       project,
-                      x: Math.min(e.clientX, Math.max(8, window.innerWidth - 190)),
-                      y: Math.min(e.clientY, Math.max(8, window.innerHeight - 180)),
+                      x: e.clientX,
+                      y: e.clientY,
                     });
                   }}
                   onDragStart={(e) => {
@@ -728,11 +720,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                       ) : (
                         <span style={{ width: 14, flexShrink: 0 }} aria-hidden="true" />
                       )}
-                      <Folder
-                        size={14}
-                        color={isSelected ? "var(--text-primary)" : "var(--text-muted)"}
-                        style={{ flexShrink: 0 }}
-                      />
+                      <ProjectIcon project={project} />
                       {project.pinned && (
                         <Pin size={10} color="var(--accent)" style={{ flexShrink: 0 }} />
                       )}
@@ -896,13 +884,9 @@ export const LeftSidebar = memo(function LeftSidebar({
         )}
       </div>
 
+      {iconProject && <ProjectIconDialog key={iconProject.id} project={iconProject} onSaved={onIconSaved} onClose={() => setIconProjectId(null)} />}
       {ctxMenu && (
-        <div
-          className="term-context-menu sidebar-context-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
-          role="menu"
-          onClick={(e) => e.stopPropagation()}
-        >
+        <ViewportContextMenu x={ctxMenu.x} y={ctxMenu.y} label={ctxMenu.kind === "project" ? "Project actions" : "Session actions"} onClose={() => setCtxMenu(null)}>
           {ctxMenu.kind === "project" ? (
             <>
               {!ctxMenu.project.archived && (
@@ -939,6 +923,9 @@ export const LeftSidebar = memo(function LeftSidebar({
                     }}
                   >
                     Rename Project
+                  </button>
+                  <button type="button" className="term-ctx-item" onClick={() => { setIconProjectId(ctxMenu.project.id); setCtxMenu(null); }}>
+                    Change Icon… <ImagePlus size={14} aria-hidden="true" />
                   </button>
                 </>
               )}
@@ -1019,7 +1006,7 @@ export const LeftSidebar = memo(function LeftSidebar({
               </button>
             </>
           )}
-        </div>
+        </ViewportContextMenu>
       )}
     </aside>
   );

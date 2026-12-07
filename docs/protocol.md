@@ -40,6 +40,9 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `POST` | `/api/projects/reorder` | Persist drag-and-drop Project display order (`ReorderProjectsRequest`) |
 | `PATCH` | `/api/projects/{id}` | Rename (`name`), pin/unpin (`pinned`), or archive/unarchive (`archived`) a Project (`UpdateProjectRequest`; archiving stops its sessions/forwards) |
 | `DELETE` | `/api/projects/{id}` | Delete a Project, stop its sessions and clean up SSH forwards (never deletes files on disk) |
+| `PUT` | `/api/projects/{id}/icon` | Set the custom icon (raw `image/png`, static PNG, ≤64 KiB, ≤128×128 pixels). Returns `200` with the updated `Project` and a new opaque `icon_revision`. |
+| `GET` | `/api/projects/{id}/icon?rev={icon_revision}` | Fetch `image/png` (`404` if unset); the optional revision enables private browser caching. Project lists contain only the revision, never image bytes. |
+| `DELETE` | `/api/projects/{id}/icon` | Restore the default icon. Returns `200` with the updated `Project` and `icon_revision: null`. Treat absent revisions from older Hubs as null. |
 | `GET` | `/api/sessions?project_id=...` | List merged live (`local` + `remote_daemon`) and persisted `stopped` / `archived` sessions |
 | `POST` | `/api/sessions` | Spawn & persist a Session bound directly to `<node, root_path>` (Local, SSH, or Harbor Node) |
 | `PATCH` | `/api/sessions/{id}` | Rename (`title`) or archive/unarchive (`archived`) a persisted/live Session (`UpdateSessionRequest`; archiving stops live PTY) |

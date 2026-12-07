@@ -4,4 +4,4 @@ import type { SessionLocation } from "./SessionLocation";
 /**
  * Logical Project grouping 0..N persisted Sessions (local, SSH, or remote Harbor Nodes).
  */
-export type Project = { id: string, name: string, pinned: boolean, archived: boolean, locations: Array<SessionLocation>, created_at: string, };
+export type Project = { id: string, name: string, pinned: boolean, archived: boolean, icon_revision?: string | null, locations: Array<SessionLocation>, created_at: string, };
