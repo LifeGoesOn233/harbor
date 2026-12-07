@@ -111,6 +111,9 @@ pub struct Project {
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub icon_revision: Option<String>,
     pub locations: Vec<SessionLocation>,
     pub created_at: String,
 }

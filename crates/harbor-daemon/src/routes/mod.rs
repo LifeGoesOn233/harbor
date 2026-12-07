@@ -1,6 +1,7 @@
 mod forwards;
 mod fs;
 mod git;
+mod project_icons;
 mod projects;
 mod sessions;
 mod ws;
@@ -54,6 +55,13 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}",
             patch(projects::update_project).delete(projects::delete_project),
+        )
+        .route(
+            "/api/projects/{id}/icon",
+            get(project_icons::get)
+                .put(project_icons::put)
+                .delete(project_icons::delete)
+                .layer(DefaultBodyLimit::max(project_icons::MAX_BYTES)),
         )
         .route("/api/sessions", get(sessions::list_sessions).post(sessions::create_session))
         .route(
