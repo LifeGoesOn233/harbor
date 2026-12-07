@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
 import { startFakeSsh, type FakeSshInstance } from "./helpers/fakeSsh";
 import {
@@ -87,6 +88,15 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     await expect(page.locator(".tree-row", { hasText: "README.md" })).toBeVisible();
     await expect(page.locator(".tree-row", { hasText: "src" })).toBeVisible();
     await expect(page.locator(".tree-row", { hasText: "data" })).toBeVisible();
+
+    await page.locator(".seg-tabs button", { hasText: /^TODO$/ }).click();
+    await expect(page.getByText("TODO.md not found", { exact: true })).toBeVisible();
+    await expect(page.locator(".error-banner")).toHaveCount(0);
+    await expect(page.getByText(/checklist items .* are complete/)).toHaveCount(0);
+    execFileSync("docker", ["exec", fakeSsh.containerName, "touch", `${fakeSsh.remotePath}/TODO.md`]);
+    await page.getByRole("button", { name: "Reload TODO" }).click();
+    await expect(page.getByText("No checklist items in TODO.md.")).toBeVisible();
+    await page.locator(".seg-tabs button", { hasText: /^Files$/ }).click();
 
     // Preview remote README.md
     await page.locator(".tree-row", { hasText: "README.md" }).click();
