@@ -99,7 +99,7 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-ui-detail);
   font-size: var(--ui-text-12);
   outline: none;
 }
@@ -110,7 +110,7 @@
 
 .term-search-count {
   padding: 0 4px;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui-detail);
   font-variant-numeric: tabular-nums;
   font-size: var(--ui-text-11);
   color: var(--text-muted);
@@ -129,7 +129,7 @@
   border: 1px solid var(--border-strong);
   background: rgba(20, 21, 24, 0.92);
   color: var(--text-secondary);
-  font-family: var(--font-mono);
+  font-family: var(--font-ui-detail);
   font-size: var(--ui-text-11);
   white-space: nowrap;
   overflow: hidden;
