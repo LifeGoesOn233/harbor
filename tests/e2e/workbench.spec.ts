@@ -1241,8 +1241,21 @@ test.describe("Harbor Web Workbench", () => {
       "# Sprint\n\n- [ ] Verify Phase 1.5 TODO toggle\n",
       "utf8",
     );
+    const nestedTodo = "repo-core/src/TODO-release-checklist-for-the-next-workbench-version.md";
+    fs.writeFileSync(path.join(fixtures.alphaPath, nestedTodo), "- [ ] Verify release candidate\n");
     await page.locator(".seg-tabs button", { hasText: /^TODO$/ }).click();
     const todoRow = page.locator(".todo-item-row", { hasText: "Verify Phase 1.5 TODO toggle" });
+    await expect(todoRow).toBeVisible();
+    const picker = page.getByRole("combobox", { name: "Select TODO markdown file" });
+    await picker.click();
+    const nestedOption = picker.getByRole("option", { name: nestedTodo });
+    await expect(nestedOption).toBeInViewport({ ratio: 1 });
+    await page.screenshot({ path: test.info().outputPath("todo-file-picker.png") });
+    await nestedOption.click();
+    await expect(page.locator(".todo-item-row")).toContainText("Verify release candidate");
+    await picker.click();
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Enter");
     await expect(todoRow).toBeVisible();
     await todoRow.locator("button.todo-check-btn").click();
     await expect
