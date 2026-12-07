@@ -1787,6 +1787,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
               }}
             >
               <LeftSidebar
+                hubUrl={activeDaemonProfile.url || window.location.origin}
                 projects={projects}
                 sessions={sessions}
                 activeProjectId={activeProjectId}

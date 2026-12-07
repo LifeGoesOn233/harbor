@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { NodeRef, Project, SessionState, SessionSummary } from "../generated";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
 import { SessionStateGlyph, SessionStatePill } from "./SessionStateBadge";
@@ -54,6 +54,7 @@ const STATE_GROUPS: readonly StateGroupDef[] = [
 ];
 
 interface LeftSidebarProps {
+  hubUrl: string;
   projects: Project[];
   sessions: SessionSummary[];
   activeProjectId: string | null;
@@ -98,6 +99,7 @@ function sessionLocationMeta(s: SessionSummary): { badge: string | null; label: 
 }
 
 export const LeftSidebar = memo(function LeftSidebar({
+  hubUrl,
   projects,
   sessions,
   activeProjectId,
@@ -120,7 +122,35 @@ export const LeftSidebar = memo(function LeftSidebar({
   onDragEndWorkbench,
 }: LeftSidebarProps) {
   const [viewMode, setViewMode] = useState<SidebarViewMode>("projects");
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  // Independent keys keep two browser tabs from overwriting unrelated Project folds.
+  const foldPrefix = `harbor.collapsedProject.v1:${encodeURIComponent(hubUrl)}:`;
+  const [collapsedProjects, setCollapsedProjects] = useState(() => {
+    const ids = new Set<string>();
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(foldPrefix)) ids.add(key.slice(foldPrefix.length));
+      }
+    } catch { /* Browser storage is optional. */ }
+    return ids;
+  });
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea !== localStorage) return;
+      if (event.key === null) setCollapsedProjects(new Set());
+      else if (event.key.startsWith(foldPrefix)) {
+        const id = event.key.slice(foldPrefix.length);
+        setCollapsedProjects((prev) => {
+          const next = new Set(prev);
+          if (event.newValue === null) next.delete(id);
+          else next.add(id);
+          return next;
+        });
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [foldPrefix]);
   const [collapsedStateGroups, setCollapsedStateGroups] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<{
     kind: "project" | "session";
@@ -137,7 +167,6 @@ export const LeftSidebar = memo(function LeftSidebar({
     id: string;
     position: "before" | "after";
   } | null>(null);
-  const prevCountsRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -166,33 +195,6 @@ export const LeftSidebar = memo(function LeftSidebar({
   );
   const archivedTotalCount = archivedProjects.length + archivedSessions.length;
 
-  useEffect(() => {
-    const nextCounts: Record<string, number> = {};
-    for (const s of activeSessions) {
-      nextCounts[s.project_id] = (nextCounts[s.project_id] ?? 0) + 1;
-    }
-    const toExpand: string[] = [];
-    for (const [pid, count] of Object.entries(nextCounts)) {
-      if (count > (prevCountsRef.current[pid] ?? 0)) {
-        toExpand.push(pid);
-      }
-    }
-    prevCountsRef.current = nextCounts;
-    if (toExpand.length > 0) {
-      setCollapsedProjects((prev) => {
-        let changed = false;
-        const copy = { ...prev };
-        for (const pid of toExpand) {
-          if (copy[pid]) {
-            copy[pid] = false;
-            changed = true;
-          }
-        }
-        return changed ? copy : prev;
-      });
-    }
-  }, [activeSessions]);
-
   const commitRename = (originalValue: string) => {
     if (!editing) return;
     const trimmed = editing.value.trim();
@@ -207,10 +209,16 @@ export const LeftSidebar = memo(function LeftSidebar({
   };
 
   const toggleCollapse = (projectId: string) => {
-    setCollapsedProjects((prev) => ({
-      ...prev,
-      [projectId]: !prev[projectId],
-    }));
+    const next = new Set(collapsedProjects);
+    if (next.has(projectId)) next.delete(projectId);
+    else next.add(projectId);
+    setCollapsedProjects(next);
+    try {
+      if (next.has(projectId)) localStorage.setItem(foldPrefix + projectId, "1");
+      else localStorage.removeItem(foldPrefix + projectId);
+    } catch {
+      // Keep folding usable when browser storage is unavailable.
+    }
   };
 
   // Clicking a Project with active sessions ONLY expands/collapses it; switching focus requires clicking a Session.
@@ -612,7 +620,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         ) : (
           activeProjects.map((project) => {
             const isSelected = project.id === activeProjectId;
-            const isCollapsed = Boolean(collapsedProjects[project.id]);
+            const isCollapsed = collapsedProjects.has(project.id);
             const projectSessions = activeSessions.filter((s) => s.project_id === project.id);
             const hasSessions = projectSessions.length > 0;
             const waitingCount = projectSessions.filter(
