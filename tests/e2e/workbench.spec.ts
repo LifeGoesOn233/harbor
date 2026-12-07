@@ -212,7 +212,11 @@ test.describe("Harbor Web Workbench", () => {
     await expect(menu).toBeVisible();
     const largeMenu = await fontSize(menu);
     await page.screenshot({ path: info.outputPath("workbench-font-size.png") });
+    const sessionId = await tab.getAttribute("data-session-id");
     await page.reload();
+    await page.locator(".seg-tab", { hasText: /^States/ }).click();
+    await page.locator(`.sidebar-session-row[data-session-id="${sessionId}"]`).click();
+    await page.locator(".seg-tab", { hasText: /^Projects$/ }).click();
     await settings.click();
     await expect(ui).toHaveValue("18");
     expect(await fontSize(sidebar)).toBeCloseTo(initialSidebar * 18 / 13, 2);
