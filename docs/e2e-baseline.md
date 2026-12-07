@@ -5,7 +5,7 @@
 | 用户承诺 / 出错会怎样 | 现有观测证据 | 尚不能证明什么 / 下一项 |
 |---|---|---|
 | 项目切换后仍能继续原终端，不向别的会话输入 | `workbench.spec.ts` 的 `preserves terminal keep-alive` 场景在独立会话里检查终端缓冲、布局和选区 | 额外建立带唯一标记的接收端断言：指定 PTY 收到一次，其他 PTY 没收到；切 Hub 后旧事件不串入 |
-| 文件、行区间和 Review 不送错 | 同一场景中顶栏 `To TUI` 有 `@README.md#L2-L4` 缓冲断言；另有批注 UI 用例 | 不代表从源码拖选、右键指定目标、投递失败保留批注都正常；缓冲回显也不是接收进程的独立读数 |
+| 文件、行区间和 Review 不送错 | `review-delivery-workbench.spec.ts` 从两个真实 PTY 的 stdin 验证拖选/键盘行区间、顶栏与指定目标隔离；首次 paste 拒绝保留批注，重试只收到一份 | 验证粘贴进入 PTY，不代表外部 Agent 已提交或已读 |
 | Ctrl+Click 打开一次正确文件，不留下拖选 | `workbench.spec.ts` 的 `deduplicates overlapping OSC 8` 检查打开行号及 `/fs/read` 次数 | 需在松开 Ctrl/左键后跨行移动指针，验证选区不再增长；加正常主动拖选对照 |
 | 能看到文件、Git 修改和预览结果 | Web 用例读取夹具、检查实际 diff；Quick Open 打开真实的两秒 MP4，检查视频尺寸、播放进度和暂停后 seek | 本地通过不代表 Remote Node 流媒体、其他编码或静态 HTML 已验证 |
 | 远端 SSH 读文件、运行命令、转发后确实能访问服务 | `remote-ssh.spec.ts` 经 Docker sshd 浏览不同文件，通过转发端口检查 HTTP 响应正文 | 主动断线、重连再交互与手动停止转发不同，待补 |

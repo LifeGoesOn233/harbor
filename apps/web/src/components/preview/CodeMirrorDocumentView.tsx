@@ -46,6 +46,7 @@ export interface CodeMirrorDocumentViewProps {
   initialScrollTop: number;
   onChange: (nextValue: string) => void;
   onSave: () => void;
+  onTextSelection: (start: number | null, end: number | null) => void;
   onLineClick: (lineNum: number, shiftKey: boolean) => void;
   onScrollChange: (scrollTop: number) => void;
   onContextMenuSelection: (ctx: CodeMirrorSelectionContext) => void;
@@ -322,7 +323,10 @@ function buildEditableExtensions(editable: boolean): Extension {
   return [
     EditorState.readOnly.of(!editable),
     EditorView.editable.of(editable),
-    ...(editable ? [highlightActiveLine(), highlightActiveLineGutter()] : []),
+    ...(editable ? [highlightActiveLine(), highlightActiveLineGutter()] : [
+      // The non-contenteditable viewer still needs focus for CodeMirror selection keys.
+      EditorView.contentAttributes.of({ tabindex: "0", "aria-readonly": "true" }),
+    ]),
   ];
 }
 
@@ -337,6 +341,7 @@ export function CodeMirrorDocumentView({
   initialScrollTop,
   onChange,
   onSave,
+  onTextSelection,
   onLineClick,
   onScrollChange,
   onContextMenuSelection,
@@ -363,6 +368,8 @@ export function CodeMirrorDocumentView({
   onChangeRef.current = onChange;
   const onSaveRef = useRef(onSave);
   onSaveRef.current = onSave;
+  const onTextSelectionRef = useRef(onTextSelection);
+  onTextSelectionRef.current = onTextSelection;
   const onLineClickRef = useRef(onLineClick);
   onLineClickRef.current = onLineClick;
   const onScrollChangeRef = useRef(onScrollChange);
@@ -393,9 +400,11 @@ export function CodeMirrorDocumentView({
           meta.selMax !== null &&
           docLine.number >= meta.selMin &&
           docLine.number <= meta.selMax;
-        return new LineNumberGutterMarker(docLine.number, selected, (ln, shift) =>
-          onLineClickRef.current(ln, shift),
-        );
+        return new LineNumberGutterMarker(docLine.number, selected, (ln, shift) => {
+          const range = view.state.selection.main;
+          if (!range.empty) view.dispatch({ selection: { anchor: range.head } });
+          onLineClickRef.current(ln, shift);
+        });
       },
       lineMarkerChange: (update) =>
         update.docChanged ||
@@ -442,6 +451,20 @@ export function CodeMirrorDocumentView({
             },
           ]),
           EditorView.updateListener.of((update) => {
+            if (update.selectionSet) {
+              const { doc, selection } = update.state;
+              const range = selection.main;
+              if (!range.empty) {
+                // A selection ending at the next line's start excludes that line.
+                const start = doc.lineAt(range.from).number;
+                const end = doc.lineAt(range.to - 1).number;
+                if (start !== selStartRef.current || end !== selEndRef.current) {
+                  onTextSelectionRef.current(start, end);
+                }
+              } else if (!update.startState.selection.main.empty) {
+                onTextSelectionRef.current(null, null);
+              }
+            }
             if (update.docChanged && editableRef.current) {
               onChangeRef.current(update.state.doc.toString());
             }
