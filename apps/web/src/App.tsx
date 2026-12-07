@@ -153,7 +153,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
 
   const [spawnError, setSpawnError] = useState<string | null>(null);
   const [forwardsRevision, setForwardsRevision] = useState(0);
-  const effectivePasteRef = useRef<string | null>(null);
+  const focusedTerminalIdRef = useRef<string | null>(null);
 
   // Per-session preview state (file/diff target, open state, scrollTop, selection)
   const [sessionPreviews, setSessionPreviews] = useState<Record<string, SessionPreviewState>>(() =>
@@ -347,7 +347,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
         setForwardsRevision((r) => r + 1);
         void refreshRuntimeStatus();
       } else if (evt.type === "session_notification") {
-        if (!document.hasFocus() || evt.session_id !== effectivePasteRef.current) {
+        if (!document.hasFocus() || evt.session_id !== focusedTerminalIdRef.current) {
           sendDesktopNotification({
             title: evt.title,
             body: evt.body,
@@ -420,6 +420,8 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
     focusedActiveTab?.kind === "terminal"
       ? (activeProjectSessions.find((s) => s.id === focusedActiveTab.sessionId) ?? null)
       : null;
+  // The paste target may outlive its tab; suppress notifications only for the terminal being viewed.
+  focusedTerminalIdRef.current = focusedTerminalTabSession?.id ?? null;
   const lastFocusedTerminal = currentLayout.lastFocusedSessionId
     ? (activeProjectSessions.find((s) => s.id === currentLayout.lastFocusedSessionId) ?? null)
     : null;
@@ -453,7 +455,6 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
     null;
 
   const effectivePasteSessionId = pasteTargetSession?.id ?? null;
-  effectivePasteRef.current = effectivePasteSessionId;
 
   const activePreviewFilePath = useMemo(() => {
     if (focusedActiveTab?.kind === "preview" && focusedActiveTab.descriptor.kind === "file") {
