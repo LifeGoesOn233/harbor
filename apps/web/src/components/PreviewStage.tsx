@@ -73,12 +73,11 @@ interface PreviewStageProps {
   annotations?: PreviewAnnotation[];
   onAddAnnotation?: (annotation: PreviewAnnotation) => void;
   onRemoveAnnotation?: (id: string) => void;
-  onClearAnnotations?: () => void;
   onUpdateViewMeta: (patch: Partial<PreviewViewMeta>) => void;
   onScrollChange: (scrollTop: number) => void;
   onToggleDiffStaged: (staged: boolean) => void;
-  onSendToTui: (text: string) => void;
-  onSendToSession?: (sessionId: string, text: string) => void;
+  onSendToTui: (text: string) => Promise<void>;
+  onSendToSession: (sessionId: string, text: string) => Promise<void>;
   onOpenFileLink?: (
     relPath: string,
     opts?: { startLine?: number; endLine?: number },
@@ -192,7 +191,6 @@ export const PreviewStage = memo(function PreviewStage({
   annotations: propAnnotations,
   onAddAnnotation,
   onRemoveAnnotation,
-  onClearAnnotations,
   onUpdateViewMeta,
   onScrollChange,
   onToggleDiffStaged,
@@ -205,6 +203,8 @@ export const PreviewStage = memo(function PreviewStage({
 }: PreviewStageProps) {
   const [copied, setCopied] = useState(false);
   const [sent, setSent] = useState(false);
+  const [sendingReview, setSendingReview] = useState(false);
+  const [deliveryError, setDeliveryError] = useState<string | null>(null);
   const [reviewSent, setReviewSent] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const [mediaLoadErr, setMediaLoadErr] = useState(false);
@@ -484,11 +484,26 @@ export const PreviewStage = memo(function PreviewStage({
     }
   };
 
-  const handleSendRef = () => {
-    if (!refString || !hasActiveSession) return;
-    onSendToTui(`${refString} `);
+  const deliver = useCallback(async (text: string, sessionId?: string) => {
+    setDeliveryError(null);
+    try {
+      if (sessionId) await onSendToSession(sessionId, text);
+      else await onSendToTui(text);
+      return true;
+    } catch (err) {
+      setDeliveryError(`Paste failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }, [onSendToTui, onSendToSession]);
+
+  const sendRef = async (text: string, sessionId?: string) => {
+    setSent(false);
+    if (!await deliver(text, sessionId)) return;
     setSent(true);
     window.setTimeout(() => setSent(false), 1200);
+  };
+  const handleSendRef = () => {
+    if (refString && hasActiveSession) void sendRef(`${refString} `);
   };
 
   const handleLineClick = useCallback(
@@ -535,17 +550,20 @@ export const PreviewStage = memo(function PreviewStage({
     }
   };
 
-  const handleSendAllReview = () => {
-    if (!hasActiveSession || annotations.length === 0) return;
-    const lines = annotations.map((a) => `- ${a.refString}: ${a.comment}`);
-    onSendToTui(`Review comments:\n${lines.join("\n")}\n`);
-    if (onClearAnnotations) {
-      onClearAnnotations();
-    } else {
-      setLocalAnnotationsMap((prev) => ({ ...prev, [sessionKey]: [] }));
+  const handleSendAllReview = async () => {
+    if (!hasActiveSession || !annotations.length || sendingReview) return;
+    setSendingReview(true);
+    setReviewSent(false);
+    try {
+      const lines = annotations.map(a => `- ${a.refString}: ${a.comment}`);
+      if (!await deliver(`Review comments:\n${lines.join("\n")}\n`)) return;
+      // Only acknowledge the snapshot sent; comments added in flight are still drafts.
+      for (const a of annotations) removeAnnotation(a.id);
+      setReviewSent(true);
+      window.setTimeout(() => setReviewSent(false), 1400);
+    } finally {
+      setSendingReview(false);
     }
-    setReviewSent(true);
-    window.setTimeout(() => setReviewSent(false), 1400);
   };
 
   const handleDocumentContextMenu = useCallback(
@@ -596,18 +614,7 @@ export const PreviewStage = memo(function PreviewStage({
     });
   };
 
-  const handleSendToSpecificSession = useCallback(
-    (sessionId: string, text: string) => {
-      if (onSendToSession) {
-        onSendToSession(sessionId, text);
-      } else {
-        onSendToTui(text);
-      }
-      setSent(true);
-      window.setTimeout(() => setSent(false), 1200);
-    },
-    [onSendToSession, onSendToTui],
-  );
+  const handleSendToSpecificSession = (sessionId: string, text: string) => void sendRef(text, sessionId);
 
   const visibleDiffRows = diffRows.slice(0, visibleLines);
   const hasMoreDiffRows = diffRows.length > visibleLines;
@@ -856,6 +863,7 @@ export const PreviewStage = memo(function PreviewStage({
     >
       {headerActionsHost ? createPortal(actionControls, headerActionsHost) : null}
 
+      {deliveryError && <div role="alert" className="error-banner">{deliveryError}</div>}
       {saveError && (
         <div className="error-banner" style={{ margin: "6px 10px 0" }}>
           {saveError}
@@ -981,6 +989,7 @@ export const PreviewStage = memo(function PreviewStage({
             initialScrollTop={initialScrollTop}
             onChange={setDraftContent}
             onSave={() => void handleSaveFile()}
+            onTextSelection={(start, end) => onUpdateViewMeta({ selStart: start, selEnd: end })}
             onLineClick={handleLineClick}
             onScrollChange={onScrollChange}
             onContextMenuSelection={handleDocumentContextMenu}
@@ -1132,6 +1141,7 @@ export const PreviewStage = memo(function PreviewStage({
                 <button
                   type="button"
                   className="icon-btn accent-action"
+                  disabled={sendingReview}
                   onClick={handleSendAllReview}
                 >
                   <Send size={11} />
