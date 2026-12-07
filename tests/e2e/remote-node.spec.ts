@@ -1,4 +1,7 @@
-import { expect, test } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
+import path from "node:path";
+import { expect, test as base, type Page } from "@playwright/test";
 import { startFakeNode } from "./helpers/fakeNode";
 import {
   createTempFixtures,
@@ -6,131 +9,201 @@ import {
   findFreePort,
   gotoHarbor,
   launchSessionAndWait,
+  repoRoot,
   startIsolatedDaemon,
   startIsolatedVite,
   typeInActiveTerminal,
   waitForTerminalText,
 } from "./helpers/harborEnv";
 
-test.describe("Harbor Docker remote-node workbench", () => {
-  test("pure-remote project, mixed local+node sessions, split focus -> Explorer & remote hook", async ({
-    page,
-  }) => {
-    const fakeNode = await startFakeNode();
+type RemoteWorkbench = {
+  fakeNode: Awaited<ReturnType<typeof startFakeNode>>;
+  fixtures: ReturnType<typeof createTempFixtures>;
+  daemonUrl: string;
+  webUrl: string;
+};
+
+const test = base.extend<{ remote: RemoteWorkbench }>({
+  remote: async ({}, use) => {
     const fixtures = createTempFixtures();
-    const daemonPort = await findFreePort();
-    const webPort = await findFreePort();
-    const daemon = await startIsolatedDaemon({
-      port: daemonPort,
-      dataDir: fixtures.dataDir,
-    });
-    const vite = await startIsolatedVite({
-      webPort,
-      daemonUrl: daemon.url,
-    });
-
+    let fakeNode: RemoteWorkbench["fakeNode"] | undefined;
+    let daemon: Awaited<ReturnType<typeof startIsolatedDaemon>> | undefined;
+    let vite: Awaited<ReturnType<typeof startIsolatedVite>> | undefined;
     try {
-      await gotoHarbor(page, vite.url);
-
-      // 1. Create a pure-remote Harbor Node project via UI modal and launch a Shell session
-      await page.locator('button[title="Create Project"]').click();
-      await page.locator(".modal .seg-tab", { hasText: "Harbor Node" }).click();
-      await page.locator("#project-node-endpoint").fill(fakeNode.endpoint);
-      await page.locator("#project-path").fill(fakeNode.remotePath);
-      await page.locator("#project-name").fill("remote-only");
-      await page
-        .locator(".modal")
-        .getByRole("button", { name: "Create Project", exact: true })
-        .click();
-
-      const remoteProjCard = page.locator(".project-card", { hasText: "remote-only" });
-      await expect(remoteProjCard).toBeVisible({ timeout: 10000 });
-      await expect(remoteProjCard).toHaveClass(/selected/);
-
-      await launchSessionAndWait(page, () =>
-        page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
-      );
-
-      // Explorer displays remote README.md & PreviewStage displays remote content
-      await page.locator(".tree-row", { hasText: "README.md" }).first().click();
-      const preview = page.locator(".pane-preview");
-      await expect(preview).toContainText("Harbor Remote Node Fixture");
-
-      // Git tab displays remote git repo & unstaged unified diff
-      await page.locator(".seg-tabs button", { hasText: /^Git/ }).click();
-      const gitRow = page.locator(".repo-card .tree-row", { hasText: "src/remote.rs" }).first();
-      await expect(gitRow).toBeVisible({ timeout: 10000 });
-      await gitRow.click();
-      await expect(preview).toContainText("remote-node-unstaged-diff");
-
-      // 2. Register local proj-alpha and launch both a Local shell and a Docker-node shell under it
-      await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
-      await gotoHarbor(page, vite.url);
-
-      const alphaCard = page.locator(".project-card", { hasText: "proj-alpha" });
-      await expect(alphaCard).toBeVisible({ timeout: 10000 });
-      await alphaCard.click();
-      await expect(alphaCard).toHaveClass(/selected/);
-
-      const localSessionId = await launchSessionAndWait(page, () =>
-        page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
-      );
-      await typeInActiveTerminal(page, 'echo "LOCAL_PWD:$PWD"', localSessionId);
-      await waitForTerminalText(page, localSessionId, `LOCAL_PWD:${fixtures.alphaPath}`);
-
-      await page.locator('button[aria-label^="Quick New Session"]').click();
-      await page.locator(".modal .seg-tab", { hasText: "Harbor Node" }).click();
-      await page.locator(".modal .location-chip", { hasText: /^Shell$/ }).click();
-      await page.locator("#session-node-endpoint").fill(fakeNode.endpoint);
-      await page.locator("#session-path").fill(fakeNode.remotePath);
-      await page.locator("#session-title").fill("Node GPU");
-      const remoteSessionId = await launchSessionAndWait(page, () =>
-        page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
-      );
-      await typeInActiveTerminal(page, 'echo "REMOTE_PWD:$PWD"', remoteSessionId);
-      await waitForTerminalText(page, remoteSessionId, `REMOTE_PWD:${fakeNode.remotePath}`);
-
-      // 3. Split Right and verify RightSidebar Explorer strictly follows the focused pane
-      await page.locator('button[aria-label="Split Right"]').first().click();
-      await expect(
-        page.locator('.wb-split[data-split-direction="horizontal"]').first(),
-      ).toBeVisible();
-
-      const localPane = page.locator(`.terminal-pane-wrap[data-session-id="${localSessionId}"]`);
-      const remotePane = page.locator(`.terminal-pane-wrap[data-session-id="${remoteSessionId}"]`);
-
-      await localPane.locator(".xterm-host").click();
-      await expect(page.locator(".statusbar .status-item")).toHaveAttribute(
-        "title",
-        fixtures.alphaPath,
-      );
-      await expect(page.locator(".tree-row", { hasText: "repo-core" })).toBeVisible();
-
-      await remotePane.locator(".xterm-host").click();
-      await expect(page.locator(".statusbar .status-item")).toHaveAttribute(
-        "title",
-        fakeNode.remotePath,
-      );
-      await page.locator(".tree-row", { hasText: "README.md" }).first().click();
-      await expect(preview).toContainText("Harbor Remote Node Fixture");
-
-      // 4. Run `harbor hook` inside the remote Docker container PTY -> updates Hub state dot
-      await typeInActiveTerminal(
-        page,
-        'harbor hook waiting_approval --message "Node hook"',
-        remoteSessionId,
-      );
-      const remoteTab = page.locator(`.tab-btn[data-session-id="${remoteSessionId}"]`);
-      await expect(remoteTab).toHaveAttribute("data-session-state", "waiting_approval", {
-        timeout: 10000,
+      fakeNode = await startFakeNode();
+      daemon = await startIsolatedDaemon({
+        port: await findFreePort(),
+        dataDir: fixtures.dataDir,
       });
-      await expect(remoteTab.locator(".dot-warn")).toBeVisible();
+      vite = await startIsolatedVite({ webPort: await findFreePort(), daemonUrl: daemon.url });
+      await use({ fakeNode, fixtures, daemonUrl: daemon.url, webUrl: vite.url });
     } finally {
-      await vite.stop();
-      await daemon.stop();
-      fakeNode.cleanup();
+      await vite?.stop();
+      await daemon?.stop();
+      fakeNode?.cleanup();
       fixtures.cleanup();
     }
+  },
+});
+
+async function openRemoteProject(page: Page, { fakeNode, webUrl }: RemoteWorkbench) {
+  await gotoHarbor(page, webUrl);
+
+  await page.locator('button[title="Create Project"]').click();
+  await page.locator(".modal .seg-tab", { hasText: "Harbor Node" }).click();
+  await page.locator("#project-node-endpoint").fill(fakeNode.endpoint);
+  await page.locator("#project-path").fill(fakeNode.remotePath);
+  await page.locator("#project-name").fill("remote-only");
+  await page
+    .locator(".modal")
+    .getByRole("button", { name: "Create Project", exact: true })
+    .click();
+
+  const remoteProjCard = page.locator(".project-card", { hasText: "remote-only" });
+  await expect(remoteProjCard).toBeVisible({ timeout: 10000 });
+  await expect(remoteProjCard).toHaveClass(/selected/);
+
+  return launchSessionAndWait(page, () =>
+    page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
+  );
+}
+
+test.describe("Harbor Docker remote-node workbench", () => {
+  test("standalone MP4 decodes, plays, pauses and seeks on a remote node", async ({ page, remote }) => {
+    // A private MP4 sample-entry type (hbrX) marks the MPEG-2 negative fixture,
+    // so its rejection does not depend on the browser's optional decoders.
+    for (const name of ["clip.mp4", "unsupported-codec.mp4"]) {
+      execFileSync("docker", [
+        "cp",
+        path.join(repoRoot, "tests/e2e/fixtures", name),
+        `${remote.fakeNode.containerName}:${remote.fakeNode.remotePath}/${name}`,
+      ]);
+    }
+    const sid = await openRemoteProject(page, remote);
+    await page.locator(".tree-row", { hasText: "clip.mp4" }).click();
+    const stage = page.getByTestId("video-preview-stage");
+    const video = stage.locator("video");
+    const rawUrl = await video.evaluate((el: HTMLVideoElement) => el.src);
+    expect(new URL(rawUrl).pathname).toBe(`/api/sessions/${sid}/fs/raw`);
+    const range = await page.request.get(rawUrl, { headers: { Range: "bytes=4-7" } });
+    expect(range.status()).toBe(206);
+    const clipSize = statSync(path.join(repoRoot, "tests/e2e/fixtures/clip.mp4")).size;
+    expect(range.headers()["content-range"]).toBe(`bytes 4-7/${clipSize}`);
+    expect(range.headers()["content-type"]).toBe("video/mp4");
+    expect((await range.body()).toString()).toBe("ftyp");
+
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => {
+      if (el.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !el.paused) return false;
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const ctx = canvas.getContext("2d")!;
+      ctx.drawImage(el, 0, 0, 1, 1);
+      return el.videoWidth === 96 && el.videoHeight === 64 &&
+        ctx.getImageData(0, 0, 1, 1).data.slice(0, 3).some(channel => channel > 0);
+    })).toBe(true);
+    await video.evaluate(async (el: HTMLVideoElement) => {
+      el.muted = true;
+      await el.play();
+    });
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) => !el.paused && el.currentTime > 0)).toBe(true);
+    await video.evaluate((el: HTMLVideoElement) => {
+      el.pause();
+      el.currentTime = 1;
+    });
+    await expect.poll(() => video.evaluate((el: HTMLVideoElement) =>
+      el.paused && !el.seeking && el.currentTime === 1 && el.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA,
+    )).toBe(true);
+
+    // A failed HTTP request can also raise MEDIA_ERR_SRC_NOT_SUPPORTED. Verify the browser
+    // actually received the MPEG-2 fixture before accepting the codec message.
+    const unsupportedResponse = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === new URL(rawUrl).pathname && url.searchParams.get("path") === "unsupported-codec.mp4";
+    });
+    await page.locator(".tree-row", { hasText: "unsupported-codec.mp4" }).click();
+    expect((await unsupportedResponse).ok()).toBe(true);
+    await expect(stage.getByRole("status")).toContainText("unsupported codec");
+  });
+
+  test("pure-remote project, mixed local+node sessions, split focus -> Explorer & remote hook", async ({
+    page, remote,
+  }) => {
+    const { fakeNode, fixtures, daemonUrl, webUrl } = remote;
+    await openRemoteProject(page, remote);
+    // Explorer displays remote README.md & PreviewStage displays remote content
+    await page.locator(".tree-row", { hasText: "README.md" }).first().click();
+    const preview = page.locator(".pane-preview");
+    await expect(preview).toContainText("Harbor Remote Node Fixture");
+
+    // Git tab displays remote git repo & unstaged unified diff
+    await page.locator(".seg-tabs button", { hasText: /^Git/ }).click();
+    const gitRow = page.locator(".repo-card .tree-row", { hasText: "src/remote.rs" }).first();
+    await expect(gitRow).toBeVisible({ timeout: 10000 });
+    await gitRow.click();
+    await expect(preview).toContainText("remote-node-unstaged-diff");
+
+    // 2. Register local proj-alpha and launch both a Local shell and a Docker-node shell under it
+    await ensureProjectRegistered(daemonUrl, fixtures.alphaPath, "proj-alpha");
+    await gotoHarbor(page, webUrl);
+
+    const alphaCard = page.locator(".project-card", { hasText: "proj-alpha" });
+    await expect(alphaCard).toBeVisible({ timeout: 10000 });
+    await alphaCard.click();
+    await expect(alphaCard).toHaveClass(/selected/);
+
+    const localSessionId = await launchSessionAndWait(page, () =>
+      page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
+    );
+    await typeInActiveTerminal(page, 'echo "LOCAL_PWD:$PWD"', localSessionId);
+    await waitForTerminalText(page, localSessionId, `LOCAL_PWD:${fixtures.alphaPath}`);
+
+    await page.locator('button[aria-label^="Quick New Session"]').click();
+    await page.locator(".modal .seg-tab", { hasText: "Harbor Node" }).click();
+    await page.locator(".modal .location-chip", { hasText: /^Shell$/ }).click();
+    await page.locator("#session-node-endpoint").fill(fakeNode.endpoint);
+    await page.locator("#session-path").fill(fakeNode.remotePath);
+    await page.locator("#session-title").fill("Node GPU");
+    const remoteSessionId = await launchSessionAndWait(page, () =>
+      page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
+    );
+    await typeInActiveTerminal(page, 'echo "REMOTE_PWD:$PWD"', remoteSessionId);
+    await waitForTerminalText(page, remoteSessionId, `REMOTE_PWD:${fakeNode.remotePath}`);
+
+    // 3. Split Right and verify RightSidebar Explorer strictly follows the focused pane
+    await page.locator('button[aria-label="Split Right"]').first().click();
+    await expect(
+      page.locator('.wb-split[data-split-direction="horizontal"]').first(),
+    ).toBeVisible();
+
+    const localPane = page.locator(`.terminal-pane-wrap[data-session-id="${localSessionId}"]`);
+    const remotePane = page.locator(`.terminal-pane-wrap[data-session-id="${remoteSessionId}"]`);
+
+    await localPane.locator(".xterm-host").click();
+    await expect(page.locator(".statusbar .status-item")).toHaveAttribute(
+      "title",
+      fixtures.alphaPath,
+    );
+    await expect(page.locator(".tree-row", { hasText: "repo-core" })).toBeVisible();
+
+    await remotePane.locator(".xterm-host").click();
+    await expect(page.locator(".statusbar .status-item")).toHaveAttribute(
+      "title",
+      fakeNode.remotePath,
+    );
+    await page.locator(".tree-row", { hasText: "README.md" }).first().click();
+    await expect(preview).toContainText("Harbor Remote Node Fixture");
+
+    // 4. Run `harbor hook` inside the remote Docker container PTY -> updates Hub state dot
+    await typeInActiveTerminal(
+      page,
+      'harbor hook waiting_approval --message "Node hook"',
+      remoteSessionId,
+    );
+    const remoteTab = page.locator(`.tab-btn[data-session-id="${remoteSessionId}"]`);
+    await expect(remoteTab).toHaveAttribute("data-session-state", "waiting_approval", {
+      timeout: 10000,
+    });
+    await expect(remoteTab.locator(".dot-warn")).toBeVisible();
   });
 
   test("remote node stays live with scrollback across Hub restart while local session becomes stopped & resumable", async ({
