@@ -1,6 +1,7 @@
+import { syntaxHighlighting } from "@codemirror/language";
 import { MergeView, unifiedMergeView } from "@codemirror/merge";
-import { EditorState, type Extension } from "@codemirror/state";
-import { oneDark } from "@codemirror/theme-one-dark";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
 import { EditorView, highlightSpecialChars, lineNumbers } from "@codemirror/view";
 import { ChevronDown, ChevronRight, ExternalLink, GitCommitHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -9,12 +10,24 @@ import type {
   GitFileStatusKind,
   GitStructuredDiffResponse,
 } from "../generated";
-import { languageExtensionFor } from "../utils/cmLanguages";
+import { languageFenceName, loadLanguageExtension } from "../utils/cmLanguages";
+import { FileTypeIcon } from "./icons/FileTypeIcon";
+
+export interface DiffSelectionContext {
+  x: number;
+  y: number;
+  workspacePath: string;
+  startLine: number | null;
+  endLine: number | null;
+  selectedText: string;
+  langHint: string;
+}
 
 interface CodeMirrorDiffViewProps {
   structured: GitStructuredDiffResponse;
   mode: "unified" | "split";
   onOpenFile?: (relPath: string) => void;
+  onContextMenuSelection?: (ctx: DiffSelectionContext) => void;
 }
 
 function statusBadgeMeta(status: GitFileStatusKind): { char: string; cls: string } {
@@ -34,25 +47,64 @@ function statusBadgeMeta(status: GitFileStatusKind): { char: string; cls: string
   }
 }
 
-const SHARED_DIFF_THEME = EditorView.theme({
-  "&": {
-    fontSize: "12.5px",
-    fontFamily: "var(--font-mono)",
-    backgroundColor: "var(--bg-canvas)",
+const SHARED_DIFF_THEME = EditorView.theme(
+  {
+    "&": {
+      fontSize: "12.5px",
+      fontFamily: "var(--font-mono)",
+      backgroundColor: "var(--bg-canvas)",
+      color: "var(--text-primary)",
+    },
+    ".cm-scroller": {
+      fontFamily: "var(--font-mono)",
+      overflow: "auto",
+      backgroundColor: "var(--bg-canvas)",
+    },
+    ".cm-gutters": {
+      backgroundColor: "var(--bg-chrome)",
+      borderRight: "1px solid var(--border-hairline)",
+      color: "var(--text-muted)",
+    },
+    ".cm-gutterElement": {
+      color: "var(--text-muted)",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "var(--bg-elevated)",
+      color: "var(--text-primary)",
+    },
+    ".cm-content": {
+      padding: "4px 0",
+      caretColor: "var(--accent)",
+    },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "var(--accent)",
+    },
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+      {
+        backgroundColor: "rgba(218, 160, 109, 0.22)",
+      },
+    "&.cm-merge-b .cm-changedText, .cm-changedLine .cm-changedText": {
+      backgroundColor: "rgba(126, 200, 143, 0.22)",
+      backgroundImage: "none",
+      textDecoration: "none",
+      borderRadius: "2px",
+    },
+    "&.cm-merge-a .cm-changedText, .cm-deletedChunk .cm-deletedText, .cm-deletedChunk del, .cm-deletedChunk .cm-changedText":
+      {
+        backgroundColor: "rgba(224, 108, 108, 0.22)",
+        backgroundImage: "none",
+        textDecoration: "none",
+        borderRadius: "2px",
+      },
+    ".cm-changedLine": {
+      backgroundColor: "rgba(126, 200, 143, 0.08)",
+    },
+    ".cm-deletedChunk": {
+      backgroundColor: "rgba(224, 108, 108, 0.08)",
+    },
   },
-  ".cm-scroller": {
-    fontFamily: "var(--font-mono)",
-    overflow: "auto",
-  },
-  ".cm-gutters": {
-    backgroundColor: "var(--bg-chrome)",
-    borderRight: "1px solid var(--border-hairline)",
-    color: "var(--text-muted)",
-  },
-  ".cm-content": {
-    padding: "4px 0",
-  },
-});
+  { dark: true },
+);
 
 function FileDiffSection({
   entry,
@@ -60,15 +112,19 @@ function FileDiffSection({
   mode,
   defaultOpen,
   onOpenFile,
+  onContextMenuSelection,
 }: {
   entry: GitFileDiffEntry;
   repoRelPath: string;
   mode: "unified" | "split";
   defaultOpen: boolean;
   onOpenFile?: (relPath: string) => void;
+  onContextMenuSelection?: (ctx: DiffSelectionContext) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const mergeRef = useRef<MergeView | null>(null);
+  const unifiedRef = useRef<EditorView | null>(null);
   const badge = statusBadgeMeta(entry.status);
   const workspacePath =
     repoRelPath === "." ? entry.path : `${repoRelPath}/${entry.path}`;
@@ -77,17 +133,18 @@ function FileDiffSection({
     const parent = hostRef.current;
     if (!parent || !open || entry.is_binary) return;
     parent.innerHTML = "";
+    let cancelled = false;
+    const langComp = new Compartment();
 
     const baseExts: Extension[] = [
       lineNumbers(),
       highlightSpecialChars(),
       EditorState.readOnly.of(true),
       EditorView.editable.of(false),
-      oneDark,
+      syntaxHighlighting(oneDarkHighlightStyle),
       SHARED_DIFF_THEME,
+      langComp.of([]),
     ];
-    const lang = languageExtensionFor(entry.path);
-    if (lang) baseExts.push(lang);
 
     if (mode === "split") {
       const mv = new MergeView({
@@ -104,7 +161,15 @@ function FileDiffSection({
         gutter: true,
         collapseUnchanged: { margin: 3, minSize: 4 },
       });
+      mergeRef.current = mv;
+      void loadLanguageExtension(entry.path).then((ext) => {
+        if (cancelled || !ext) return;
+        mv.a.dispatch({ effects: langComp.reconfigure(ext) });
+        mv.b.dispatch({ effects: langComp.reconfigure(ext) });
+      });
       return () => {
+        cancelled = true;
+        mergeRef.current = null;
         mv.destroy();
       };
     }
@@ -126,10 +191,60 @@ function FileDiffSection({
         ],
       }),
     });
+    unifiedRef.current = view;
+    void loadLanguageExtension(entry.path).then((ext) => {
+      if (cancelled || !ext) return;
+      view.dispatch({ effects: langComp.reconfigure(ext) });
+    });
     return () => {
+      cancelled = true;
+      unifiedRef.current = null;
       view.destroy();
     };
   }, [entry.path, entry.old_content, entry.new_content, entry.is_binary, mode, open]);
+
+  const handleDiffContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onContextMenuSelection) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const mv = mergeRef.current;
+    const uv = unifiedRef.current;
+    let targetView: EditorView | null = uv;
+    if (mv) {
+      const targetNode = e.target as Node | null;
+      targetView = targetNode && mv.a.dom.contains(targetNode) ? mv.a : mv.b;
+    }
+
+    let startLine: number | null = null;
+    let endLine: number | null = null;
+    let selectedText = "";
+    if (targetView) {
+      const sel = targetView.state.selection.main;
+      if (sel.from !== sel.to) {
+        startLine = targetView.state.doc.lineAt(sel.from).number;
+        endLine = targetView.state.doc.lineAt(Math.max(sel.from, sel.to - 1)).number;
+        selectedText = targetView.state.doc.sliceString(sel.from, sel.to);
+      } else {
+        const pos = targetView.posAtCoords({ x: e.clientX, y: e.clientY });
+        if (pos !== null) {
+          const ln = targetView.state.doc.lineAt(pos).number;
+          startLine = ln;
+          endLine = ln;
+        }
+      }
+    }
+
+    onContextMenuSelection({
+      x: e.clientX,
+      y: e.clientY,
+      workspacePath,
+      startLine,
+      endLine,
+      selectedText,
+      langHint: languageFenceName(entry.path),
+    });
+  };
 
   return (
     <div
@@ -152,6 +267,7 @@ function FileDiffSection({
         <div className="cm-diff-file-left">
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           <span className={`git-badge ${badge.cls}`}>{badge.char}</span>
+          <FileTypeIcon path={entry.path} size={13} />
           <span className="cm-diff-file-path" title={workspacePath}>
             {entry.old_path ? `${entry.old_path} → ${entry.path}` : entry.path}
           </span>
@@ -183,7 +299,11 @@ function FileDiffSection({
         (entry.is_binary ? (
           <div className="cm-diff-binary-note">Binary file changed</div>
         ) : (
-          <div ref={hostRef} className="cm-diff-merge-host" />
+          <div
+            ref={hostRef}
+            className="cm-diff-merge-host"
+            onContextMenu={handleDiffContextMenu}
+          />
         ))}
     </div>
   );
@@ -193,6 +313,7 @@ export function CodeMirrorDiffView({
   structured,
   mode,
   onOpenFile,
+  onContextMenuSelection,
 }: CodeMirrorDiffViewProps) {
   const totalAdd = structured.files.reduce((sum, f) => sum + f.additions, 0);
   const totalDel = structured.files.reduce((sum, f) => sum + f.deletions, 0);
@@ -228,6 +349,7 @@ export function CodeMirrorDiffView({
           mode={mode}
           defaultOpen={idx < 8 || structured.files.length <= 12}
           onOpenFile={onOpenFile}
+          onContextMenuSelection={onContextMenuSelection}
         />
       ))}
 

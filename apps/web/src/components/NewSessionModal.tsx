@@ -1,0 +1,360 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { browseDirectory, canBrowseDirectory } from "../api/desktopPaths";
+import type {
+  AgentPreset,
+  CommandSpec,
+  CreateSessionRequest,
+  NodeRef,
+  Project,
+  SaveSshHostRequest,
+  SessionLocation,
+  SessionSummary,
+  SshHostEntry,
+} from "../generated";
+import { AgentPresetIcon } from "./icons/AgentPresetIcon";
+import { SshTargetPicker } from "./SshTargetPicker";
+
+export type SessionNodeMode = "local" | "ssh" | "remote_daemon";
+
+interface NewSessionModalProps {
+  open: boolean;
+  project: Project | null;
+  presets: AgentPreset[];
+  sshHosts: SshHostEntry[];
+  focusedSession: SessionSummary | null;
+  initialNode?: NodeRef;
+  initialPath?: string;
+  onSaveSshHost: (payload: SaveSshHostRequest) => Promise<SshHostEntry>;
+  onLaunch: (payload: CreateSessionRequest) => Promise<void>;
+  onClose: () => void;
+}
+
+function buildNodeRef(mode: SessionNodeMode, sshHost: string, endpoint: string): NodeRef {
+  if (mode === "ssh") {
+    return { kind: "ssh", ssh_host: sshHost.trim() };
+  }
+  if (mode === "remote_daemon") {
+    return { kind: "remote_daemon", endpoint: endpoint.trim() };
+  }
+  return { kind: "local" };
+}
+
+export function NewSessionModal({
+  open,
+  project,
+  presets,
+  sshHosts,
+  focusedSession,
+  initialNode,
+  initialPath,
+  onSaveSshHost,
+  onLaunch,
+  onClose,
+}: NewSessionModalProps) {
+  const [mode, setMode] = useState<SessionNodeMode>("local");
+  const [presetId, setPresetId] = useState<string>("shell");
+  const [path, setPath] = useState("");
+  const [sshHost, setSshHost] = useState("");
+  const [endpoint, setEndpoint] = useState("");
+  const [title, setTitle] = useState("");
+  const [commands, setCommands] = useState<CommandSpec[]>([]);
+  const [forwards, setForwards] = useState<SessionLocation["forwards"]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const applyLocation = useCallback((loc: SessionLocation) => {
+    setPath(loc.root_path);
+    setCommands(loc.commands);
+    setForwards(loc.forwards);
+    if (loc.node.kind === "ssh") {
+      setMode("ssh");
+      setSshHost(loc.node.ssh_host);
+      setEndpoint("");
+      setPresetId("shell");
+    } else if (loc.node.kind === "remote_daemon") {
+      setMode("remote_daemon");
+      setEndpoint(loc.node.endpoint);
+      setSshHost("");
+    } else {
+      setMode("local");
+      setSshHost("");
+      setEndpoint("");
+    }
+  }, []);
+
+  // Polling replaces project/session/preset objects while the user is typing.
+  // Seed the draft once per opening (or when targeting a different project).
+  const initializedProject = useRef<string | null>(null);
+  useEffect(() => {
+    if (!open || !project) {
+      initializedProject.current = null;
+      return;
+    }
+    if (initializedProject.current === project.id) return;
+    initializedProject.current = project.id;
+    setError(null);
+    setTitle("");
+
+    const defaultPreset = presets.some((p) => p.id === "claude-code")
+      ? "claude-code"
+      : (presets[0]?.id ?? "shell");
+
+    if (initialNode && initialPath) {
+      const matchedLoc = project.locations.find(
+        (l) => l.root_path === initialPath && l.node.kind === initialNode.kind,
+      );
+      setCommands(matchedLoc?.commands ?? []);
+      setForwards(matchedLoc?.forwards ?? []);
+      setPath(initialPath);
+      if (initialNode.kind === "ssh") {
+        setMode("ssh");
+        setSshHost(initialNode.ssh_host);
+        setEndpoint("");
+        setPresetId("shell");
+      } else if (initialNode.kind === "remote_daemon") {
+        setMode("remote_daemon");
+        setEndpoint(initialNode.endpoint);
+        setSshHost("");
+        setPresetId(defaultPreset);
+      } else {
+        setMode("local");
+        setSshHost("");
+        setEndpoint("");
+        setPresetId(defaultPreset);
+      }
+    } else if (focusedSession && focusedSession.project_id === project.id) {
+      setPath(focusedSession.root_path);
+      setCommands(focusedSession.commands);
+      setForwards(focusedSession.forwards);
+      if (focusedSession.node.kind === "ssh") {
+        setMode("ssh");
+        setSshHost(focusedSession.node.ssh_host);
+        setEndpoint("");
+        setPresetId("shell");
+      } else if (focusedSession.node.kind === "remote_daemon") {
+        setMode("remote_daemon");
+        setEndpoint(focusedSession.node.endpoint);
+        setSshHost("");
+        setPresetId(defaultPreset);
+      } else {
+        setMode("local");
+        setSshHost("");
+        setEndpoint("");
+        setPresetId(defaultPreset);
+      }
+    } else if (project.locations[0]) {
+      setPresetId(project.locations[0].node.kind === "ssh" ? "shell" : defaultPreset);
+      applyLocation(project.locations[0]);
+    } else {
+      setMode("local");
+      setPath("");
+      setSshHost("");
+      setEndpoint("");
+      setCommands([]);
+      setForwards([]);
+      setPresetId(defaultPreset);
+    }
+  }, [open, project, initialNode, initialPath, focusedSession, presets, applyLocation]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
+  if (!open || !project) return null;
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!path.trim()) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const node = buildNodeRef(mode, sshHost, endpoint);
+      await onLaunch({
+        project_id: project.id,
+        node,
+        root_path: path.trim(),
+        preset_id: mode === "ssh" ? "shell" : presetId,
+        command: null,
+        args: null,
+        cwd_rel: null,
+        title: title.trim() ? title.trim() : null,
+        commands,
+        forwards,
+        cols: 120,
+        rows: 36,
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form
+        className="modal"
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => void handleSubmit(e)}
+      >
+        <h2>New Session in {project.name}</h2>
+
+        {project.locations.length > 0 && (
+          <div className="field">
+            <label>Remembered Locations</label>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {project.locations.map((loc) => (
+                <button
+                  key={loc.id}
+                  type="button"
+                  className="location-chip"
+                  onClick={() => applyLocation(loc)}
+                  title={loc.root_path}
+                >
+                  <span>{loc.label}</span>
+                  {(loc.node.kind === "ssh" || loc.node.kind === "remote_daemon") && (
+                    <span className="tag">
+                      {loc.node.kind === "ssh" ? `ssh:${loc.node.ssh_host}` : "node"}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="seg-tabs" style={{ margin: "2px 0" }}>
+          <button
+            type="button"
+            className={`seg-tab ${mode === "local" ? "active" : ""}`}
+            onClick={() => setMode("local")}
+          >
+            Local
+          </button>
+          <button
+            type="button"
+            className={`seg-tab ${mode === "ssh" ? "active" : ""}`}
+            onClick={() => {
+              setMode("ssh");
+              setPresetId("shell");
+            }}
+          >
+            SSH Host
+          </button>
+          <button
+            type="button"
+            className={`seg-tab ${mode === "remote_daemon" ? "active" : ""}`}
+            onClick={() => setMode("remote_daemon")}
+          >
+            Harbor Node
+          </button>
+        </div>
+
+        {mode !== "ssh" && (
+          <div className="field">
+            <label>Agent / Shell</label>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {presets.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`location-chip ${presetId === p.id ? "active" : ""}`}
+                  onClick={() => setPresetId(p.id)}
+                >
+                  <AgentPresetIcon presetId={p.id} size={13} />
+                  {p.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {mode === "ssh" && (
+          <SshTargetPicker
+            inputId="session-ssh-host"
+            value={sshHost}
+            sshHosts={sshHosts}
+            onChange={setSshHost}
+            onSaveHost={onSaveSshHost}
+          />
+        )}
+
+        {mode === "remote_daemon" && (
+          <div className="field">
+            <label htmlFor="session-node-endpoint">Harbor Node Endpoint</label>
+            <input
+              id="session-node-endpoint"
+              value={endpoint}
+              onChange={(e) => setEndpoint(e.target.value)}
+              placeholder="http://127.0.0.1:4748"
+              required
+            />
+          </div>
+        )}
+
+        <div className="field">
+          <label htmlFor="session-path">Directory Path</label>
+          <div className="input-with-btn">
+            <input
+              id="session-path"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder={
+                mode === "local" ? "/home/user/ws/proj" : "/workspace/remote-proj"
+              }
+              autoFocus
+              required
+            />
+            {mode === "local" && canBrowseDirectory(mode) && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  void browseDirectory(mode, path).then((picked) => {
+                    if (picked) setPath(picked);
+                  });
+                }}
+              >
+                Browse
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="session-title">Session Title (optional)</label>
+          <input
+            id="session-title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Auto-derived from preset"
+          />
+        </div>
+
+        {error && <div className="error-banner">{error}</div>}
+
+        <div className="modal-actions">
+          <button type="button" className="btn-ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="btn-primary"
+            disabled={submitting || !path.trim()}
+          >
+            {submitting ? "Launching…" : "Launch Session"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

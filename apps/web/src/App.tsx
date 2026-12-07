@@ -13,23 +13,26 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  canPickDirectory,
+  getActiveDaemonProfile,
   getDesktopPlatform,
   getDesktopRuntime,
   getDesktopWindowControls,
   harborApi,
   harborWs,
   onDesktopNotificationClick,
-  pickDesktopDirectory,
   sendDesktopNotification,
+  type DaemonProfile,
 } from "./api/client";
 import { CommandPalette } from "./components/CommandPalette";
+import { CreateProjectModal } from "./components/CreateProjectModal";
+import { DaemonSwitcherPopover } from "./components/DaemonSwitcherPopover";
 import { LeftSidebar } from "./components/LeftSidebar";
+import { NewSessionModal } from "./components/NewSessionModal";
+import { NodesStatusPopover } from "./components/NodesStatusPopover";
 import type { PreviewTarget } from "./components/PreviewStage";
 import { QuickOpenModal, type QuickOpenMode } from "./components/QuickOpenModal";
 import { RightSidebar } from "./components/RightSidebar";
 import { SettingsModal } from "./components/SettingsModal";
-import { SshTargetPicker } from "./components/SshTargetPicker";
 import { StatusRunPopover } from "./components/StatusRunPopover";
 import { WorkbenchStage } from "./components/WorkbenchStage";
 import type {
@@ -38,6 +41,7 @@ import type {
   HealthResponse,
   NodeRef,
   Project,
+  RuntimeStatusResponse,
   SaveSshHostRequest,
   SessionLocation,
   SessionSummary,
@@ -48,9 +52,9 @@ import {
   loadAppearanceSettings,
   normalizeAppearance,
   saveAppearanceSettings,
-  shortFontLabel,
   type AppearanceSettings,
 } from "./utils/appearance";
+import { formatShortcut, matchGlobalShortcut } from "./utils/shortcuts";
 import {
   descriptorsEqual,
   EMPTY_PREVIEW_VIEW,
@@ -94,21 +98,26 @@ import {
   type WorkbenchTab,
 } from "./utils/workbenchLayout";
 
-type ProjectInitMode = "empty" | "local" | "ssh" | "remote_daemon";
-type SessionNodeMode = "local" | "ssh" | "remote_daemon";
-
-function buildNodeRef(mode: SessionNodeMode, sshHost: string, endpoint: string): NodeRef {
-  if (mode === "ssh") {
-    return { kind: "ssh", ssh_host: sshHost.trim() };
-  }
-  if (mode === "remote_daemon") {
-    return { kind: "remote_daemon", endpoint: endpoint.trim() };
-  }
-  return { kind: "local" };
+export function App() {
+  const [activeDaemonProfile, setActiveDaemonProfile] = useState<DaemonProfile>(() =>
+    getActiveDaemonProfile(),
+  );
+  return (
+    <HubWorkbench
+      key={`${activeDaemonProfile.id}:${activeDaemonProfile.url}`}
+      activeDaemonProfile={activeDaemonProfile}
+      onSelectProfile={setActiveDaemonProfile}
+    />
+  );
 }
 
-export function App() {
+function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
+  activeDaemonProfile: DaemonProfile;
+  onSelectProfile: (profile: DaemonProfile) => void;
+}) {
+  const storageScope = activeDaemonProfile.id === "default" ? "" : `:${activeDaemonProfile.url}`;
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [presets, setPresets] = useState<AgentPreset[]>([]);
@@ -131,7 +140,7 @@ export function App() {
   // Per-project unified workbench split/tab layouts (decoupled from sidebar session list)
   const [workbenchLayouts, setWorkbenchLayouts] = useState<
     Record<string, ProjectWorkbenchLayout>
-  >(() => loadPersistedWorkbenchLayouts());
+  >(() => loadPersistedWorkbenchLayouts(storageScope));
   const workbenchLayoutsRef = useRef(workbenchLayouts);
   workbenchLayoutsRef.current = workbenchLayouts;
   const layoutPersistTimerRef = useRef<number | null>(null);
@@ -148,7 +157,7 @@ export function App() {
 
   // Per-session preview state (file/diff target, open state, scrollTop, selection)
   const [sessionPreviews, setSessionPreviews] = useState<Record<string, SessionPreviewState>>(() =>
-    loadPersistedPreviews(),
+    loadPersistedPreviews(storageScope),
   );
   const sessionPreviewsRef = useRef(sessionPreviews);
   sessionPreviewsRef.current = sessionPreviews;
@@ -180,6 +189,9 @@ export function App() {
   const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearanceSettings());
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<"appearance" | "shortcuts">(
+    "appearance",
+  );
   const [showCmdPalette, setShowCmdPalette] = useState(false);
   const [showQuickOpen, setShowQuickOpen] = useState(false);
   const [quickOpenMode, setQuickOpenMode] = useState<QuickOpenMode>("files");
@@ -187,6 +199,8 @@ export function App() {
     tab: "files" | "git" | "todo";
     seq: number;
   } | null>(null);
+  const [showDaemonPopover, setShowDaemonPopover] = useState(false);
+  const [showNodesPopover, setShowNodesPopover] = useState(false);
   const [showRunPopover, setShowRunPopover] = useState(false);
   const [winMaximized, setWinMaximized] = useState(false);
   const [stageMaximized, setStageMaximized] = useState(false);
@@ -195,29 +209,13 @@ export function App() {
     null,
   );
 
-  // Create Project modal
   const [showAddModal, setShowAddModal] = useState(false);
-  const [newProjMode, setNewProjMode] = useState<ProjectInitMode>("local");
-  const [newName, setNewName] = useState("");
-  const [newPath, setNewPath] = useState("");
-  const [newSshHost, setNewSshHost] = useState("");
-  const [newNodeEndpoint, setNewNodeEndpoint] = useState("");
-  const [addError, setAddError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
-  // New Session modal
   const [showSessionModal, setShowSessionModal] = useState(false);
-  const [sessionModalProjectId, setSessionModalProjectId] = useState<string | null>(null);
-  const [sessionMode, setSessionMode] = useState<SessionNodeMode>("local");
-  const [sessionPresetId, setSessionPresetId] = useState<string>("shell");
-  const [sessionPath, setSessionPath] = useState("");
-  const [sessionSshHost, setSessionSshHost] = useState("");
-  const [sessionEndpoint, setSessionEndpoint] = useState("");
-  const [sessionTitle, setSessionTitle] = useState("");
-  const [sessionCommands, setSessionCommands] = useState<CommandSpec[]>([]);
-  const [sessionForwards, setSessionForwards] = useState<SessionLocation["forwards"]>([]);
-  const [sessionError, setSessionError] = useState<string | null>(null);
-  const [sessionSubmitting, setSessionSubmitting] = useState(false);
+  const [sessionModalTarget, setSessionModalTarget] = useState<{
+    projectId: string;
+    node?: NodeRef;
+    path?: string;
+  } | null>(null);
 
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -225,20 +223,17 @@ export function App() {
   const schedulePersistLayouts = useCallback(() => {
     if (layoutPersistTimerRef.current !== null) {
       window.clearTimeout(layoutPersistTimerRef.current);
-      layoutPersistTimerRef.current = null;
     }
-    savePersistedWorkbenchLayouts(workbenchLayoutsRef.current);
-  }, []);
-
-  useEffect(() => {
-    workbenchLayoutsRef.current = workbenchLayouts;
-    savePersistedWorkbenchLayouts(workbenchLayouts);
-  }, [workbenchLayouts]);
+    layoutPersistTimerRef.current = window.setTimeout(() => {
+      layoutPersistTimerRef.current = null;
+      savePersistedWorkbenchLayouts(workbenchLayoutsRef.current, storageScope);
+    }, 250);
+  }, [storageScope]);
 
   useEffect(() => {
     const flushOnUnload = () => {
-      savePersistedPreviews(sessionPreviewsRef.current, previewScrollRef.current);
-      savePersistedWorkbenchLayouts(workbenchLayoutsRef.current);
+      savePersistedPreviews(sessionPreviewsRef.current, previewScrollRef.current, storageScope);
+      savePersistedWorkbenchLayouts(workbenchLayoutsRef.current, storageScope);
     };
     const clearDrag = () => setDragPayload(null);
     window.addEventListener("beforeunload", flushOnUnload);
@@ -248,8 +243,9 @@ export function App() {
       window.removeEventListener("beforeunload", flushOnUnload);
       window.removeEventListener("dragend", clearDrag);
       window.removeEventListener("drop", clearDrag);
+      flushOnUnload();
     };
-  }, []);
+  }, [storageScope]);
 
   const updateProjectLayout = useCallback(
     (projectId: string, updater: (prev: ProjectWorkbenchLayout) => ProjectWorkbenchLayout) => {
@@ -270,34 +266,51 @@ export function App() {
   );
 
   const refreshData = useCallback(async () => {
+    const hub = getActiveDaemonProfile();
     try {
-      const [h, ps, prs, ss, hosts, fonts] = await Promise.all([
+      const [h, ps, prs, ss, hosts, fonts, rt] = await Promise.all([
         harborApi.health(),
         harborApi.listProjects(),
         harborApi.listPresets(),
         harborApi.listSessions(),
         harborApi.listSshHosts().catch(() => [] as SshHostEntry[]),
         harborApi.listFonts().catch(() => [] as string[]),
+        harborApi.runtimeStatus().catch(() => null),
       ]);
+      if (hub !== getActiveDaemonProfile()) return;
       setHealth(h);
       setProjects(ps);
       setPresets(prs);
       setSessions(ss);
       setSshHosts(hosts);
       setSystemFonts(fonts);
+      setRuntimeStatus(rt);
       setActiveProjectId((curr) => {
         if (curr && ps.some((p) => p.id === curr && !p.archived)) return curr;
         return ps.find((p) => !p.archived)?.id ?? null;
       });
     } catch {
+      if (hub !== getActiveDaemonProfile()) return;
       setHealth(null);
+      setRuntimeStatus(null);
     }
   }, []);
 
   const refreshSessions = useCallback(async () => {
     try {
+      const hub = getActiveDaemonProfile();
       const ss = await harborApi.listSessions();
-      setSessions(ss);
+      if (hub === getActiveDaemonProfile()) setSessions(ss);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const refreshRuntimeStatus = useCallback(async () => {
+    try {
+      const hub = getActiveDaemonProfile();
+      const rt = await harborApi.runtimeStatus();
+      if (hub === getActiveDaemonProfile()) setRuntimeStatus(rt);
     } catch {
       // ignore transient errors
     }
@@ -314,7 +327,11 @@ export function App() {
         void refreshData();
       } else if (evt.type === "sessions_changed") {
         void refreshSessions();
+        void refreshRuntimeStatus();
+      } else if (evt.type === "nodes_changed") {
+        void refreshRuntimeStatus();
       } else if (evt.type === "session_state_changed") {
+        if (evt.state === "exited") void refreshRuntimeStatus();
         setSessions((prev) =>
           prev.map((s) =>
             s.id === evt.session_id
@@ -328,6 +345,7 @@ export function App() {
         );
       } else if (evt.type === "port_forwards_changed") {
         setForwardsRevision((r) => r + 1);
+        void refreshRuntimeStatus();
       } else if (evt.type === "session_notification") {
         if (!document.hasFocus() || evt.session_id !== effectivePasteRef.current) {
           sendDesktopNotification({
@@ -354,7 +372,7 @@ export function App() {
       unsubControl();
       unsubNotifyClick();
     };
-  }, [refreshData, refreshSessions, updateProjectLayout]);
+  }, [refreshData, refreshRuntimeStatus, refreshSessions, updateProjectLayout]);
 
   useEffect(() => {
     const onWindowResize = () => setViewportWidth(window.innerWidth);
@@ -456,9 +474,9 @@ export function App() {
     }
     previewPersistTimerRef.current = window.setTimeout(() => {
       previewPersistTimerRef.current = null;
-      savePersistedPreviews(sessionPreviewsRef.current, previewScrollRef.current);
+      savePersistedPreviews(sessionPreviewsRef.current, previewScrollRef.current, storageScope);
     }, 250);
-  }, []);
+  }, [storageScope]);
 
   useEffect(() => {
     return () => {
@@ -834,126 +852,13 @@ export function App() {
     }
   };
 
-  const handleCreateProject = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (newProjMode !== "empty" && !newPath.trim()) return;
-    if (newProjMode === "empty" && !newName.trim()) return;
-    setSubmitting(true);
-    setAddError(null);
-    try {
-      const payload =
-        newProjMode === "empty"
-          ? { name: newName.trim(), root_path: null, node: null }
-          : {
-              name: newName.trim() ? newName.trim() : null,
-              root_path: newPath.trim(),
-              node: buildNodeRef(newProjMode, newSshHost, newNodeEndpoint),
-            };
-      const created = await harborApi.registerProject(payload);
-      setShowAddModal(false);
-      setNewPath("");
-      setNewName("");
-      setNewSshHost("");
-      setNewNodeEndpoint("");
-      setNewProjMode("local");
-      await refreshData();
-      setActiveProjectId(created.id);
-    } catch (err) {
-      setAddError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const applyLocationToSessionModal = (loc: SessionLocation) => {
-    setSessionPath(loc.root_path);
-    setSessionCommands(loc.commands);
-    setSessionForwards(loc.forwards);
-    if (loc.node.kind === "ssh") {
-      setSessionMode("ssh");
-      setSessionSshHost(loc.node.ssh_host);
-      setSessionEndpoint("");
-      setSessionPresetId("shell");
-    } else if (loc.node.kind === "remote_daemon") {
-      setSessionMode("remote_daemon");
-      setSessionEndpoint(loc.node.endpoint);
-      setSessionSshHost("");
-    } else {
-      setSessionMode("local");
-      setSessionSshHost("");
-      setSessionEndpoint("");
-    }
-  };
-
   const openNewSessionModal = (projectId: string, presetNode?: NodeRef, presetPath?: string) => {
     const proj = projects.find((p) => p.id === projectId) ?? activeProject;
     if (!proj) return;
     if (proj.id !== activeProjectId) {
       setActiveProjectId(proj.id);
     }
-    setSessionModalProjectId(proj.id);
-    setSessionError(null);
-    setSessionTitle("");
-
-    const defaultPreset = presets.some((p) => p.id === "claude-code")
-      ? "claude-code"
-      : (presets[0]?.id ?? "shell");
-
-    if (presetNode && presetPath) {
-      const matchedLoc = proj.locations.find(
-        (l) => l.root_path === presetPath && l.node.kind === presetNode.kind,
-      );
-      setSessionCommands(matchedLoc?.commands ?? []);
-      setSessionForwards(matchedLoc?.forwards ?? []);
-      setSessionPath(presetPath);
-      if (presetNode.kind === "ssh") {
-        setSessionMode("ssh");
-        setSessionSshHost(presetNode.ssh_host);
-        setSessionEndpoint("");
-        setSessionPresetId("shell");
-      } else if (presetNode.kind === "remote_daemon") {
-        setSessionMode("remote_daemon");
-        setSessionEndpoint(presetNode.endpoint);
-        setSessionSshHost("");
-        setSessionPresetId(defaultPreset);
-      } else {
-        setSessionMode("local");
-        setSessionSshHost("");
-        setSessionEndpoint("");
-        setSessionPresetId(defaultPreset);
-      }
-    } else if (focusedSession && focusedSession.project_id === proj.id) {
-      setSessionPath(focusedSession.root_path);
-      setSessionCommands(focusedSession.commands);
-      setSessionForwards(focusedSession.forwards);
-      if (focusedSession.node.kind === "ssh") {
-        setSessionMode("ssh");
-        setSessionSshHost(focusedSession.node.ssh_host);
-        setSessionEndpoint("");
-        setSessionPresetId("shell");
-      } else if (focusedSession.node.kind === "remote_daemon") {
-        setSessionMode("remote_daemon");
-        setSessionEndpoint(focusedSession.node.endpoint);
-        setSessionSshHost("");
-        setSessionPresetId(defaultPreset);
-      } else {
-        setSessionMode("local");
-        setSessionSshHost("");
-        setSessionEndpoint("");
-        setSessionPresetId(defaultPreset);
-      }
-    } else if (proj.locations[0]) {
-      setSessionPresetId(proj.locations[0].node.kind === "ssh" ? "shell" : defaultPreset);
-      applyLocationToSessionModal(proj.locations[0]);
-    } else {
-      setSessionMode("local");
-      setSessionPath("");
-      setSessionSshHost("");
-      setSessionEndpoint("");
-      setSessionCommands([]);
-      setSessionForwards([]);
-      setSessionPresetId(defaultPreset);
-    }
+    setSessionModalTarget({ projectId: proj.id, node: presetNode, path: presetPath });
     setShowSessionModal(true);
   };
 
@@ -979,36 +884,6 @@ export function App() {
     });
     await refreshData();
     return created;
-  };
-
-  const handleLaunchNewSessionModal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const targetProjectId = sessionModalProjectId ?? activeProjectId;
-    if (!targetProjectId || !sessionPath.trim()) return;
-    setSessionSubmitting(true);
-    setSessionError(null);
-    try {
-      const node = buildNodeRef(sessionMode, sessionSshHost, sessionEndpoint);
-      await spawnAndActivateSession({
-        project_id: targetProjectId,
-        node,
-        root_path: sessionPath.trim(),
-        preset_id: sessionMode === "ssh" ? "shell" : sessionPresetId,
-        command: null,
-        args: null,
-        cwd_rel: null,
-        title: sessionTitle.trim() ? sessionTitle.trim() : null,
-        commands: sessionCommands,
-        forwards: sessionForwards,
-        cols: 120,
-        rows: 36,
-      });
-      setShowSessionModal(false);
-    } catch (err) {
-      setSessionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSessionSubmitting(false);
-    }
   };
 
   const handleLaunchPresetAtLocation = async (
@@ -1125,7 +1000,6 @@ export function App() {
     try {
       const restarted = await harborApi.restartSession(session.id, resume);
       setSessions((prev) => prev.map((s) => (s.id === restarted.id ? restarted : s)));
-      harborWs.resubscribeSession(restarted.id);
       setActiveProjectId(restarted.project_id);
       updateProjectLayout(restarted.project_id, (prev) =>
         focusOrOpenTerminalTab(prev, restarted.id, { preview: false }),
@@ -1461,70 +1335,81 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const key = e.key.toLowerCase();
-      if (e.altKey && !e.ctrlKey && !e.metaKey && key === "a") {
-        e.preventDefault();
-        handleJumpNextApproval();
-        return;
-      }
-      if (!(e.metaKey || e.ctrlKey)) return;
-      if (key === "b") {
-        e.preventDefault();
-        toggleLeftSidebar();
-      } else if (key === "e") {
-        e.preventDefault();
-        togglePreviewStage();
-      } else if (key === "j") {
-        e.preventDefault();
-        toggleRightSidebar();
-      } else if (key === "k") {
-        e.preventDefault();
-        setShowQuickOpen(false);
-        setShowCmdPalette((v) => !v);
-      } else if (e.shiftKey && key === "p") {
-        e.preventDefault();
-        setShowCmdPalette(false);
-        setQuickOpenMode("text");
-        setShowQuickOpen(true);
-      } else if (key === "p") {
-        e.preventDefault();
-        setShowCmdPalette(false);
-        setQuickOpenMode("files");
-        setShowQuickOpen(true);
-      } else if (key === ",") {
-        e.preventDefault();
-        setShowSettings((v) => !v);
-      } else if (e.shiftKey && key === "m") {
-        e.preventDefault();
-        handleToggleMaximizeStage();
-      } else if (e.shiftKey && key === "a") {
-        e.preventDefault();
-        handleJumpNextApproval();
-      } else if ((e.shiftKey && key === "f") || (e.metaKey && !e.ctrlKey && key === "f")) {
-        if (
-          !showCmdPalette &&
-          !showQuickOpen &&
-          !showSettings &&
-          !showAddModal &&
-          !showSessionModal &&
-          focusedSession
-        ) {
+      const shortcut = matchGlobalShortcut(e);
+      if (!shortcut) return;
+
+      switch (shortcut) {
+        case "commandPalette":
           e.preventDefault();
-          handleTriggerTerminalSearch();
-        }
-      } else if (key === "=" || key === "+") {
-        e.preventDefault();
-        setAppearance((prev) =>
-          normalizeAppearance({ ...prev, uiZoom: Math.min(150, prev.uiZoom + 10) }),
-        );
-      } else if (key === "-") {
-        e.preventDefault();
-        setAppearance((prev) =>
-          normalizeAppearance({ ...prev, uiZoom: Math.max(80, prev.uiZoom - 10) }),
-        );
-      } else if (key === "0") {
-        e.preventDefault();
-        setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: 100 }));
+          setShowQuickOpen(false);
+          setShowCmdPalette((v) => !v);
+          break;
+        case "quickOpen":
+          e.preventDefault();
+          setShowCmdPalette(false);
+          setQuickOpenMode("files");
+          setShowQuickOpen(true);
+          break;
+        case "workspaceSearch":
+          e.preventDefault();
+          setShowCmdPalette(false);
+          setQuickOpenMode("text");
+          setShowQuickOpen(true);
+          break;
+        case "terminalSearch":
+          if (
+            !showCmdPalette &&
+            !showQuickOpen &&
+            !showSettings &&
+            !showAddModal &&
+            !showSessionModal &&
+            focusedSession
+          ) {
+            e.preventDefault();
+            handleTriggerTerminalSearch();
+          }
+          break;
+        case "maximizeStage":
+          e.preventDefault();
+          handleToggleMaximizeStage();
+          break;
+        case "nextApproval":
+          e.preventDefault();
+          handleJumpNextApproval();
+          break;
+        case "settings":
+          e.preventDefault();
+          setSettingsInitialTab("appearance");
+          setShowSettings((v) => !v);
+          break;
+        case "zoomIn":
+          e.preventDefault();
+          setAppearance((prev) =>
+            normalizeAppearance({ ...prev, uiZoom: Math.min(150, prev.uiZoom + 10) }),
+          );
+          break;
+        case "zoomOut":
+          e.preventDefault();
+          setAppearance((prev) =>
+            normalizeAppearance({ ...prev, uiZoom: Math.max(80, prev.uiZoom - 10) }),
+          );
+          break;
+        case "zoomReset":
+          e.preventDefault();
+          setAppearance((prev) => normalizeAppearance({ ...prev, uiZoom: 100 }));
+          break;
+        case "toggleLeftSidebar":
+          e.preventDefault();
+          toggleLeftSidebar();
+          break;
+        case "toggleRightSidebar":
+          e.preventDefault();
+          toggleRightSidebar();
+          break;
+        case "togglePreviewStage":
+          e.preventDefault();
+          togglePreviewStage();
+          break;
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1606,15 +1491,16 @@ export function App() {
     [focusedSession, openPreviewInWorkbench],
   );
 
-  const handleSendToTui = async (text: string) => {
-    if (!effectivePasteSessionId) return;
+  const handleSendToTui = async (text: string, targetSessionId?: string) => {
+    const sid = targetSessionId ?? effectivePasteSessionId;
+    if (!sid) return;
     if (activeProject) {
       updateProjectLayout(activeProject.id, (prev) =>
-        pinTerminalTabBySession(prev, effectivePasteSessionId),
+        pinTerminalTabBySession(prev, sid),
       );
     }
     try {
-      await harborApi.pasteSession(effectivePasteSessionId, { text, submit: false });
+      await harborApi.pasteSession(sid, { text, submit: false });
     } catch {
       // ignore
     }
@@ -1696,7 +1582,8 @@ export function App() {
   const isMacDesktop = isElectron && getDesktopPlatform() === "darwin";
 
   const modalProject =
-    projects.find((p) => p.id === (sessionModalProjectId ?? activeProjectId)) ?? activeProject;
+    projects.find((p) => p.id === (sessionModalTarget?.projectId ?? activeProjectId)) ??
+    activeProject;
 
   return (
     <div className="harbor-shell">
@@ -1740,11 +1627,11 @@ export function App() {
           type="button"
           className="cmd-trigger"
           onClick={() => setShowCmdPalette(true)}
-          title="Command Palette (Cmd/Ctrl+K)"
+          title={`Command Palette (${formatShortcut("commandPalette")})`}
         >
           <Search size={12} />
           <span className="tree-name">Jump to project, session, command…</span>
-          <span className="kbd">Ctrl K</span>
+          <span className="kbd">{formatShortcut("commandPalette") || "Search"}</span>
         </button>
 
         <div className="topbar-right">
@@ -1752,7 +1639,11 @@ export function App() {
             className={`icon-btn ${showLeft ? "active" : ""}`}
             onClick={toggleLeftSidebar}
             aria-label="Toggle Left Sidebar"
-            title="Toggle Left Sidebar (Cmd/Ctrl+B)"
+            title={
+              formatShortcut("toggleLeftSidebar")
+                ? `Toggle Left Sidebar (${formatShortcut("toggleLeftSidebar")})`
+                : "Toggle Left Sidebar"
+            }
           >
             <PanelLeft size={14} />
           </button>
@@ -1760,7 +1651,11 @@ export function App() {
             className={`icon-btn ${showRight ? "active" : ""}`}
             onClick={toggleRightSidebar}
             aria-label="Toggle Right Sidebar"
-            title="Toggle Right Sidebar (Cmd/Ctrl+J)"
+            title={
+              formatShortcut("toggleRightSidebar")
+                ? `Toggle Right Sidebar (${formatShortcut("toggleRightSidebar")})`
+                : "Toggle Right Sidebar"
+            }
           >
             <PanelRight size={14} />
           </button>
@@ -1809,7 +1704,11 @@ export function App() {
             className={`rail-btn ${showLeft ? "active" : ""}`}
             onClick={toggleLeftSidebar}
             aria-label="Toggle Projects and Sessions sidebar"
-            title="Projects & Sessions (Cmd/Ctrl+B)"
+            title={
+              formatShortcut("toggleLeftSidebar")
+                ? `Projects & Sessions (${formatShortcut("toggleLeftSidebar")})`
+                : "Projects & Sessions"
+            }
           >
             <FolderTree size={16} />
           </button>
@@ -1818,7 +1717,7 @@ export function App() {
             className={`rail-btn ${showCmdPalette ? "active" : ""}`}
             onClick={() => setShowCmdPalette(true)}
             aria-label="Open Command Palette"
-            title="Command Palette (Cmd/Ctrl+K)"
+            title={`Command Palette (${formatShortcut("commandPalette")})`}
           >
             <Search size={16} />
           </button>
@@ -1830,7 +1729,7 @@ export function App() {
               setShowQuickOpen(true);
             }}
             aria-label="Quick Open Files and Search"
-            title="Quick Open & Search (Ctrl/Cmd+P)"
+            title={`Quick Open & Search (${formatShortcut("quickOpen")})`}
           >
             <FileSearch size={16} />
           </button>
@@ -1854,7 +1753,6 @@ export function App() {
               if (activeProject) {
                 openNewSessionModal(activeProject.id);
               } else {
-                setAddError(null);
                 setShowAddModal(true);
               }
             }}
@@ -1867,9 +1765,12 @@ export function App() {
           <button
             type="button"
             className={`rail-btn ${showSettings ? "active" : ""}`}
-            onClick={() => setShowSettings(true)}
-            aria-label="Appearance, Nerd Fonts and Zoom Settings"
-            title="Appearance, Nerd Fonts & Zoom (Cmd/Ctrl+,)"
+            onClick={() => {
+              setSettingsInitialTab("appearance");
+              setShowSettings(true);
+            }}
+            aria-label="Appearance, Font and Shortcuts Settings"
+            title={`Appearance, Font & Shortcuts (${formatShortcut("settings")})`}
           >
             <Settings size={16} />
           </button>
@@ -1919,10 +1820,7 @@ export function App() {
                 onArchiveSession={(sid, archived) => void handleArchiveSession(sid, archived)}
                 onRestartSession={(s) => void handleRestartSession(s, false)}
                 onDeleteSession={(id) => void handleDeleteSession(id)}
-                onOpenAddProjectModal={() => {
-                  setAddError(null);
-                  setShowAddModal(true);
-                }}
+                onOpenAddProjectModal={() => setShowAddModal(true)}
                 onOpenNewSessionModal={openNewSessionModal}
                 onDragStartSession={(sid) => setDragPayload({ kind: "session", sessionId: sid })}
                 onDragEndWorkbench={() => setDragPayload(null)}
@@ -2011,10 +1909,7 @@ export function App() {
           }
           onLaunchShellInSession={(s, cwdRel) => void handleLaunchShellInSession(s, cwdRel)}
           onOpenNewSessionModal={(pid) => openNewSessionModal(pid)}
-          onOpenAddProjectModal={() => {
-            setAddError(null);
-            setShowAddModal(true);
-          }}
+          onOpenAddProjectModal={() => setShowAddModal(true)}
           onOpenFileLink={(s, relPath, opts) => handleOpenFileFromLink(s.id, relPath, opts)}
           onPreviewFileSaved={(sid, relPath, nextContent, newSize) =>
             handlePreviewFileSaved(sid, relPath, nextContent, newSize)
@@ -2069,6 +1964,7 @@ export function App() {
             );
           }}
           onSendToTui={(text) => void handleSendToTui(text)}
+          onSendToSession={(sessionId, text) => void handleSendToTui(text, sessionId)}
         />
 
         {showRight && (
@@ -2095,7 +1991,6 @@ export function App() {
                   if (activeProject) {
                     openNewSessionModal(activeProject.id);
                   } else {
-                    setAddError(null);
                     setShowAddModal(true);
                   }
                 }}
@@ -2129,15 +2024,55 @@ export function App() {
 
       <footer className="statusbar">
         <div className="statusbar-group">
-          <div
-            className="daemon-pill"
-            title={`Daemon endpoint: ${harborApi.baseUrl || window.location.origin}`}
-          >
-            <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
-            {health
-              ? `daemon v${health.version} · ${sessions.length} ${sessions.length === 1 ? "session" : "sessions"}`
-              : "daemon offline"}
+          <div style={{ position: "relative" }}>
+            <button
+              type="button"
+              className={`daemon-pill daemon-pill-btn ${showDaemonPopover ? "active" : ""}`}
+              data-testid="daemon-pill-btn"
+              onClick={() => {
+                setShowNodesPopover(false);
+                setShowRunPopover(false);
+                setShowDaemonPopover((v) => !v);
+              }}
+              title={`Switch or inspect Harbor Daemon (${harborApi.baseUrl || window.location.origin})`}
+            >
+              <span className={`dot ${health && wsConnected ? "dot-ok" : "dot-err"}`} />
+              {activeDaemonProfile.id === "default"
+                ? health
+                  ? `daemon v${health.version}`
+                  : "daemon offline"
+                : `${activeDaemonProfile.name}${health ? ` v${health.version}` : " · offline"}`}
+            </button>
+            <DaemonSwitcherPopover
+              open={showDaemonPopover}
+              activeProfile={activeDaemonProfile}
+              health={health}
+              wsConnected={wsConnected}
+              onSelectProfile={onSelectProfile}
+              onReconnect={() => {
+                harborWs.reconnect();
+                void refreshData();
+              }}
+              onClose={() => setShowDaemonPopover(false)}
+            />
           </div>
+
+          {(() => {
+            const activeCount = sessions.filter((s) => !s.archived).length;
+            const liveCount = sessions.filter(
+              (s) => !s.archived && s.state !== "stopped",
+            ).length;
+            return (
+              <span
+                className="status-metric"
+                data-testid="status-session-counts"
+                title={`${liveCount} live / ${activeCount} total active sessions`}
+              >
+                {liveCount}/{activeCount} live
+              </span>
+            );
+          })()}
+
           {focusedSession && (
             <span className="status-item" title={focusedSession.root_path}>
               {focusedSession.node.kind === "remote_daemon"
@@ -2149,12 +2084,56 @@ export function App() {
                     : "local"}
             </span>
           )}
+
+          {health && (
+            <div style={{ position: "relative" }}>
+              {(() => {
+                const nodes = runtimeStatus?.nodes ?? [];
+                const connectedNodes = nodes.filter((n) => n.connected).length;
+                const fwdCount = runtimeStatus?.active_forward_count ?? 0;
+                const dotCls =
+                  nodes.length === 0
+                    ? ""
+                    : connectedNodes === nodes.length
+                      ? "dot-ok"
+                      : connectedNodes === 0
+                        ? "dot-err"
+                        : "dot-warn";
+                return (
+                  <button
+                    type="button"
+                    className={`status-btn ${showNodesPopover ? "active" : ""}`}
+                    data-testid="nodes-status-btn"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                    onClick={() => {
+                      setShowDaemonPopover(false);
+                      setShowRunPopover(false);
+                      setShowNodesPopover((v) => !v);
+                    }}
+                    title="Inspect remote Harbor Node connections & active SSH tunnels"
+                  >
+                    {dotCls && <span className={`dot ${dotCls}`} />}
+                    <span>
+                      {nodes.length > 0 ? `nodes ${connectedNodes}/${nodes.length}` : "Nodes"}
+                      {fwdCount > 0 ? ` · ${fwdCount} fwd` : ""}
+                    </span>
+                  </button>
+                );
+              })()}
+              <NodesStatusPopover
+                open={showNodesPopover}
+                runtimeStatus={runtimeStatus}
+                onClose={() => setShowNodesPopover(false)}
+              />
+            </div>
+          )}
+
           {waitingSessions.length > 0 && (
             <button
               type="button"
               className="status-btn status-approval"
               onClick={handleJumpNextApproval}
-              title="Jump to next session awaiting approval (Alt+A)"
+              title={`Jump to next session awaiting approval (${formatShortcut("nextApproval")})`}
             >
               <span className="dot dot-warn dot-pulse" />
               {waitingSessions.length} waiting approval
@@ -2171,7 +2150,11 @@ export function App() {
                 <button
                   type="button"
                   className={`status-btn ${showRunPopover ? "active" : ""}`}
-                  onClick={() => setShowRunPopover((v) => !v)}
+                  onClick={() => {
+                    setShowDaemonPopover(false);
+                    setShowNodesPopover(false);
+                    setShowRunPopover((v) => !v);
+                  }}
                   title="Directory commands, SSH port forwards & log tail"
                 >
                   {focusedSession.node.kind === "ssh" ? "Forwards & Run" : "Commands"}
@@ -2189,16 +2172,22 @@ export function App() {
           <button
             type="button"
             className="status-btn"
-            onClick={() => setShowSettings(true)}
-            title="Configure terminal Nerd Font & size"
+            onClick={() => {
+              setSettingsInitialTab("shortcuts");
+              setShowSettings(true);
+            }}
+            title={`Review Harbor & Terminal Shortcuts (${formatShortcut("settings")})`}
           >
-            {shortFontLabel(appearance.terminalFontFamily)} · {appearance.terminalFontSize}px
+            Shortcuts
           </button>
           <button
             type="button"
             className="status-btn"
-            onClick={() => setShowSettings(true)}
-            title="UI Zoom (Ctrl/Cmd +/-/0)"
+            onClick={() => {
+              setSettingsInitialTab("appearance");
+              setShowSettings(true);
+            }}
+            title={`UI Zoom (${formatShortcut("zoomIn")} / ${formatShortcut("zoomOut")} / ${formatShortcut("zoomReset")})`}
           >
             {appearance.uiZoom}%
           </button>
@@ -2231,19 +2220,18 @@ export function App() {
           setShowQuickOpen(true);
         }}
         onToggleMaximizeStage={handleToggleMaximizeStage}
-        onOpenAddProject={() => {
-          setAddError(null);
-          setShowAddModal(true);
-        }}
+        onOpenAddProject={() => setShowAddModal(true)}
         onOpenNewSession={() => {
           if (activeProject) {
             openNewSessionModal(activeProject.id);
           } else {
-            setAddError(null);
             setShowAddModal(true);
           }
         }}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => {
+          setSettingsInitialTab("appearance");
+          setShowSettings(true);
+        }}
         onToggleLeft={toggleLeftSidebar}
         onTogglePreview={togglePreviewStage}
         onToggleRight={toggleRightSidebar}
@@ -2274,6 +2262,7 @@ export function App() {
         open={showSettings}
         appearance={appearance}
         systemFonts={systemFonts}
+        initialTab={settingsInitialTab}
         onChange={(next) => setAppearance(normalizeAppearance(next))}
         onClose={() => setShowSettings(false)}
       />
@@ -2286,299 +2275,31 @@ export function App() {
         ))}
       </datalist>
 
-      {showAddModal && (
-        <div className="modal-backdrop" onClick={() => setShowAddModal(false)}>
-          <form
-            className="modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleCreateProject}
-          >
-            <h2>Create Project</h2>
-            <div className="seg-tabs" style={{ margin: "2px 0" }}>
-              <button
-                type="button"
-                className={`seg-tab ${newProjMode === "local" ? "active" : ""}`}
-                onClick={() => setNewProjMode("local")}
-              >
-                Local Folder
-              </button>
-              <button
-                type="button"
-                className={`seg-tab ${newProjMode === "ssh" ? "active" : ""}`}
-                onClick={() => setNewProjMode("ssh")}
-              >
-                Remote SSH
-              </button>
-              <button
-                type="button"
-                className={`seg-tab ${newProjMode === "remote_daemon" ? "active" : ""}`}
-                onClick={() => setNewProjMode("remote_daemon")}
-              >
-                Harbor Node
-              </button>
-              <button
-                type="button"
-                className={`seg-tab ${newProjMode === "empty" ? "active" : ""}`}
-                onClick={() => setNewProjMode("empty")}
-              >
-                Empty
-              </button>
-            </div>
+      <CreateProjectModal
+        open={showAddModal}
+        sshHosts={sshHosts}
+        onSaveSshHost={handleSaveSshHost}
+        onCreated={async (created) => {
+          await refreshData();
+          setActiveProjectId(created.id);
+        }}
+        onClose={() => setShowAddModal(false)}
+      />
 
-            {newProjMode === "ssh" && (
-              <SshTargetPicker
-                inputId="project-ssh-host"
-                value={newSshHost}
-                sshHosts={sshHosts}
-                onChange={setNewSshHost}
-                onSaveHost={handleSaveSshHost}
-              />
-            )}
-
-            {newProjMode === "remote_daemon" && (
-              <div className="field">
-                <label htmlFor="project-node-endpoint">Harbor Node Endpoint</label>
-                <input
-                  id="project-node-endpoint"
-                  value={newNodeEndpoint}
-                  onChange={(e) => setNewNodeEndpoint(e.target.value)}
-                  placeholder="http://127.0.0.1:4748"
-                  required
-                />
-              </div>
-            )}
-
-            {newProjMode !== "empty" && (
-              <div className="field">
-                <label htmlFor="project-path">
-                  {newProjMode === "local" ? "Initial Directory Path" : "Remote Directory Path"}
-                </label>
-                <div className="input-with-btn">
-                  <input
-                    id="project-path"
-                    value={newPath}
-                    onChange={(e) => setNewPath(e.target.value)}
-                    placeholder={
-                      newProjMode === "local"
-                        ? "/home/user/ws/my-project"
-                        : "/workspace/remote-proj"
-                    }
-                    autoFocus
-                    required
-                  />
-                  {newProjMode === "local" && canPickDirectory() && (
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      onClick={() => {
-                        void pickDesktopDirectory(newPath).then((picked) => {
-                          if (picked) setNewPath(picked);
-                        });
-                      }}
-                    >
-                      Browse
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="field">
-              <label htmlFor="project-name">
-                Project Name{newProjMode === "empty" ? "" : " (optional)"}
-              </label>
-              <input
-                id="project-name"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder={newProjMode === "empty" ? "My Cross-Machine Project" : "Auto-derived from folder"}
-                autoFocus={newProjMode === "empty"}
-                required={newProjMode === "empty"}
-              />
-            </div>
-
-            {addError && <div className="error-banner">{addError}</div>}
-
-            <div className="modal-actions">
-              <button type="button" className="btn-ghost" onClick={() => setShowAddModal(false)}>
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn-primary"
-                disabled={
-                  submitting ||
-                  (newProjMode === "empty" ? !newName.trim() : !newPath.trim())
-                }
-              >
-                {submitting ? "Creating…" : "Create Project"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {showSessionModal && modalProject && (
-        <div className="modal-backdrop" onClick={() => setShowSessionModal(false)}>
-          <form
-            className="modal"
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleLaunchNewSessionModal}
-          >
-            <h2>New Session in {modalProject.name}</h2>
-
-            {modalProject.locations.length > 0 && (
-              <div className="field">
-                <label>Remembered Locations</label>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  {modalProject.locations.map((loc) => (
-                    <button
-                      key={loc.id}
-                      type="button"
-                      className="location-chip"
-                      onClick={() => applyLocationToSessionModal(loc)}
-                      title={loc.root_path}
-                    >
-                      <span>{loc.label}</span>
-                      {(loc.node.kind === "ssh" || loc.node.kind === "remote_daemon") && (
-                        <span className="tag">
-                          {loc.node.kind === "ssh" ? `ssh:${loc.node.ssh_host}` : "node"}
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="seg-tabs" style={{ margin: "2px 0" }}>
-              <button
-                type="button"
-                className={`seg-tab ${sessionMode === "local" ? "active" : ""}`}
-                onClick={() => setSessionMode("local")}
-              >
-                Local
-              </button>
-              <button
-                type="button"
-                className={`seg-tab ${sessionMode === "ssh" ? "active" : ""}`}
-                onClick={() => {
-                  setSessionMode("ssh");
-                  setSessionPresetId("shell");
-                }}
-              >
-                SSH Host
-              </button>
-              <button
-                type="button"
-                className={`seg-tab ${sessionMode === "remote_daemon" ? "active" : ""}`}
-                onClick={() => setSessionMode("remote_daemon")}
-              >
-                Harbor Node
-              </button>
-            </div>
-
-            {sessionMode !== "ssh" && (
-              <div className="field">
-                <label>Agent / Shell</label>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  {presets.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className={`location-chip ${sessionPresetId === p.id ? "active" : ""}`}
-                      onClick={() => setSessionPresetId(p.id)}
-                    >
-                      {p.name}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {sessionMode === "ssh" && (
-              <SshTargetPicker
-                inputId="session-ssh-host"
-                value={sessionSshHost}
-                sshHosts={sshHosts}
-                onChange={setSessionSshHost}
-                onSaveHost={handleSaveSshHost}
-              />
-            )}
-
-            {sessionMode === "remote_daemon" && (
-              <div className="field">
-                <label htmlFor="session-node-endpoint">Harbor Node Endpoint</label>
-                <input
-                  id="session-node-endpoint"
-                  value={sessionEndpoint}
-                  onChange={(e) => setSessionEndpoint(e.target.value)}
-                  placeholder="http://127.0.0.1:4748"
-                  required
-                />
-              </div>
-            )}
-
-            <div className="field">
-              <label htmlFor="session-path">Directory Path</label>
-              <div className="input-with-btn">
-                <input
-                  id="session-path"
-                  value={sessionPath}
-                  onChange={(e) => setSessionPath(e.target.value)}
-                  placeholder={
-                    sessionMode === "local" ? "/home/user/ws/proj" : "/workspace/remote-proj"
-                  }
-                  autoFocus
-                  required
-                />
-                {sessionMode === "local" && canPickDirectory() && (
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => {
-                      void pickDesktopDirectory(sessionPath).then((picked) => {
-                        if (picked) setSessionPath(picked);
-                      });
-                    }}
-                  >
-                    Browse
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="field">
-              <label htmlFor="session-title">Session Title (optional)</label>
-              <input
-                id="session-title"
-                value={sessionTitle}
-                onChange={(e) => setSessionTitle(e.target.value)}
-                placeholder="Auto-derived from preset"
-              />
-            </div>
-
-            {sessionError && <div className="error-banner">{sessionError}</div>}
-
-            <div className="modal-actions">
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setShowSessionModal(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="btn-primary"
-                disabled={sessionSubmitting || !sessionPath.trim()}
-              >
-                {sessionSubmitting ? "Launching…" : "Launch Session"}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <NewSessionModal
+        open={showSessionModal}
+        project={modalProject}
+        presets={presets}
+        sshHosts={sshHosts}
+        focusedSession={focusedSession}
+        initialNode={sessionModalTarget?.node}
+        initialPath={sessionModalTarget?.path}
+        onSaveSshHost={handleSaveSshHost}
+        onLaunch={async (payload) => {
+          await spawnAndActivateSession(payload);
+        }}
+        onClose={() => setShowSessionModal(false)}
+      />
     </div>
   );
 }

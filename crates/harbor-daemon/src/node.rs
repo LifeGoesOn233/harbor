@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
@@ -40,7 +41,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::pty::{PtyManager, SpawnSessionTarget};
-use crate::routes::serve_ws;
+use crate::routes::{serve_local_raw_file, serve_ws};
 
 /// Runtime state for `harbor-daemon --mode node` (stateless worker owning only local PTY/FS/Git).
 #[derive(Clone)]
@@ -187,20 +188,10 @@ async fn node_fs_read(
 }
 
 async fn node_fs_raw(
+    headers: HeaderMap,
     Query(q): Query<NodeFsQuery>,
-) -> Result<impl IntoResponse, (StatusCode, Json<ApiError>)> {
-    let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&q.root_path));
-    let (bytes, mime) = fs_driver
-        .read_file_raw(&q.path)
-        .await
-        .map_err(|e| node_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime.to_string()),
-            (header::CACHE_CONTROL, "no-cache".to_string()),
-        ],
-        bytes,
-    ))
+) -> Result<Response, (StatusCode, Json<ApiError>)> {
+    serve_local_raw_file(std::path::Path::new(&q.root_path), &q.path, &headers).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -619,6 +610,8 @@ pub struct RemoteNodeClient {
     pub endpoint: String,
     http: reqwest::Client,
     out_tx: mpsc::Sender<TungsteniteMsg>,
+    connected: Arc<AtomicBool>,
+    last_error: Arc<StdMutex<Option<String>>>,
     control_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -632,21 +625,48 @@ impl RemoteNodeClient {
 
         let (out_tx, mut out_rx) = mpsc::channel::<TungsteniteMsg>(512);
         let ws_url = http_to_ws_url(&endpoint, "/node/ws");
+        let connected = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(StdMutex::new(None::<String>));
+        let connected_task = Arc::clone(&connected);
+        let last_error_task = Arc::clone(&last_error);
 
         let task = tokio::spawn(async move {
             loop {
-                let Ok((ws_stream, _)) = connect_async(&ws_url).await else {
-                    // Drain stale buffered input frames while offline so channel doesn't stall
-                    while out_rx.try_recv().is_ok() {}
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
+                let ws_stream = match connect_async(&ws_url).await {
+                    Ok((ws_stream, _)) => ws_stream,
+                    Err(err) => {
+                        let was_connected = connected_task.swap(false, Ordering::Relaxed);
+                        let msg = err.to_string();
+                        let changed = {
+                            let mut slot = last_error_task.lock().expect("node error lock");
+                            let diff = slot.as_deref() != Some(msg.as_str());
+                            *slot = Some(msg);
+                            diff
+                        };
+                        if was_connected || changed {
+                            let _ = events_tx.send(WsServerEvent::NodesChanged);
+                        }
+                        // Drain stale buffered input frames while offline so channel doesn't stall
+                        while out_rx.try_recv().is_ok() {}
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
                 };
+
+                connected_task.store(true, Ordering::Relaxed);
+                {
+                    let mut slot = last_error_task.lock().expect("node error lock");
+                    *slot = None;
+                }
+                let _ = events_tx.send(WsServerEvent::NodesChanged);
 
                 let (mut sink, mut stream) = ws_stream.split();
                 loop {
                     tokio::select! {
                         Some(msg) = out_rx.recv() => {
                             if sink.send(msg).await.is_err() {
+                                let mut slot = last_error_task.lock().expect("node error lock");
+                                *slot = Some("Failed to send WebSocket frame to node".to_string());
                                 break;
                             }
                         }
@@ -665,12 +685,26 @@ impl RemoteNodeClient {
                                         }
                                     }
                                 }
-                                Some(Ok(TungsteniteMsg::Close(_))) | Some(Err(_)) | None => break,
+                                Some(Ok(TungsteniteMsg::Close(frame))) => {
+                                    if let Some(cf) = frame && !cf.reason.is_empty() {
+                                        let mut slot = last_error_task.lock().expect("node error lock");
+                                        *slot = Some(cf.reason.to_string());
+                                    }
+                                    break;
+                                }
+                                Some(Err(err)) => {
+                                    let mut slot = last_error_task.lock().expect("node error lock");
+                                    *slot = Some(err.to_string());
+                                    break;
+                                }
+                                None => break,
                                 _ => {}
                             }
                         }
                     }
                 }
+                connected_task.store(false, Ordering::Relaxed);
+                let _ = events_tx.send(WsServerEvent::NodesChanged);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         });
@@ -679,8 +713,18 @@ impl RemoteNodeClient {
             endpoint,
             http,
             out_tx,
+            connected,
+            last_error,
             control_task: Mutex::new(Some(task)),
         }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().expect("node error lock").clone()
     }
 
     pub async fn shutdown(&self) {
@@ -752,28 +796,24 @@ impl RemoteNodeClient {
         &self,
         root_path: &str,
         rel_path: &str,
-    ) -> Result<(Bytes, String), String> {
-        let res = self
+        range: Option<&str>,
+    ) -> Result<reqwest::Response, String> {
+        let mut req = self
             .http
             .get(format!("{}/node/fs/raw", self.endpoint))
             .query(&[("root_path", root_path), ("path", rel_path)])
+            .timeout(Duration::from_secs(300));
+        if let Some(r) = range {
+            req = req.header(header::RANGE, r);
+        }
+        let res = req
             .send()
             .await
             .map_err(|e| format!("Node fs/raw failed: {e}"))?;
-        if !res.status().is_success() {
+        if !res.status().is_success() && res.status() != reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
             return Err(Self::decode_api_error(res).await);
         }
-        let mime = res
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed reading raw node bytes: {e}"))?;
-        Ok((bytes, mime))
+        Ok(res)
     }
 
     pub async fn paste_image(
@@ -1194,7 +1234,13 @@ impl RemoteNodeClient {
         let (frame_tx, frame_rx) = mpsc::channel::<Bytes>(512);
         tokio::spawn(async move {
             let _keep_sink = sink;
-            while let Some(Ok(msg)) = stream.next().await {
+            loop {
+                let msg = tokio::select! {
+                    // Unsubscribe must close the upstream socket even if the stopped PTY is silent.
+                    _ = frame_tx.closed() => break,
+                    msg = stream.next() => msg,
+                };
+                let Some(Ok(msg)) = msg else { break };
                 if let TungsteniteMsg::Binary(bin) = msg
                     && frame_tx.send(bin).await.is_err()
                 {
@@ -1289,6 +1335,18 @@ impl NodeManager {
             .collect()
     }
 
+    pub fn node_statuses(&self) -> Vec<(String, bool, Option<String>)> {
+        let mut statuses: Vec<_> = self
+            .clients
+            .lock()
+            .expect("node clients lock")
+            .iter()
+            .map(|(endpoint, client)| (endpoint.clone(), client.is_connected(), client.last_error()))
+            .collect();
+        statuses.sort_by(|a, b| a.0.cmp(&b.0));
+        statuses
+    }
+
     pub async fn shutdown_all(&self) {
         let all_clients: Vec<Arc<RemoteNodeClient>> = {
             let mut map = self.clients.lock().expect("node clients lock");
@@ -1319,6 +1377,23 @@ mod tests {
             http_to_ws_url("http://127.0.0.1:4748", "/node/ws"),
             "ws://127.0.0.1:4748/node/ws"
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_pty_subscription_disconnects_a_silent_node_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(TungsteniteMsg::Text(_)))));
+            assert!(!matches!(ws.next().await, Some(Ok(msg)) if !msg.is_close()));
+        });
+        let (tx, _) = broadcast::channel(8);
+        let client = RemoteNodeClient::new(endpoint, tx);
+        drop(client.subscribe_pty_stream(Uuid::new_v4()).await.unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(3), peer)
+            .await.expect("upstream still connected after unsubscribe").unwrap();
     }
 
     #[tokio::test]

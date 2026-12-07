@@ -661,6 +661,62 @@ impl SshManager {
         }
     }
 
+    /// Lists every active SSH local port-forward tunnel across all projects, pruning exited ones.
+    pub async fn list_all_active_forwards(&self) -> Vec<PortForwardStatus> {
+        let mut map = self.forwards.lock().await;
+        let mut dead_keys = Vec::new();
+        let mut statuses = Vec::new();
+
+        for (key, entry) in map.iter_mut() {
+            match entry.child.try_wait() {
+                Ok(None) => {
+                    statuses.push(PortForwardStatus {
+                        project_id: entry.project_id.clone(),
+                        session_id: None,
+                        target_key: key.0.clone(),
+                        name: entry.spec.name.clone(),
+                        local_port: entry.spec.local_port,
+                        remote_port: entry.spec.remote_port,
+                        active: true,
+                        error: None,
+                    });
+                }
+                Ok(Some(_)) | Err(_) => {
+                    dead_keys.push(key.clone());
+                }
+            }
+        }
+        for key in dead_keys {
+            map.remove(&key);
+        }
+        statuses.sort_by(|a, b| a.local_port.cmp(&b.local_port).then(a.name.cmp(&b.name)));
+        statuses
+    }
+
+    /// Returns unique SSH hosts currently holding a pooled SFTP connection or active forward tunnel.
+    pub async fn active_ssh_hosts(&self) -> Vec<String> {
+        let mut hosts = std::collections::BTreeSet::new();
+        {
+            let pool = self.sftp_pool.lock().await;
+            for (ssh_host, _) in pool.keys() {
+                if !ssh_host.is_empty() {
+                    hosts.insert(ssh_host.clone());
+                }
+            }
+        }
+        {
+            let map = self.forwards.lock().await;
+            for (target_key, _) in map.keys() {
+                if let Some((ssh_host, _)) = target_key.split_once(':')
+                    && !ssh_host.is_empty()
+                {
+                    hosts.insert(ssh_host.to_string());
+                }
+            }
+        }
+        hosts.into_iter().collect()
+    }
+
     /// Terminates all active SSH port-forward tunnels and clears cached SFTP drivers on daemon shutdown.
     pub async fn shutdown_all(&self) {
         let entries: Vec<PortForwardEntry> = {

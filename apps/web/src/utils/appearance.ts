@@ -6,6 +6,7 @@ export type TerminalRendererMode = "auto" | "dom" | "webgl";
 export type TerminalCursorStyle = "bar" | "block" | "underline";
 
 export interface AppearanceSettings {
+  schemaVersion?: number;
   terminalFontFamily: string;
   terminalFontSize: number;
   terminalLineHeight: number;
@@ -23,14 +24,16 @@ export interface AppearanceSettings {
 }
 
 const STORAGE_KEY = "harbor:appearance:v1";
+export const APPEARANCE_SCHEMA_VERSION = 2;
 
 export const DEFAULT_TERMINAL_FONT_STACK =
   '"Maple Mono NF CN", "JetBrainsMono Nerd Font", "JetBrains Mono", "MesloLGS NF", "Symbols Nerd Font Mono", "Noto Sans Mono", "Noto Sans CJK SC", Menlo, Monaco, Consolas, monospace';
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
+  schemaVersion: APPEARANCE_SCHEMA_VERSION,
   terminalFontFamily: DEFAULT_TERMINAL_FONT_STACK,
   terminalFontSize: 14,
-  terminalLineHeight: 1.3,
+  terminalLineHeight: 1.0,
   terminalLetterSpacing: 0,
   terminalPadding: 8,
   terminalLigatures: false,
@@ -79,14 +82,20 @@ export function normalizeAppearance(
       ? raw.terminalFontFamily.trim()
       : DEFAULT_APPEARANCE.terminalFontFamily;
 
+  const rawLineHeight =
+    (raw.schemaVersion ?? 1) < APPEARANCE_SCHEMA_VERSION && raw.terminalLineHeight === 1.3
+      ? 1.0
+      : raw.terminalLineHeight;
+
   return {
+    schemaVersion: APPEARANCE_SCHEMA_VERSION,
     terminalFontFamily: font,
     terminalFontSize: Math.round(
       clampNumber(raw.terminalFontSize, 11, 22, DEFAULT_APPEARANCE.terminalFontSize),
     ),
     terminalLineHeight:
       Math.round(
-        clampNumber(raw.terminalLineHeight, 1.15, 1.6, DEFAULT_APPEARANCE.terminalLineHeight) * 20,
+        clampNumber(rawLineHeight, 1.0, 1.5, DEFAULT_APPEARANCE.terminalLineHeight) * 20,
       ) / 20,
     terminalLetterSpacing:
       Math.round(

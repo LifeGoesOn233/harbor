@@ -26,6 +26,7 @@ import type {
   Project,
   ProjectGitStatusResponse,
   RegisterProjectRequest,
+  RuntimeStatusResponse,
   SaveSshHostRequest,
   SessionSummary,
   SshHostEntry,
@@ -167,7 +168,21 @@ export function onDesktopNotificationClick(
   return () => {};
 }
 
-function resolveDaemonBase(): string {
+export interface DaemonProfile {
+  id: string;
+  name: string;
+  url: string;
+}
+
+const DAEMON_PROFILES_KEY = "harbor.daemonProfiles.v1";
+const ACTIVE_DAEMON_ID_KEY = "harbor.activeDaemonProfileId.v1";
+const DEFAULT_DAEMON_ID = "default";
+
+export function getDesktopDaemonUrl(): string | undefined {
+  return getDesktopBridge()?.daemonUrl;
+}
+
+function resolveDefaultDaemonBase(): string {
   const envUrl = import.meta.env.VITE_HARBOR_DAEMON_URL as string | undefined;
   if (envUrl && envUrl.trim().length > 0) {
     return envUrl.replace(/\/$/, "");
@@ -180,8 +195,154 @@ function resolveDaemonBase(): string {
   return "";
 }
 
+export function normalizeDaemonUrl(rawUrl: string): string {
+  const value = rawUrl.trim();
+  const absolute = /^https?:\/\//i.test(value) ? value : `http://${value}`;
+  try {
+    const authority = absolute.slice(absolute.indexOf("://") + 3).split("/")[0];
+    if (!authority || /[\s\\?#]/.test(value) || /@|:$/.test(authority)) throw new Error();
+    const url = new URL(absolute);
+    return url.href.replace(/\/+$/, "");
+  } catch {
+    throw new Error("Enter a valid HTTP or HTTPS daemon URL without credentials, query, or fragment");
+  }
+}
+
+function loadCustomDaemonProfiles(): DaemonProfile[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(DAEMON_PROFILES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is DaemonProfile =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof (item as DaemonProfile).id === "string" &&
+          typeof (item as DaemonProfile).name === "string" &&
+          typeof (item as DaemonProfile).url === "string" &&
+          (item as DaemonProfile).id !== DEFAULT_DAEMON_ID,
+      )
+      .flatMap((item) => {
+        try {
+          return [{ id: item.id, name: item.name.trim() || item.url, url: normalizeDaemonUrl(item.url) }];
+        } catch {
+          return [];
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomDaemonProfiles(profiles: DaemonProfile[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    const filtered = profiles.filter((p) => p.id !== DEFAULT_DAEMON_ID);
+    window.localStorage.setItem(DAEMON_PROFILES_KEY, JSON.stringify(filtered));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getDefaultDaemonProfile(): DaemonProfile {
+  return {
+    id: DEFAULT_DAEMON_ID,
+    name: "Default Hub",
+    url: resolveDefaultDaemonBase(),
+  };
+}
+
+export function listDaemonProfiles(): DaemonProfile[] {
+  return [getDefaultDaemonProfile(), ...loadCustomDaemonProfiles()];
+}
+
+function restoreDaemonProfile(): DaemonProfile {
+  const profiles = listDaemonProfiles();
+  if (typeof window === "undefined") return profiles[0];
+  try {
+    const activeId = window.sessionStorage.getItem(ACTIVE_DAEMON_ID_KEY) ??
+      window.localStorage.getItem(ACTIVE_DAEMON_ID_KEY);
+    const profile = profiles.find((p) => p.id === activeId) ?? profiles[0];
+    window.sessionStorage.setItem(ACTIVE_DAEMON_ID_KEY, profile.id);
+    return profile;
+  } catch {
+    return profiles[0];
+  }
+}
+
+// HTTP, WebSocket, and the UI use the same snapshot until this tab selects a hub.
+let activeDaemonProfile: DaemonProfile | undefined;
+
+export function getActiveDaemonProfile(): DaemonProfile {
+  return activeDaemonProfile ??= restoreDaemonProfile();
+}
+
+export function getActiveDaemonBase(): string {
+  return getActiveDaemonProfile().url;
+}
+
+export function addDaemonProfile(name: string, url: string): DaemonProfile {
+  const normalizedUrl = normalizeDaemonUrl(url);
+  const existing = loadCustomDaemonProfiles();
+  const label = name.trim() || normalizedUrl.replace(/^https?:\/\//, "");
+  const profile: DaemonProfile = {
+    id: `daemon-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: label,
+    url: normalizedUrl,
+  };
+  saveCustomDaemonProfiles([...existing, profile]);
+  return profile;
+}
+
+export function removeDaemonProfile(id: string): void {
+  if (id === DEFAULT_DAEMON_ID) return;
+  const wasActive = getActiveDaemonProfile().id === id;
+  const remaining = loadCustomDaemonProfiles().filter((p) => p.id !== id);
+  saveCustomDaemonProfiles(remaining);
+  if (wasActive) setActiveDaemonProfile(DEFAULT_DAEMON_ID);
+}
+
+export function setActiveDaemonProfile(id: string): DaemonProfile {
+  const profiles = listDaemonProfiles();
+  const target = profiles.find((p) => p.id === id) ?? profiles[0];
+  const previous = getActiveDaemonProfile();
+  activeDaemonProfile = target;
+  if (typeof window !== "undefined") {
+    try {
+      window.sessionStorage.setItem(ACTIVE_DAEMON_ID_KEY, target.id);
+      // Remember the last choice for new tabs/desktop launches, never for live routing.
+      window.localStorage.setItem(ACTIVE_DAEMON_ID_KEY, target.id);
+    } catch {
+      // ignore
+    }
+  }
+  harborWs.reconnect(previous.id !== target.id || previous.url !== target.url);
+  return target;
+}
+
+export async function probeDaemonHealth(rawUrl: string, timeoutMs = 2500): Promise<HealthResponse> {
+  const base = rawUrl.trim() ? normalizeDaemonUrl(rawUrl) : resolveDefaultDaemonBase();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${base}/api/health`, {
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return (await res.json()) as HealthResponse;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 function resolveWsUrl(): string {
-  const base = resolveDaemonBase();
+  const base = getActiveDaemonBase();
   if (base) {
     return base.replace(/^http/, "ws") + "/ws";
   }
@@ -189,14 +350,13 @@ function resolveWsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
-const DAEMON_BASE = resolveDaemonBase();
-
 const FRAME_PTY_OUTPUT = 0x01;
 const FRAME_PTY_INPUT = 0x02;
 const FRAME_PTY_RESIZE = 0x03;
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${DAEMON_BASE}${path}`, {
+  const base = getActiveDaemonBase();
+  const res = await fetch(`${base}${path}`, {
     headers: { "Content-Type": "application/json", ...init?.headers },
     ...init,
   });
@@ -261,11 +421,19 @@ class HarborWsManager {
       return;
     }
     const wsUrl = resolveWsUrl();
-    const ws = new WebSocket(wsUrl);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      // Browser policy (e.g. mixed content) may block a well-formed endpoint.
+      // Keep this hub selected and offline rather than leaving the UI on the old hub.
+      return;
+    }
     ws.binaryType = "arraybuffer";
     this.socket = ws;
 
     ws.onopen = () => {
+      if (this.socket !== ws) return;
       this.connected = true;
       for (const cb of this.statusListeners) cb(true);
       // Re-subscribe all mounted terminals after reconnect (flush latest dimensions first)
@@ -279,6 +447,7 @@ class HarborWsManager {
     };
 
     ws.onmessage = (ev) => {
+      if (this.socket !== ws) return;
       if (typeof ev.data === "string") {
         try {
           const parsed = JSON.parse(ev.data) as WsServerEvent;
@@ -306,12 +475,37 @@ class HarborWsManager {
     ws.onerror = () => ws.close();
 
     ws.onclose = () => {
+      if (this.socket !== ws) return;
       this.connected = false;
       this.socket = null;
       for (const cb of this.statusListeners) cb(false);
       if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = window.setTimeout(() => this.ensureConnected(), 1800);
     };
+  }
+
+  reconnect(switchingHub = false) {
+    if (switchingHub) {
+      // Only a reconnect to the same hub may replay terminal subscriptions.
+      this.ptyListeners.clear();
+      this.lastPtySize.clear();
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.socket) {
+      const prev = this.socket;
+      this.socket = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onerror = null;
+      prev.onclose = null;
+      prev.close();
+    }
+    this.connected = false;
+    for (const cb of this.statusListeners) cb(false);
+    this.ensureConnected();
   }
 
   private sendControl(evt: WsClientEvent) {
@@ -395,9 +589,13 @@ class HarborWsManager {
 export const harborWs = new HarborWsManager();
 
 export const harborApi = {
-  baseUrl: DAEMON_BASE,
+  get baseUrl() {
+    return getActiveDaemonBase();
+  },
 
   health: () => requestJson<HealthResponse>("/api/health"),
+
+  runtimeStatus: () => requestJson<RuntimeStatusResponse>("/api/runtime/status"),
 
   listFonts: () => requestJson<string[]>("/api/fonts"),
 
@@ -523,12 +721,12 @@ export const harborApi = {
 
   sessionRawFileUrl: (sessionId: string, relPath: string) => {
     const params = new URLSearchParams({ path: relPath });
-    return `${DAEMON_BASE}/api/sessions/${encodeURIComponent(sessionId)}/fs/raw?${params.toString()}`;
+    return `${getActiveDaemonBase()}/api/sessions/${encodeURIComponent(sessionId)}/fs/raw?${params.toString()}`;
   },
 
   pasteSessionImage: async (sessionId: string, blob: Blob): Promise<FsPasteImageResponse> => {
     const res = await fetch(
-      `${DAEMON_BASE}/api/sessions/${encodeURIComponent(sessionId)}/fs/paste-image`,
+      `${getActiveDaemonBase()}/api/sessions/${encodeURIComponent(sessionId)}/fs/paste-image`,
       {
         method: "POST",
         headers: { "Content-Type": blob.type || "image/png" },

@@ -12,8 +12,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { NodeRef, Project, SessionState, SessionSummary } from "../generated";
+import { AgentPresetIcon } from "./icons/AgentPresetIcon";
 import { SessionStateGlyph, SessionStatePill } from "./SessionStateBadge";
 
 type SidebarViewMode = "projects" | "states" | "archived";
@@ -36,7 +37,7 @@ const STATE_GROUPS: readonly StateGroupDef[] = [
     id: "working",
     label: "Working",
     states: ["working"],
-    dotClass: "dot-ok",
+    dotClass: "dot-working",
   },
   {
     id: "done",
@@ -96,7 +97,7 @@ function sessionLocationMeta(s: SessionSummary): { badge: string | null; label: 
   return { badge: null, label: shortPath(s.root_path) };
 }
 
-export function LeftSidebar({
+export const LeftSidebar = memo(function LeftSidebar({
   projects,
   sessions,
   activeProjectId,
@@ -412,8 +413,11 @@ export function LeftSidebar({
             </button>
           </span>
         </div>
-        <div className="sidebar-session-meta">
-          {projName ? `${projName} · ${locMeta.label}` : locMeta.label}
+        <div className="sidebar-session-meta" style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <AgentPresetIcon presetId={s.preset_id} size={11} />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {projName ? `${projName} · ${locMeta.label}` : locMeta.label}
+          </span>
         </div>
       </div>
     );
@@ -775,10 +779,10 @@ export function LeftSidebar({
                           )}
                           {workingCount > 0 && (
                             <span
-                              className="state-chip state-chip-ok"
+                              className="state-chip state-chip-working"
                               title={`${workingCount} running`}
                             >
-                              <span className="dot dot-ok" />
+                              <span className="dot dot-working" />
                               {workingCount}
                             </span>
                           )}
@@ -1011,4 +1015,4 @@ export function LeftSidebar({
       )}
     </aside>
   );
-}
+});

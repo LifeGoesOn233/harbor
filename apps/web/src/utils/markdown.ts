@@ -1,17 +1,7 @@
 import DOMPurify from "dompurify";
 import hljs from "highlight.js";
 import { Marked, type Tokens } from "marked";
-
-const MARKDOWN_EXT_RE = /\.(?:md|mdx|markdown)$/i;
-const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
-
-export function isMarkdownPath(relPath: string): boolean {
-  return MARKDOWN_EXT_RE.test(relPath.trim());
-}
-
-export function isImagePath(relPath: string): boolean {
-  return IMAGE_EXT_RE.test(relPath.trim());
-}
+export { isImagePath, isMarkdownPath } from "./fileTypes";
 
 function escapeHtml(text: string): string {
   return text

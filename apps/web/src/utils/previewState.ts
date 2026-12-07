@@ -14,6 +14,7 @@ export interface PreviewViewMeta {
   diffMode?: "unified" | "split";
   jsonView?: "tree" | "source";
   svgView?: "rendered" | "source";
+  csvView?: "table" | "source";
 }
 
 export type PreviewDescriptor =
@@ -207,6 +208,8 @@ function normalizeViewMeta(value: unknown): PreviewViewMeta {
     v.jsonView === "tree" || v.jsonView === "source" ? v.jsonView : undefined;
   const svgView =
     v.svgView === "rendered" || v.svgView === "source" ? v.svgView : undefined;
+  const csvView =
+    v.csvView === "table" || v.csvView === "source" ? v.csvView : undefined;
   return {
     scrollTop,
     visibleLines,
@@ -216,14 +219,15 @@ function normalizeViewMeta(value: unknown): PreviewViewMeta {
     ...(diffMode ? { diffMode } : {}),
     ...(jsonView ? { jsonView } : {}),
     ...(svgView ? { svgView } : {}),
+    ...(csvView ? { csvView } : {}),
   };
 }
 
 /** Loads persisted per-session preview metadata from localStorage; targets hydrate on demand. */
-export function loadPersistedPreviews(): Record<string, SessionPreviewState> {
+export function loadPersistedPreviews(scope = ""): Record<string, SessionPreviewState> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(STORAGE_KEY + scope);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
@@ -297,6 +301,7 @@ export function loadPersistedPreviews(): Record<string, SessionPreviewState> {
 export function savePersistedPreviews(
   map: Record<string, SessionPreviewState>,
   scrollMap: Record<string, number>,
+  scope = "",
 ): void {
   if (typeof window === "undefined") return;
   try {
@@ -341,7 +346,7 @@ export function savePersistedPreviews(
       entries.length > MAX_PERSISTED_SESSIONS
         ? entries.slice(entries.length - MAX_PERSISTED_SESSIONS)
         : entries;
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(capped)));
+    window.localStorage.setItem(STORAGE_KEY + scope, JSON.stringify(Object.fromEntries(capped)));
   } catch {
     // ignore quota or privacy-mode storage errors
   }

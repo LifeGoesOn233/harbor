@@ -1,4 +1,3 @@
-import hljs from "highlight.js";
 import {
   Check,
   Copy,
@@ -12,9 +11,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { canOpenLocalPath, harborApi, openDesktopPath } from "../api/client";
+import { harborApi } from "../api/client";
+import { canOpenOwnedPath, openOwnedPath } from "../api/desktopPaths";
 import type {
   FsReadResponse,
   GitDiffResponse,
@@ -22,27 +22,40 @@ import type {
   GitStructuredDiffResponse,
   SessionSummary,
 } from "../generated";
-import { isImagePath, isMarkdownPath, renderMarkdownToSafeHtml } from "../utils/markdown";
+import { languageFenceName } from "../utils/cmLanguages";
+import {
+  isAudioPath,
+  isCsvPath,
+  isImagePath,
+  isJsonPath,
+  isMarkdownPath,
+  isPdfPath,
+  isSvgPath,
+  isVideoPath,
+} from "../utils/fileTypes";
+import { renderMarkdownToSafeHtml } from "../utils/markdown";
 import {
   DEFAULT_PREVIEW_VISIBLE_LINES,
   type PreviewAnnotation,
   type PreviewViewMeta,
 } from "../utils/previewState";
 import { resolveMarkdownHref } from "../utils/terminalLinks";
-import { CodeMirrorDiffView } from "./CodeMirrorDiffView";
-import { CodeMirrorEditor } from "./CodeMirrorEditor";
+import { CodeMirrorDiffView, type DiffSelectionContext } from "./CodeMirrorDiffView";
 import { JsonTreeView } from "./JsonTreeView";
+import {
+  CodeMirrorDocumentView,
+  type CodeMirrorSelectionContext,
+} from "./preview/CodeMirrorDocumentView";
+import { CsvTableView } from "./preview/CsvTableView";
+import { MediaPreview, type MediaPreviewKind } from "./preview/MediaPreview";
+import {
+  SendToSessionMenu,
+  type SendToSessionContextMenuState,
+} from "./preview/SendToSessionMenu";
 
 export type PreviewTarget =
   | { kind: "file"; data: FsReadResponse }
   | { kind: "diff"; data: GitDiffResponse; structured?: GitStructuredDiffResponse | null };
-
-export interface PreviewTabItem {
-  key: string;
-  label: string;
-  kind: "file" | "diff";
-  title?: string;
-}
 
 interface PreviewStageProps {
   target: PreviewTarget | null;
@@ -50,14 +63,12 @@ interface PreviewStageProps {
   error: string | null;
   hasActiveSession: boolean;
   session?: SessionSummary | null;
+  targetSessions?: SessionSummary[];
+  defaultTargetSessionId?: string | null;
   viewKey: string | null;
   viewMeta: PreviewViewMeta;
   initialScrollTop: number;
   scrollToLineReq?: { line: number; seq: number } | null;
-  tabs?: PreviewTabItem[];
-  activeTabKey?: string | null;
-  onSelectTab?: (tabKey: string) => void;
-  onCloseTab?: (tabKey: string) => void;
   onFileSaved?: (relPath: string, nextContent: string, newSize: number) => void;
   annotations?: PreviewAnnotation[];
   onAddAnnotation?: (annotation: PreviewAnnotation) => void;
@@ -67,6 +78,7 @@ interface PreviewStageProps {
   onScrollChange: (scrollTop: number) => void;
   onToggleDiffStaged: (staged: boolean) => void;
   onSendToTui: (text: string) => void;
+  onSendToSession?: (sessionId: string, text: string) => void;
   onOpenFileLink?: (
     relPath: string,
     opts?: { startLine?: number; endLine?: number },
@@ -75,60 +87,10 @@ interface PreviewStageProps {
   embeddedHeader?: boolean;
   headerActionsHost?: HTMLDivElement | null;
   onPinTab?: () => void;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
 const PREVIEW_LINE_STEP = DEFAULT_PREVIEW_VISIBLE_LINES;
-
-const EXT_LANG_MAP: Record<string, string> = {
-  rs: "rust",
-  ts: "typescript",
-  tsx: "typescript",
-  js: "javascript",
-  jsx: "javascript",
-  py: "python",
-  go: "go",
-  json: "json",
-  toml: "ini",
-  yaml: "yaml",
-  yml: "yaml",
-  md: "markdown",
-  sh: "bash",
-  bash: "bash",
-  zsh: "bash",
-  css: "css",
-  html: "xml",
-  sql: "sql",
-  c: "c",
-  cpp: "cpp",
-  h: "c",
-};
-
-function highlightLines(content: string, relPath: string): string[] {
-  const ext = relPath.split(".").pop()?.toLowerCase() ?? "";
-  const lang = EXT_LANG_MAP[ext];
-  const rawLines = content.split("\n");
-  // Skip highlighting very large files to keep UI instant
-  if (content.length > 160_000) {
-    return rawLines.map((l) => escapeHtml(l));
-  }
-  try {
-    const html =
-      lang && hljs.getLanguage(lang)
-        ? hljs.highlight(content, { language: lang, ignoreIllegals: true }).value
-        : hljs.highlightAuto(content).value;
-    return html.split("\n");
-  } catch {
-    return rawLines.map((l) => escapeHtml(l));
-  }
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-}
 
 interface ParsedDiffRow {
   type: "meta" | "hunk" | "add" | "del" | "ctx";
@@ -214,28 +176,18 @@ function buildSplitDiffEntries(rows: ParsedDiffRow[]): SplitDiffEntry[] {
   return out;
 }
 
-function isJsonPath(relPath: string): boolean {
-  return relPath.toLowerCase().endsWith(".json");
-}
-
-function isSvgPath(relPath: string): boolean {
-  return relPath.toLowerCase().endsWith(".svg");
-}
-
-export function PreviewStage({
+export const PreviewStage = memo(function PreviewStage({
   target,
   loading,
   error,
   hasActiveSession,
   session,
+  targetSessions,
+  defaultTargetSessionId,
   viewKey,
   viewMeta,
   initialScrollTop,
   scrollToLineReq,
-  tabs,
-  activeTabKey,
-  onSelectTab,
-  onCloseTab,
   onFileSaved,
   annotations: propAnnotations,
   onAddAnnotation,
@@ -245,18 +197,17 @@ export function PreviewStage({
   onScrollChange,
   onToggleDiffStaged,
   onSendToTui,
+  onSendToSession,
   onOpenFileLink,
-  hideTabBar = false,
   embeddedHeader = false,
   headerActionsHost = null,
   onPinTab,
-  onClose,
 }: PreviewStageProps) {
   const [copied, setCopied] = useState(false);
   const [sent, setSent] = useState(false);
   const [reviewSent, setReviewSent] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
-  const [standaloneImgErr, setStandaloneImgErr] = useState(false);
+  const [mediaLoadErr, setMediaLoadErr] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draftContent, setDraftContent] = useState("");
   const [saving, setSaving] = useState(false);
@@ -265,7 +216,11 @@ export function PreviewStage({
   const [lineChangesRev, setLineChangesRev] = useState(0);
   const [annotatingRef, setAnnotatingRef] = useState<string | null>(null);
   const [annotationDraft, setAnnotationDraft] = useState("");
-  const [localAnnotationsMap, setLocalAnnotationsMap] = useState<Record<string, PreviewAnnotation[]>>({});
+  const [localAnnotationsMap, setLocalAnnotationsMap] = useState<
+    Record<string, PreviewAnnotation[]>
+  >({});
+  const [contextMenu, setContextMenu] = useState<SendToSessionContextMenuState | null>(null);
+
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const restoringScrollRef = useRef(false);
   const lastScrolledSeqRef = useRef(0);
@@ -278,20 +233,30 @@ export function PreviewStage({
   const fileRelPath = target?.kind === "file" ? target.data.rel_path : "";
   const fileIsBinary = target?.kind === "file" ? target.data.is_binary : true;
   const fileTruncated = target?.kind === "file" ? target.data.truncated : false;
+  const fileSize = target?.kind === "file" ? target.data.size : 0;
   const structuredDiff = target?.kind === "diff" ? (target.structured ?? null) : null;
   const diffText = target?.kind === "diff" ? target.data.diff : "";
 
-  const isMarkdown = Boolean(target?.kind === "file" && !fileIsBinary && isMarkdownPath(fileRelPath));
+  const isMarkdown = Boolean(
+    target?.kind === "file" && !fileIsBinary && isMarkdownPath(fileRelPath),
+  );
   const isSvg = Boolean(target?.kind === "file" && !fileIsBinary && isSvgPath(fileRelPath));
   const isJson = Boolean(target?.kind === "file" && !fileIsBinary && isJsonPath(fileRelPath));
-  const isImageFile = Boolean(
-    target?.kind === "file" &&
-      isImagePath(fileRelPath) &&
-      session &&
-      session.node.kind !== "ssh",
+  const isCsv = Boolean(
+    target?.kind === "file" && !fileIsBinary && !fileTruncated && isCsvPath(fileRelPath),
   );
-  const standaloneImageUrl =
-    isImageFile && session ? harborApi.sessionRawFileUrl(session.id, fileRelPath) : null;
+
+  const canStreamRaw = Boolean(target?.kind === "file" && session && session.node.kind !== "ssh");
+  const isPdf = Boolean(canStreamRaw && isPdfPath(fileRelPath));
+  const isVideo = Boolean(canStreamRaw && isVideoPath(fileRelPath));
+  const isAudio = Boolean(canStreamRaw && isAudioPath(fileRelPath));
+  const isImage = Boolean(canStreamRaw && isImagePath(fileRelPath));
+
+  const rawFileUrl =
+    canStreamRaw && session && (isImage || isPdf || isVideo || isAudio)
+      ? harborApi.sessionRawFileUrl(session.id, fileRelPath)
+      : null;
+
   const markdownMode: "rendered" | "source" = isMarkdown
     ? (viewMeta.markdownView ?? "rendered")
     : "source";
@@ -299,22 +264,36 @@ export function PreviewStage({
     ? (viewMeta.jsonView ?? (fileTruncated ? "source" : "tree"))
     : "source";
   const svgMode: "rendered" | "source" = isSvg
-    ? (viewMeta.svgView ?? (standaloneImageUrl && !standaloneImgErr ? "rendered" : "source"))
+    ? (viewMeta.svgView ?? (rawFileUrl && !mediaLoadErr ? "rendered" : "source"))
     : "rendered";
+  const csvMode: "table" | "source" = isCsv ? (viewMeta.csvView ?? "table") : "source";
   const diffMode: "unified" | "split" = viewMeta.diffMode ?? "unified";
+
   const canEditFile = Boolean(
     target?.kind === "file" &&
       !fileIsBinary &&
       !fileTruncated &&
+      !isPdf &&
+      !isVideo &&
+      !isAudio &&
       session &&
       session.node.kind !== "ssh",
   );
 
+  const liveSessionsList = useMemo(() => {
+    if (targetSessions) return targetSessions;
+    if (session && session.state !== "stopped" && session.state !== "exited") {
+      return [session];
+    }
+    return [];
+  }, [targetSessions, session]);
+
   useEffect(() => {
-    setStandaloneImgErr(false);
+    setMediaLoadErr(false);
     setEditing(false);
     setSaveError(null);
-  }, [viewKey, standaloneImageUrl]);
+    setContextMenu(null);
+  }, [viewKey, rawFileUrl]);
 
   useEffect(() => {
     if (
@@ -341,14 +320,6 @@ export function PreviewStage({
     };
   }, [target?.kind, fileIsBinary, fileRelPath, session?.id, session?.node.kind, lineChangesRev]);
 
-  const gitLineSets = useMemo(() => {
-    return {
-      added: new Set(lineChanges?.added ?? []),
-      modified: new Set(lineChanges?.modified ?? []),
-      deletedAfter: new Set(lineChanges?.deleted_after ?? []),
-    };
-  }, [lineChanges]);
-
   useEffect(() => {
     if (!lightbox) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -360,11 +331,6 @@ export function PreviewStage({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [lightbox]);
-
-  const highlightedFileLines = useMemo(() => {
-    if (fileIsBinary || !fileRelPath) return [];
-    return highlightLines(fileContent, fileRelPath);
-  }, [fileContent, fileRelPath, fileIsBinary]);
 
   const renderedMarkdownHtml = useMemo(() => {
     if (!isMarkdown || markdownMode !== "rendered") return "";
@@ -410,41 +376,7 @@ export function PreviewStage({
       window.cancelAnimationFrame(rafId);
       restoringScrollRef.current = false;
     };
-  }, [viewKey, target?.kind, loading, markdownMode, jsonMode, svgMode, diffMode, editing]);
-
-  useEffect(() => {
-    if (!scrollToLineReq || scrollToLineReq.seq === lastScrolledSeqRef.current) return;
-    if (
-      loading ||
-      !viewerRef.current ||
-      editing ||
-      (isMarkdown && markdownMode !== "source") ||
-      (isJson && jsonMode !== "source") ||
-      (isSvg && svgMode !== "source") ||
-      target?.kind !== "file"
-    ) {
-      return;
-    }
-    const lineEl = viewerRef.current.querySelector<HTMLElement>(
-      `.code-line[data-line="${scrollToLineReq.line}"]`,
-    );
-    if (lineEl) {
-      lastScrolledSeqRef.current = scrollToLineReq.seq;
-      lineEl.scrollIntoView({ block: "center" });
-    }
-  }, [
-    scrollToLineReq,
-    loading,
-    editing,
-    isMarkdown,
-    markdownMode,
-    isJson,
-    jsonMode,
-    isSvg,
-    svgMode,
-    target?.kind,
-    viewKey,
-  ]);
+  }, [viewKey, target?.kind, loading, markdownMode, jsonMode, svgMode, csvMode, diffMode]);
 
   const handleSaveFile = useCallback(async () => {
     if (!session || target?.kind !== "file" || saving) return;
@@ -464,7 +396,7 @@ export function PreviewStage({
     } finally {
       setSaving(false);
     }
-  }, [session, target, saving, draftContent, onFileSaved]);
+  }, [session, target, saving, draftContent, onPinTab, onFileSaved]);
 
   const handleViewerScroll = () => {
     if (restoringScrollRef.current || !viewerRef.current) return;
@@ -500,8 +432,8 @@ export function PreviewStage({
         startLine: resolved.startLine,
         endLine: resolved.endLine,
       });
-    } else if (canOpenLocalPath()) {
-      void openDesktopPath(resolved.absPath);
+    } else {
+      openOwnedPath(session.node.kind, resolved.absPath);
     }
   };
 
@@ -536,7 +468,9 @@ export function PreviewStage({
     if (target.data.commit) {
       return `${target.data.repo_rel_path}@${target.data.commit.slice(0, 7)}`;
     }
-    return target.data.file_path ? `@${repoPrefix}${target.data.file_path}` : `@${target.data.repo_rel_path}`;
+    return target.data.file_path
+      ? `@${repoPrefix}${target.data.file_path}`
+      : `@${target.data.repo_rel_path}`;
   }, [target, selStart, selEnd]);
 
   const handleCopyRef = async () => {
@@ -557,18 +491,18 @@ export function PreviewStage({
     window.setTimeout(() => setSent(false), 1200);
   };
 
-  const handleLineClick = (lineNum: number, shiftKey: boolean) => {
-    if (shiftKey && selStart !== null) {
-      onUpdateViewMeta({ selEnd: lineNum });
-    } else if (selStart === lineNum && selEnd === null) {
-      onUpdateViewMeta({ selStart: null, selEnd: null });
-    } else {
-      onUpdateViewMeta({ selStart: lineNum, selEnd: null });
-    }
-  };
-
-  const rangeMin = selStart !== null ? Math.min(selStart, selEnd ?? selStart) : null;
-  const rangeMax = selStart !== null ? Math.max(selStart, selEnd ?? selStart) : null;
+  const handleLineClick = useCallback(
+    (lineNum: number, shiftKey: boolean) => {
+      if (shiftKey && selStart !== null) {
+        onUpdateViewMeta({ selEnd: lineNum });
+      } else if (selStart === lineNum && selEnd === null) {
+        onUpdateViewMeta({ selStart: null, selEnd: null });
+      } else {
+        onUpdateViewMeta({ selStart: lineNum, selEnd: null });
+      }
+    },
+    [selStart, selEnd, onUpdateViewMeta],
+  );
 
   const pushAnnotation = (nextRef: string, rawComment: string) => {
     const comment = rawComment.trim();
@@ -614,8 +548,67 @@ export function PreviewStage({
     window.setTimeout(() => setReviewSent(false), 1400);
   };
 
-  const visibleFileLines = highlightedFileLines.slice(0, visibleLines);
-  const hasMoreFileLines = highlightedFileLines.length > visibleLines;
+  const handleDocumentContextMenu = useCallback(
+    (ctx: CodeMirrorSelectionContext) => {
+      if (!fileRelPath) return;
+      const lineRef =
+        ctx.startLine === ctx.endLine
+          ? `@${fileRelPath}#L${ctx.startLine}`
+          : `@${fileRelPath}#L${ctx.startLine}-L${ctx.endLine}`;
+      setContextMenu({
+        x: ctx.x,
+        y: ctx.y,
+        refString: lineRef,
+        selectedText: ctx.selectedText,
+        langHint: languageFenceName(fileRelPath),
+      });
+    },
+    [fileRelPath],
+  );
+
+  const handleDiffContextMenu = useCallback((ctx: DiffSelectionContext) => {
+    const lineRef =
+      ctx.startLine === null
+        ? `@${ctx.workspacePath}`
+        : ctx.endLine === null || ctx.startLine === ctx.endLine
+          ? `@${ctx.workspacePath}#L${ctx.startLine}`
+          : `@${ctx.workspacePath}#L${ctx.startLine}-L${ctx.endLine}`;
+    setContextMenu({
+      x: ctx.x,
+      y: ctx.y,
+      refString: lineRef,
+      selectedText: ctx.selectedText,
+      langHint: ctx.langHint,
+    });
+  }, []);
+
+  const handleMarkdownContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!fileRelPath) return;
+    const selectionText = window.getSelection()?.toString() ?? "";
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      refString: `@${fileRelPath}`,
+      selectedText: selectionText,
+      langHint: "markdown",
+    });
+  };
+
+  const handleSendToSpecificSession = useCallback(
+    (sessionId: string, text: string) => {
+      if (onSendToSession) {
+        onSendToSession(sessionId, text);
+      } else {
+        onSendToTui(text);
+      }
+      setSent(true);
+      window.setTimeout(() => setSent(false), 1200);
+    },
+    [onSendToSession, onSendToTui],
+  );
+
   const visibleDiffRows = diffRows.slice(0, visibleLines);
   const hasMoreDiffRows = diffRows.length > visibleLines;
   const visibleSplitEntries = splitDiffEntries.slice(0, visibleLines);
@@ -624,9 +617,24 @@ export function PreviewStage({
     target && (target.kind === "diff" || (target.kind === "file" && selStart !== null)),
   );
 
+  const absLocalPath =
+    session && canOpenOwnedPath(session.node.kind) && fileRelPath
+      ? `${session.root_path.replace(/\/$/, "")}/${fileRelPath}`
+      : null;
+
+  const mediaKind: MediaPreviewKind | null = isPdf
+    ? "pdf"
+    : isVideo
+      ? "video"
+      : isAudio
+        ? "audio"
+        : isImage && (!isSvg || svgMode === "rendered")
+          ? "image"
+          : null;
+
   const actionControls = (
     <>
-      {target?.kind === "file" && target.data.truncated && (
+      {target?.kind === "file" && target.data.truncated && !mediaKind && (
         <span className="tag tag-accent" style={{ flexShrink: 0 }}>
           truncated
         </span>
@@ -675,7 +683,26 @@ export function PreviewStage({
         </div>
       )}
 
-      {isSvg && !editing && standaloneImageUrl && !standaloneImgErr && (
+      {isCsv && !editing && (
+        <div className="mini-toggle">
+          <button
+            type="button"
+            className={`mini-toggle-btn ${csvMode === "table" ? "active" : ""}`}
+            onClick={() => onUpdateViewMeta({ csvView: "table" })}
+          >
+            Table
+          </button>
+          <button
+            type="button"
+            className={`mini-toggle-btn ${csvMode === "source" ? "active" : ""}`}
+            onClick={() => onUpdateViewMeta({ csvView: "source" })}
+          >
+            Source
+          </button>
+        </div>
+      )}
+
+      {isSvg && !editing && rawFileUrl && !mediaLoadErr && (
         <div className="mini-toggle">
           <button
             type="button"
@@ -819,18 +846,6 @@ export function PreviewStage({
           {copied ? <Check size={12} color="var(--status-ok)" /> : <Copy size={12} />}
         </button>
       )}
-
-      {!embeddedHeader && (
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onClose}
-          aria-label="Close Preview"
-          title="Collapse Preview (Cmd/Ctrl+E)"
-        >
-          <X size={14} />
-        </button>
-      )}
     </>
   );
 
@@ -839,96 +854,7 @@ export function PreviewStage({
       className={embeddedHeader ? "wb-preview-content" : "pane pane-preview"}
       aria-label="Preview Stage"
     >
-      {embeddedHeader && headerActionsHost ? createPortal(actionControls, headerActionsHost) : null}
-      {!hideTabBar && tabs && tabs.length > 0 && (
-        <div className="preview-tab-bar" role="tablist" aria-label="Preview Tabs">
-          {tabs.map((tab) => {
-            const active = tab.key === activeTabKey;
-            return (
-              <div
-                key={tab.key}
-                role="tab"
-                aria-selected={active}
-                data-preview-tab={tab.key}
-                className={`preview-tab ${active ? "active" : ""}`}
-                onClick={() => onSelectTab?.(tab.key)}
-                onAuxClick={(e) => {
-                  if (e.button === 1) {
-                    e.preventDefault();
-                    onCloseTab?.(tab.key);
-                  }
-                }}
-                title={tab.title ?? tab.label}
-              >
-                {tab.kind === "diff" ? (
-                  <GitCompareArrows size={12} color="var(--status-warn)" />
-                ) : (
-                  <FileCode2 size={12} color="var(--accent)" />
-                )}
-                <span className="preview-tab-label">{tab.label}</span>
-                <button
-                  type="button"
-                  className="preview-tab-close"
-                  aria-label={`Close ${tab.label}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseTab?.(tab.key);
-                  }}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {!embeddedHeader && (
-        <div className="preview-toolbar">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 7,
-              minWidth: 0,
-              flex: "1 1 110px",
-              overflow: "hidden",
-            }}
-          >
-            {target?.kind === "diff" ? (
-              <GitCompareArrows size={14} color="var(--status-warn)" style={{ flexShrink: 0 }} />
-            ) : (
-              <FileCode2 size={14} color="var(--accent)" style={{ flexShrink: 0 }} />
-            )}
-            <span className="preview-filepath" title={refString || "Preview"}>
-              {target?.kind === "file"
-                ? target.data.rel_path
-                : target?.kind === "diff"
-                  ? target.data.commit
-                    ? `${target.data.repo_rel_path} · commit ${target.data.commit.slice(0, 7)}`
-                    : `${target.data.repo_rel_path}${target.data.file_path ? ` / ${target.data.file_path}` : " (all changes)"}`
-                  : "Preview"}
-            </span>
-            {target?.kind === "file" && (
-              <span className="tag" style={{ flexShrink: 0 }}>
-                {(target.data.size / 1024).toFixed(1)} KB
-              </span>
-            )}
-          </div>
-
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 4,
-              flexWrap: "wrap",
-              maxWidth: "100%",
-            }}
-          >
-            {actionControls}
-          </div>
-        </div>
-      )}
+      {headerActionsHost ? createPortal(actionControls, headerActionsHost) : null}
 
       {saveError && (
         <div className="error-banner" style={{ margin: "6px 10px 0" }}>
@@ -987,63 +913,42 @@ export function PreviewStage({
           <div>No file open</div>
         </div>
       ) : target.kind === "file" ? (
-        editing ? (
-          <div className="cm-editor-shell">
-            <CodeMirrorEditor
-              relPath={fileRelPath}
-              value={draftContent}
-              lineChanges={lineChanges}
-              onChange={setDraftContent}
-              onSave={() => void handleSaveFile()}
-            />
-          </div>
-        ) : isImageFile &&
-          standaloneImageUrl &&
-          (target.data.is_binary || (isSvg && svgMode === "rendered")) &&
-          !standaloneImgErr ? (
-          <div className="image-preview-stage">
-            <img
-              src={standaloneImageUrl}
-              alt={target.data.rel_path}
-              className="image-preview-img"
-              onClick={() => setLightbox({ src: standaloneImageUrl, alt: target.data.rel_path })}
-              onError={() => setStandaloneImgErr(true)}
-            />
-            <div className="image-preview-meta">
-              <span>{target.data.rel_path}</span>
-              <span>{(target.data.size / 1024).toFixed(1)} KB</span>
-              <span>Click image to zoom</span>
-            </div>
-          </div>
-        ) : target.data.is_binary ? (
+        !editing && mediaKind && rawFileUrl && !mediaLoadErr ? (
+          <MediaPreview
+            kind={mediaKind}
+            rawUrl={rawFileUrl}
+            relPath={fileRelPath}
+            fileSize={fileSize}
+            onOpenExternally={absLocalPath ? () => openOwnedPath(session?.node.kind, absLocalPath) : undefined}
+            onImageLightbox={(src, alt) => setLightbox({ src, alt })}
+            onImageError={() => setMediaLoadErr(true)}
+          />
+        ) : !editing && target.data.is_binary ? (
           <div className="empty-state">
             <div>Binary file ({target.data.size} bytes)</div>
-            {session?.node.kind === "local" && canOpenLocalPath() && (
+            {absLocalPath && (
               <button
                 type="button"
                 className="btn-ghost"
-                onClick={() =>
-                  void openDesktopPath(
-                    `${session.root_path.replace(/\/$/, "")}/${target.data.rel_path}`,
-                  )
-                }
+                onClick={() => openOwnedPath(session?.node.kind, absLocalPath)}
               >
                 <ExternalLink size={13} />
                 Open Externally
               </button>
             )}
           </div>
-        ) : isMarkdown && markdownMode === "rendered" ? (
+        ) : !editing && isMarkdown && markdownMode === "rendered" ? (
           <div
             key={`${viewKey ?? "empty"}::md`}
             ref={viewerRef}
             className="markdown-preview"
             onScroll={handleViewerScroll}
             onClick={handleMarkdownClick}
+            onContextMenu={handleMarkdownContextMenu}
             onErrorCapture={handleMarkdownErrorCapture}
             dangerouslySetInnerHTML={{ __html: renderedMarkdownHtml }}
           />
-        ) : isJson && jsonMode === "tree" ? (
+        ) : !editing && isJson && jsonMode === "tree" ? (
           <div
             key={`${viewKey ?? "empty"}::json`}
             ref={viewerRef}
@@ -1052,79 +957,34 @@ export function PreviewStage({
           >
             <JsonTreeView content={fileContent} />
           </div>
-        ) : (
+        ) : !editing && isCsv && csvMode === "table" ? (
           <div
-            key={viewKey ?? "empty-file"}
+            key={`${viewKey ?? "empty"}::csv`}
             ref={viewerRef}
-            className="code-viewer"
+            className="code-viewer csv-viewer-scroll"
             onScroll={handleViewerScroll}
           >
-            {visibleFileLines.map((htmlLine, idx) => {
-              const lineNum = idx + 1;
-              const selected =
-                rangeMin !== null && rangeMax !== null && lineNum >= rangeMin && lineNum <= rangeMax;
-              const gitChange = gitLineSets.added.has(lineNum)
-                ? "added"
-                : gitLineSets.modified.has(lineNum)
-                  ? "modified"
-                  : gitLineSets.deletedAfter.has(lineNum)
-                    ? "deleted_after"
-                    : null;
-              const gitCls = gitChange
-                ? `git-line-${gitChange === "deleted_after" ? "deleted-after" : gitChange}`
-                : "";
-              return (
-                <div
-                  key={idx}
-                  data-line={lineNum}
-                  data-git-change={gitChange ?? undefined}
-                  className={`code-line ${selected ? "selected" : ""} ${gitCls}`}
-                >
-                  <button
-                    className="code-ln"
-                    onClick={(e) => handleLineClick(lineNum, e.shiftKey)}
-                    title="Click or Shift+Click to select lines for @ref"
-                  >
-                    {lineNum}
-                  </button>
-                  <span
-                    className="code-text"
-                    dangerouslySetInnerHTML={{
-                      __html: htmlLine.length > 0 ? htmlLine : " ",
-                    }}
-                  />
-                </div>
-              );
-            })}
-            {hasMoreFileLines && (
-              <div className="code-more-bar">
-                <span>
-                  Showing {visibleFileLines.length.toLocaleString()} of{" "}
-                  {highlightedFileLines.length.toLocaleString()} lines
-                </span>
-                <div style={{ display: "inline-flex", gap: 6 }}>
-                  <button
-                    className="btn-ghost"
-                    style={{ padding: "3px 8px", fontSize: 11.5 }}
-                    onClick={() =>
-                      onUpdateViewMeta({ visibleLines: visibleLines + PREVIEW_LINE_STEP })
-                    }
-                  >
-                    Show +{PREVIEW_LINE_STEP.toLocaleString()}
-                  </button>
-                  <button
-                    className="btn-ghost"
-                    style={{ padding: "3px 8px", fontSize: 11.5 }}
-                    onClick={() =>
-                      onUpdateViewMeta({ visibleLines: highlightedFileLines.length })
-                    }
-                  >
-                    Show all
-                  </button>
-                </div>
-              </div>
-            )}
+            <CsvTableView
+              content={fileContent}
+              delimiter={fileRelPath.toLowerCase().endsWith(".tsv") ? "\t" : ","}
+            />
           </div>
+        ) : (
+          <CodeMirrorDocumentView
+            relPath={fileRelPath}
+            value={editing ? draftContent : fileContent}
+            editable={editing}
+            lineChanges={lineChanges}
+            selStart={selStart}
+            selEnd={selEnd}
+            scrollToLineReq={scrollToLineReq}
+            initialScrollTop={initialScrollTop}
+            onChange={setDraftContent}
+            onSave={() => void handleSaveFile()}
+            onLineClick={handleLineClick}
+            onScrollChange={onScrollChange}
+            onContextMenuSelection={handleDocumentContextMenu}
+          />
         )
       ) : structuredDiff && structuredDiff.files.length > 0 ? (
         <div
@@ -1137,6 +997,7 @@ export function PreviewStage({
             structured={structuredDiff}
             mode={diffMode}
             onOpenFile={(relPath) => onOpenFileLink?.(relPath)}
+            onContextMenuSelection={handleDiffContextMenu}
           />
         </div>
       ) : diffRows.length === 0 ? (
@@ -1247,6 +1108,19 @@ export function PreviewStage({
         </div>
       )}
 
+      <SendToSessionMenu
+        menu={contextMenu}
+        liveSessions={liveSessionsList}
+        defaultSessionId={defaultTargetSessionId ?? session?.id ?? null}
+        onSendToSession={handleSendToSpecificSession}
+        onAnnotate={(nextRef) => {
+          onPinTab?.();
+          setAnnotatingRef(nextRef);
+          setAnnotationDraft("");
+        }}
+        onClose={() => setContextMenu(null)}
+      />
+
       {(annotations.length > 0 || reviewSent) && (
         <div className="preview-annotations-bar" aria-label="Review Annotations">
           <div className="preview-annotations-head">
@@ -1318,4 +1192,4 @@ export function PreviewStage({
       )}
     </section>
   );
-}
+});

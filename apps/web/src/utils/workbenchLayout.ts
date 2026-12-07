@@ -822,10 +822,10 @@ function sanitizeNode(raw: unknown): LayoutNode | null {
   return null;
 }
 
-export function loadPersistedWorkbenchLayouts(): Record<string, ProjectWorkbenchLayout> {
+export function loadPersistedWorkbenchLayouts(scope = ""): Record<string, ProjectWorkbenchLayout> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(STORAGE_KEY + scope);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -850,10 +850,10 @@ export function loadPersistedWorkbenchLayouts(): Record<string, ProjectWorkbench
   }
 }
 
-export function savePersistedWorkbenchLayouts(layouts: Record<string, ProjectWorkbenchLayout>): void {
+export function savePersistedWorkbenchLayouts(layouts: Record<string, ProjectWorkbenchLayout>, scope = ""): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(layouts));
+    window.localStorage.setItem(STORAGE_KEY + scope, JSON.stringify(layouts));
   } catch {
     // ignore storage quota errors
   }
