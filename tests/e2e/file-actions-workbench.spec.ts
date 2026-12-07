@@ -23,7 +23,7 @@ test.afterAll(async () => {
 });
 
 for (const mode of ["browser", "owned desktop", "custom desktop profile", "desktop with remote node"] as const) {
-  test(`file context actions target the clicked tree row and inactive tab (${mode})`, async ({ page, context }) => {
+  test(`file context actions target the clicked tree row and inactive tab (${mode})`, async ({ page, context }, info) => {
     const nativeCalls: string[][] = [];
     if (mode !== "browser") {
       await page.exposeFunction("recordShellCall", (method: string, file: string) => {
@@ -107,6 +107,13 @@ for (const mode of ["browser", "owned desktop", "custom desktop profile", "deskt
       await openMenu();
       await copyAbs.click();
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(abs);
+    }
+    if (mode === "owned desktop") {
+      await readmeRow.click({ button: "right" });
+      const menu = page.locator(".wb-tab-context-menu");
+      await expect(menu.locator("button > svg")).toHaveCount(4);
+      await menu.screenshot({ path: info.outputPath("file-actions.png") });
+      await page.keyboard.press("Escape");
     }
     if (mode !== "owned desktop") expect(nativeCalls).toEqual([]);
     await readmeRow.click();

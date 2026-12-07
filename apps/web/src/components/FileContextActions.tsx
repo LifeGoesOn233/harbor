@@ -1,3 +1,4 @@
+import { Copy, ExternalLink, LocateFixed, Route } from "lucide-react";
 import { useState } from "react";
 import { openDesktopPath, revealDesktopPath } from "../api/client";
 import { canOpenOwnedPath } from "../api/desktopPaths";
@@ -39,12 +40,12 @@ export function FileContextActions({ session, relPath, onClose }: {
 
   return <>
     {owned && <>
-      <button type="button" className="term-ctx-item" onClick={() => void native(revealDesktopPath)}>Show in File Manager</button>
-      <button type="button" className="term-ctx-item" onClick={() => void native(openDesktopPath)}>Open with Default App</button>
+      <button type="button" className="term-ctx-item" onClick={() => void native(revealDesktopPath)}><LocateFixed aria-hidden="true" />Show in File Manager</button>
+      <button type="button" className="term-ctx-item" onClick={() => void native(openDesktopPath)}><ExternalLink aria-hidden="true" />Open with Default App</button>
     </>}
-    <button type="button" className="term-ctx-item" onClick={() => void copy(relPath)}>Copy Relative Path</button>
+    <button type="button" className="term-ctx-item" onClick={() => void copy(relPath)}><Copy aria-hidden="true" />Copy Relative Path</button>
     <button type="button" className="term-ctx-item" disabled={!absolute}
-      onClick={() => { if (absolute) void copy(absolute); }}>Copy Absolute Path</button>
+      onClick={() => { if (absolute) void copy(absolute); }}><Route aria-hidden="true" />Copy Absolute Path</button>
     {error && <div role="alert" className="error-banner">{error}</div>}
   </>;
 }
