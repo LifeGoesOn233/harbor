@@ -74,7 +74,9 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
     try {
       let candidates: string[] = [];
       if (session.node.kind === "ssh") {
-        candidates = ["TODO.md"];
+        const root = await harborApi.listSessionFiles(session.id);
+        candidates = root.entries.filter(entry => !entry.is_dir && entry.name === "TODO.md")
+          .map(entry => entry.rel_path);
       } else {
         const res = await harborApi.quickOpenSessionFiles(session.id, "todo", 60);
         candidates = res.files
@@ -115,6 +117,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
     setLoading(true);
     setError(null);
     try {
+      setContent("");
       const res = await harborApi.readSessionFile(session.id, relPath);
       setContent(res.is_binary ? "" : res.content);
     } catch (err) {
@@ -170,14 +173,22 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
     );
   }
 
+  if (error && !content) {
+    return <div className="empty-state">
+      <div role="alert" className="error-banner">{error}</div>
+      <button type="button" className="mini-toggle-btn" onClick={() => void discoverAndLoad()}>Retry</button>
+    </div>;
+  }
+
   if (todoFiles.length === 0) {
     return (
       <div className="empty-state" style={{ padding: "24px 12px" }}>
         <ListTodo size={22} />
-        <div>No TODO.md found</div>
+        <div>TODO.md not found</div>
         <div style={{ fontSize: 11.5, color: "var(--text-muted)", textAlign: "center" }}>
           Add a <code>TODO.md</code> file in your workspace to track tasks here.
         </div>
+        <button type="button" className="mini-toggle-btn" onClick={() => void discoverAndLoad()}>Reload TODO</button>
       </div>
     );
   }
@@ -246,7 +257,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
 
       {visibleItems.length === 0 ? (
         <div style={{ padding: "14px 8px", color: "var(--text-muted)", fontSize: 12 }}>
-          All {doneItems.length} checklist items in {selectedFile} are complete.
+          {items.length ? `All ${doneItems.length} checklist items in ${selectedFile} are complete.` : `No checklist items in ${selectedFile}.`}
         </div>
       ) : (
         <div className="todo-sections">
