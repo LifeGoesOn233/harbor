@@ -21,6 +21,25 @@
 
 `tests/e2e/ime-right-edge.spec.ts` 在 Chromium CDP composition、DOM 渲染器、1440×900 / DPR 1 下连续两次复现。94×48 的 PTY，第 93 列开始组词，`.xterm-mount.scrollLeft` 从 0 增至 28 CSS px，上屏后回到 0；前台 PTY 收到的内容恰为 `中文\n`。修前稳定性断言失败，输入未丢失或重复；修后相同场景连续两次通过。未验证系统候选窗。本轮前/中/后三帧及对应几何数据、result.json、trace.zip 在 `artifacts/baselines/run-to1e4D/ime-right-edge/`。独立重跑：`pnpm exec playwright test --project=ime-right-edge --reporter=list --output="$(mktemp -d)"`。
 
+### Linux 原生拼音：X11 虚拟屏幕（2026-12-07）
+
+`298b952` 工作树的生产前端和 Electron 主模块，已有本地 daemon v0.2.0；Electron 45.5.0、GTK 3、Fcitx 5.0.14 Classic UI / Pinyin 5.0.11，Xvfb 1440×900、DPR 1、DOM 渲染、DejaVu Sans Mono 14。两次从独立空 HOME 启动，94×48 PTY 的第 93 列输入 ASCII 键序列 `zhongwen`。没有粘贴、CDP composition 或 `insertText`。
+
+| 实际按键 | 原生窗口和终端观测 | 前台 PTY 的 `readline()` 实收 |
+|---|---|---|
+| `1`，回车 | 首选“中文”上屏 | [`e4b8ade696870a`，即 `中文\n`](evidence/native-ime-x11/first-choice.json) |
+| `2`，`3`，回车 | 第一轮选“中”后仍在组词（`中wen`）；第二轮选非首项“闻”后窗口消失 | [`e4b8ade997bb0a`，即 `中闻\n`](evidence/native-ime-x11/result.json) |
+
+[首轮候选](evidence/native-ime-x11/during.png) · [剩余音节候选](evidence/native-ime-x11/remaining.png) · [上屏、回车前](evidence/native-ime-x11/after.png)。三帧来自 X11 根窗口而非页面截图。[预编辑框](evidence/native-ime-x11/during.json) 自 `(1040.14,87)` 起，高 16 px；[原生窗口](evidence/native-ime-x11/during.window) 自 `(1040,102)` 起，308×31，贴预编辑框左下侧，越过 pane 但未被裁剪，也没有超出屏幕。[第二轮仍可见](evidence/native-ime-x11/remaining.window)，[上屏后已取消映射](evidence/native-ime-x11/after.window)。采样帧中 textarea 保持焦点，`.xterm-mount.scrollLeft` 始终为 0。
+
+**复测方法：** 只在不连宿主桌面的 Linux 隔离环境操作；不要把以下按键工具指向当前桌面。本次用 `bwrap --unshare-all --clearenv`，私有网络、PID、`/tmp`、`/run` 和空 HOME，不挂载宿主 X socket、D-Bus socket、桌面运行目录或输入设备。Xvfb、Fcitx 及词库从校验过的 Ubuntu Jammy deb 解到临时目录，无需在宿主安装。也可在具备这些依赖的一次性虚拟机内复测：
+
+1. 在同一个私有 `dbus-run-session` 下启动 `Xvfb :81 -screen 0 1440x900x24 -nolisten tcp`；仅在该会话设置 `DISPLAY=:81 GTK_IM_MODULE=fcitx XMODIFIERS=@im=fcitx`。临时 Fcitx profile 只配 `keyboard-us` 和 `pinyin`（默认 IM 为 `pinyin`）；启动 `fcitx5 -D --disable=notifications,notificationitem,kimpanel`。使用空的 Harbor 数据目录和新项目。
+2. 启动生产 Electron 主模块 `apps/desktop/electron/main.mjs`，参数 `--ozone-platform=x11 --gtk-version=3`，窗口在 `(0,0)`、内容 1440×900。设置上述终端字体、DOM 渲染器，打开该项目的本地 Shell。运行探针：`python3 -c 'import os,sys,pathlib; print("."*(os.get_terminal_size().columns-2),end="",flush=True); pathlib.Path("received.bin").write_bytes(sys.stdin.buffer.readline())'`。核对内核列数、焦点和实际光标列，勿把窗口右沿与 pane 右沿混为一谈。
+3. 在隔离会话 `fcitx5-remote -o`，用 `xdotool type --delay 120 zhongwen` 输入拼音，`xwininfo -name 'Fcitx5 Input Window'` 取几何和映射状态，`import -window root during.png` 留完整候选窗。照表分两次在全新会话中按数字选词，回车前再次截图，回车后用 `od -An -tx1 received.bin` 核对字节。不同词库、历史学习可能改变编号，应以当次截图为准。
+
+**范围：** 这是真实 Linux 输入法引擎、系统候选窗口、Electron 与本地 PTY 链路的通过记录，不是物理桌面验收。屏幕是无窗口管理器的 Xvfb，按键来自 XTEST；没有验证实体键盘、用户当前桌面、Wayland 合成器、多显示器、分数缩放或其他输入法。
+
 ## 基线 MR 的本地复核
 
 提交 `d970af0` 的 Rust 工作区测试 91 项通过，Clippy、前端类型检查与生产构建通过；Web、SSH、Node、Electron、IME 五个项目共 19 项通过（56.4 秒）。这一结果不代表 GitLab CI 状态或原生候选窗验收。

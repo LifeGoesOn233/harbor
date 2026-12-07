@@ -1,0 +1,60 @@
+{
+  "viewport": [
+    1440,
+    900
+  ],
+  "dpr": 1,
+  "pane": {
+    "x": 314,
+    "y": 79,
+    "width": 833,
+    "height": 790,
+    "top": 79,
+    "right": 1147,
+    "bottom": 869,
+    "left": 314
+  },
+  "screen": {
+    "x": 324,
+    "y": 87,
+    "width": 792,
+    "height": 768,
+    "top": 87,
+    "right": 1116,
+    "bottom": 855,
+    "left": 324
+  },
+  "cursor": {
+    "x": 1098.34375,
+    "y": 87,
+    "width": 8.421875,
+    "height": 16,
+    "top": 87,
+    "right": 1106.765625,
+    "bottom": 103,
+    "left": 1098.34375
+  },
+  "textarea": {
+    "x": 1040.140625,
+    "y": 87,
+    "width": 75.859375,
+    "height": 16,
+    "top": 87,
+    "right": 1116,
+    "bottom": 103,
+    "left": 1040.140625
+  },
+  "preedit": {
+    "x": 1040.140625,
+    "y": 87,
+    "width": 75.859375,
+    "height": 16,
+    "top": 87,
+    "right": 1116,
+    "bottom": 103,
+    "left": 1040.140625
+  },
+  "text": "zhong wen",
+  "scrollLeft": 0,
+  "focused": true
+}
