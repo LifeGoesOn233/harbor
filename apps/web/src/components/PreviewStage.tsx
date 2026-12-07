@@ -46,6 +46,7 @@ import {
   CodeMirrorDocumentView,
   type CodeMirrorSelectionContext,
 } from "./preview/CodeMirrorDocumentView";
+import { HtmlGallery } from "./preview/HtmlGallery";
 import { CsvTableView } from "./preview/CsvTableView";
 import { MediaPreview, type MediaPreviewKind } from "./preview/MediaPreview";
 import {
@@ -257,6 +258,9 @@ export const PreviewStage = memo(function PreviewStage({
       ? harborApi.sessionRawFileUrl(session.id, fileRelPath)
       : null;
 
+  const isHtml = canStreamRaw && !fileIsBinary && !fileTruncated && /\.html?$/i.test(fileRelPath);
+  const htmlMode = viewMeta.htmlView ?? "rendered";
+  const renderedModeKey = isHtml ? "htmlView" : "markdownView";
   const markdownMode: "rendered" | "source" = isMarkdown
     ? (viewMeta.markdownView ?? "rendered")
     : "source";
@@ -376,7 +380,7 @@ export const PreviewStage = memo(function PreviewStage({
       window.cancelAnimationFrame(rafId);
       restoringScrollRef.current = false;
     };
-  }, [viewKey, target?.kind, loading, markdownMode, jsonMode, svgMode, csvMode, diffMode]);
+  }, [viewKey, target?.kind, loading, markdownMode, htmlMode, jsonMode, svgMode, csvMode, diffMode]);
 
   const handleSaveFile = useCallback(async () => {
     if (!session || target?.kind !== "file" || saving) return;
@@ -652,22 +656,19 @@ export const PreviewStage = memo(function PreviewStage({
         </span>
       )}
 
-      {isMarkdown && !editing && (
+      {(isMarkdown || isHtml) && !editing && (
         <div className="mini-toggle">
-          <button
-            type="button"
-            className={`mini-toggle-btn ${markdownMode === "rendered" ? "active" : ""}`}
-            onClick={() => onUpdateViewMeta({ markdownView: "rendered" })}
-          >
-            Preview
-          </button>
-          <button
-            type="button"
-            className={`mini-toggle-btn ${markdownMode === "source" ? "active" : ""}`}
-            onClick={() => onUpdateViewMeta({ markdownView: "source" })}
-          >
-            Source
-          </button>
+          {(["rendered", "source"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={(isHtml ? htmlMode : markdownMode) === mode}
+              className={`mini-toggle-btn ${(isHtml ? htmlMode : markdownMode) === mode ? "active" : ""}`}
+              onClick={() => onUpdateViewMeta({ [renderedModeKey]: mode })}
+            >
+              {mode === "rendered" ? "Preview" : "Source"}
+            </button>
+          ))}
         </div>
       )}
 
@@ -945,6 +946,8 @@ export const PreviewStage = memo(function PreviewStage({
               </button>
             )}
           </div>
+        ) : !editing && isHtml && session && htmlMode === "rendered" ? (
+          <HtmlGallery key={`${session.id}:${fileRelPath}`} sessionId={session.id} path={fileRelPath} content={fileContent} />
         ) : !editing && isMarkdown && markdownMode === "rendered" ? (
           <div
             key={`${viewKey ?? "empty"}::md`}

@@ -221,6 +221,47 @@ impl LocalWorkspaceFs {
         Ok((rel_str, target))
     }
 
+    /// Markup can request these assets without a separate user gesture. Opening beneath a
+    /// directory handle prevents symlink changes from redirecting the read outside the root.
+    pub async fn open_gallery_asset(
+        &self,
+        rel_path: &str,
+    ) -> CoreResult<(tokio::fs::File, u64, &'static str)> {
+        let (rel, _) = self.resolve_safe_path(rel_path)?;
+        let mime = if rel.to_ascii_lowercase().ends_with(".css") {
+            "text/plain"
+        } else {
+            guess_mime_type(&rel)
+        };
+        if mime != "text/plain" && (!mime.starts_with("image/") || mime == "image/svg+xml") {
+            return Err(CoreError::InvalidPath("Unsupported gallery asset".into()));
+        }
+        let root = self.root_path.clone();
+        tokio::task::spawn_blocking(move || {
+            use cap_primitives::fs::{OpenOptions, open, open_ambient_dir};
+            let dir = open_ambient_dir(&root, cap_primitives::ambient_authority())?;
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options._cap_fs_ext_nonblock(true);
+            let file = open(&dir, Path::new(&rel), &options)?;
+            let meta = file.metadata()?;
+            let limit = if mime == "text/plain" {
+                MAX_PREVIEW_BYTES
+            } else {
+                MAX_RAW_FILE_BYTES
+            };
+            if !meta.is_file() || meta.len() > limit as u64 {
+                return Err(CoreError::InvalidPath(
+                    "Unsupported gallery asset size or type".into(),
+                ));
+            }
+            Ok((tokio::fs::File::from_std(file), meta.len(), mime))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     /// Opens a workspace file for chunked/Range HTTP streaming (`<= MAX_STREAM_FILE_BYTES`).
     pub async fn open_raw_file(
         &self,
