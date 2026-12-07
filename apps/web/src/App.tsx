@@ -1795,6 +1795,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
                 activeSessionId={focusedSession?.id ?? null}
                 onSelectProject={handleSelectProject}
                 onTogglePinProject={(p) => void handleTogglePinProject(p)}
+                onIconSaved={updated => setProjects(prev => prev.map(p => p.id === updated.id ? { ...p, icon_revision: updated.icon_revision } : p))}
                 onRenameProject={(pid, name) => void handleRenameProject(pid, name)}
                 onArchiveProject={(pid, archived) => void handleArchiveProject(pid, archived)}
                 onReorderProjects={(orderedIds, pinSync) =>
