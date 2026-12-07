@@ -167,7 +167,7 @@ export function QuickOpenModal({
               <button
                 type="button"
                 className={`icon-btn ${caseSensitive ? "active" : ""}`}
-                style={{ padding: "2px 6px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-mono)" }}
+                style={{ padding: "2px 6px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-ui-detail)" }}
                 onClick={() => setCaseSensitive((v) => !v)}
                 aria-label="Match case"
                 title="Match Case"
@@ -177,7 +177,7 @@ export function QuickOpenModal({
               <button
                 type="button"
                 className={`icon-btn ${regex ? "active" : ""}`}
-                style={{ padding: "2px 6px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-mono)" }}
+                style={{ padding: "2px 6px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-ui-detail)" }}
                 onClick={() => setRegex((v) => !v)}
                 aria-label="Use regex"
                 title="Regular Expression"
@@ -244,7 +244,7 @@ export function QuickOpenModal({
               >
                 <span className="cmd-item-left">
                   <FileTypeIcon path={relPath} size={13} />
-                  <span className="tree-name" style={{ fontWeight: 500, fontFamily: "var(--font-mono)", fontSize: "var(--ui-text-12)" }}>
+                  <span className="tree-name" style={{ fontWeight: 500, fontFamily: "var(--font-ui-detail)", fontSize: "var(--ui-text-12)" }}>
                     {relPath.split("/").pop() || relPath}
                   </span>
                   <span className="cmd-item-hint">{relPath}</span>
@@ -266,7 +266,7 @@ export function QuickOpenModal({
                       display: "inline-flex",
                       alignItems: "center",
                       gap: 5,
-                      fontFamily: "var(--font-mono)",
+                      fontFamily: "var(--font-ui-detail)",
                       fontSize: "var(--ui-text-11-5)",
                       color: "var(--accent)",
                     }}

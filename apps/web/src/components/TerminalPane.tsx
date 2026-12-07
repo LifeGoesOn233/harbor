@@ -953,7 +953,7 @@ export const TerminalPane = memo(function TerminalPane({
           <button
             type="button"
             className={`icon-btn ${searchCaseSensitive ? "active" : ""}`}
-            style={{ padding: "2px 5px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-mono)" }}
+            style={{ padding: "2px 5px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-ui-detail)" }}
             onClick={() => setSearchCaseSensitive((v) => !v)}
             aria-label="Match case"
             title="Match Case"
@@ -963,7 +963,7 @@ export const TerminalPane = memo(function TerminalPane({
           <button
             type="button"
             className={`icon-btn ${searchRegex ? "active" : ""}`}
-            style={{ padding: "2px 5px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-mono)" }}
+            style={{ padding: "2px 5px", fontSize: "var(--ui-text-11)", fontFamily: "var(--font-ui-detail)" }}
             onClick={() => setSearchRegex((v) => !v)}
             aria-label="Use regular expression"
             title="Regular Expression"
