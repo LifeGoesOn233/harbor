@@ -121,6 +121,31 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     await expect(preview).toContainText("HARBOR_LARGE_LOG_LINE");
   });
 
+  test("SSH defaults to the login home in both dialogs and opens that directory", async ({ page }) => {
+    await gotoHarbor(page, vite.url);
+    await page.locator('button[title="Create Project"]').click();
+    const modal = page.locator(".modal");
+    await modal.locator("#project-path").fill(fixtures.alphaPath);
+    await modal.getByRole("button", { name: "Remote SSH", exact: true }).click();
+    await expect(modal.locator("#project-path")).toHaveValue("~/");
+    await modal.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.locator('button[aria-label^="Quick New Session"]').click();
+    await modal.getByTitle(fixtures.alphaPath, { exact: true }).click();
+    await modal.getByRole("button", { name: "SSH Host", exact: true }).click();
+    const directory = modal.locator("#session-path");
+    await expect(directory).toHaveValue("~/");
+    await directory.fill("~/workspace");
+    await modal.getByRole("button", { name: "Local", exact: true }).click();
+    await modal.getByRole("button", { name: "SSH Host", exact: true }).click();
+    await expect(directory).toHaveValue("~/workspace");
+    await directory.fill("~/");
+    await modal.locator("#session-ssh-host").fill(fakeSsh.hostAlias);
+    const id = await launchSessionAndWait(page, () => modal.getByRole("button", { name: "Launch Session", exact: true }).click());
+    await typeInActiveTerminal(page, 'test "$PWD" = "$HOME" && printf "LOGIN%s\\n" _HOME_OK', id);
+    await waitForTerminalText(page, id, "LOGIN_HOME_OK");
+    await expect(page.locator(".tree-row", { hasText: /^workspace$/ })).toBeVisible();
+  });
+
   test("runs interactive SSH PTY, remote command, and end-to-end SSH port forward", async ({
     page,
   }) => {

@@ -52,4 +52,4 @@
 
 ## 重构前集成回归（2026-12-07）
 
-集成分支 `feat/workbench-ui-font-size` 已包含远端画廊和 MP4、TUI 鼠标上报、Claude Stop 与后台通知、Project 折叠、SSH 清单空状态、Mermaid 和独立字号。生产构建通过；`pnpm exec playwright test --project=web --project=remote --project=node --project=electron --project=ime-right-edge --workers=1` 完整通过 35 项。Rust 工作区 91 项和 Clippy 通过。Linux 原生 Fcitx 5 候选窗的独立证据见上文，用户实际物理桌面仍待签收。
+集成分支 `feat/workbench-ui-font-size` 已包含远端画廊和 MP4、TUI 鼠标上报、Claude Stop 与后台通知、Project 折叠、SSH 清单空状态、Mermaid 和独立字号。生产构建通过；`pnpm exec playwright test --project=web --project=remote --project=node --project=electron --project=ime-right-edge --workers=1` 完整通过 35 项。Rust 工作区 91 项和 Clippy 通过。Linux 原生 Fcitx 5 候选窗的独立证据见上文，用户随后确认 Linux 实际桌面验收通过。

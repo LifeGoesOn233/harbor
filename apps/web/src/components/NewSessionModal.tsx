@@ -62,6 +62,14 @@ export function NewSessionModal({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const directoryDrafts = useRef<Partial<Record<SessionNodeMode, string>>>({});
+  const switchMode = (next: SessionNodeMode) => {
+    if (next === mode) return;
+    directoryDrafts.current[mode] = path;
+    setPath(directoryDrafts.current[next] ?? (next === "ssh" ? "~/" : ""));
+    setMode(next);
+  };
+
   const applyLocation = useCallback((loc: SessionLocation) => {
     setPath(loc.root_path);
     setCommands(loc.commands);
@@ -92,6 +100,7 @@ export function NewSessionModal({
     }
     if (initializedProject.current === project.id) return;
     initializedProject.current = project.id;
+    directoryDrafts.current = {};
     setError(null);
     setTitle("");
 
@@ -236,7 +245,7 @@ export function NewSessionModal({
           <button
             type="button"
             className={`seg-tab ${mode === "local" ? "active" : ""}`}
-            onClick={() => setMode("local")}
+            onClick={() => switchMode("local")}
           >
             Local
           </button>
@@ -244,7 +253,7 @@ export function NewSessionModal({
             type="button"
             className={`seg-tab ${mode === "ssh" ? "active" : ""}`}
             onClick={() => {
-              setMode("ssh");
+              switchMode("ssh");
               setPresetId("shell");
             }}
           >
@@ -253,7 +262,7 @@ export function NewSessionModal({
           <button
             type="button"
             className={`seg-tab ${mode === "remote_daemon" ? "active" : ""}`}
-            onClick={() => setMode("remote_daemon")}
+            onClick={() => switchMode("remote_daemon")}
           >
             Harbor Node
           </button>

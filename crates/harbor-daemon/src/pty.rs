@@ -178,6 +178,12 @@ impl PtyManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                // Expand only the leading home marker on the SSH host. The rest is literal.
+                let dir = match target.root_path.as_str() {
+                    "~" | "~/" => r#""$HOME""#.to_string(),
+                    path if path.starts_with("~/") => format!(r#""$HOME"/{}"#, shell_single_quote(&path[2..])),
+                    path => shell_single_quote(path),
+                };
                 let remote_cmd = match &raw_cmd_opt {
                     Some(raw_cmd) => {
                         let extra = req.args.clone().unwrap_or_default();
@@ -186,14 +192,11 @@ impl PtyManager {
                         } else {
                             format!("{raw_cmd} {}", extra.join(" "))
                         };
-                        format!(
-                            "cd {} && {full}",
-                            shell_single_quote(&target.root_path)
-                        )
+                        format!("cd {dir} && {full}")
                     }
                     None => format!(
                         "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
-                        shell_single_quote(&target.root_path)
+                        dir
                     ),
                 };
 

@@ -40,7 +40,9 @@ export function CreateProjectModal({
 }: CreateProjectModalProps) {
   const [mode, setMode] = useState<ProjectInitMode>("local");
   const [name, setName] = useState("");
-  const [path, setPath] = useState("");
+  const [paths, setPaths] = useState<Partial<Record<ProjectInitMode, string>>>({});
+  const path = paths[mode] ?? (mode === "ssh" ? "~/" : "");
+  const setPath = (value: string) => setPaths(prev => ({ ...prev, [mode]: value }));
   const [sshHost, setSshHost] = useState("");
   const [nodeEndpoint, setNodeEndpoint] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -77,7 +79,7 @@ export function CreateProjectModal({
               node: buildProjectNodeRef(mode, sshHost, nodeEndpoint),
             };
       const created = await harborApi.registerProject(payload);
-      setPath("");
+      setPaths({});
       setName("");
       setSshHost("");
       setNodeEndpoint("");

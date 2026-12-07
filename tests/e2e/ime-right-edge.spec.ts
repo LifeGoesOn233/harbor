@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   createTempFixtures, ensureProjectRegistered, findFreePort, gotoHarbor, launchSessionAndWait,
-  startIsolatedDaemon, startIsolatedVite, typeInActiveTerminal, waitForTerminalText,
+  startIsolatedDaemon, startIsolatedVite, typeInActiveTerminal,
   type RunningDaemon, type RunningVite,
 } from "./helpers/harborEnv";
 
@@ -59,7 +59,7 @@ Path('ime-input.bin').write_bytes(sys.stdin.buffer.readline())
       .getByRole("button", { name: "Shell", exact: true }).click());
     const pane = page.locator(`.terminal-pane-wrap[data-session-id="${id}"]`);
     await typeInActiveTerminal(page, "python3 ime_probe.py", id);
-    await waitForTerminalText(page, id, "IME_READY_");
+    await expect(pane.locator(".xterm-rows")).toContainText(/IME_READY_\d+x\d+/);
     const marker = await pane.locator(".xterm-rows").innerText();
     const size = /IME_READY_(\d+)x(\d+)/.exec(marker);
     expect(size, "kernel-reported PTY size").toBeTruthy();
