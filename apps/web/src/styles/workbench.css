@@ -540,3 +540,20 @@
   box-sizing: border-box;
   overflow: auto;
 }
+
+.wb-tab-context-menu .term-ctx-item:has(> svg) {
+  justify-content: flex-start;
+  gap: 0.65em;
+}
+
+.wb-tab-context-menu .term-ctx-item > svg {
+  width: 1.15em;
+  height: 1.15em;
+  flex: none;
+}
+
+.wb-tab-context-menu .term-ctx-item:focus-visible {
+  outline-offset: -2px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
