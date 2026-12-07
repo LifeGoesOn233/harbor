@@ -250,7 +250,8 @@ export const TerminalPane = memo(function TerminalPane({
       lastLinkActivateAt = now;
       lastLinkActivateKey = dedupeKey;
       event.preventDefault();
-      event.stopPropagation();
+      // xterm ends drag selection on document mouseup. Let the release bubble;
+      // claimLinkEvent already deduplicates activation independently.
       return true;
     };
 
