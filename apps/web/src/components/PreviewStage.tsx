@@ -906,7 +906,7 @@ export const PreviewStage = memo(function PreviewStage({
           <input
             type="text"
             className="input"
-            style={{ flex: 1, fontSize: 12, padding: "4px 8px" }}
+            style={{ flex: 1, fontSize: "var(--ui-text-12)", padding: "4px 8px" }}
             placeholder="Write a review comment for this reference..."
             value={annotationDraft}
             autoFocus
@@ -915,7 +915,7 @@ export const PreviewStage = memo(function PreviewStage({
           <button
             type="submit"
             className="btn-primary"
-            style={{ padding: "4px 10px", fontSize: 11.5 }}
+            style={{ padding: "4px 10px", fontSize: "var(--ui-text-11-5)" }}
             disabled={!annotationDraft.trim()}
           >
             Add
@@ -923,7 +923,7 @@ export const PreviewStage = memo(function PreviewStage({
           <button
             type="button"
             className="btn-ghost"
-            style={{ padding: "4px 8px", fontSize: 11.5 }}
+            style={{ padding: "4px 8px", fontSize: "var(--ui-text-11-5)" }}
             onClick={() => setAnnotatingRef(null)}
           >
             Cancel
@@ -1080,7 +1080,7 @@ export const PreviewStage = memo(function PreviewStage({
               <div style={{ display: "inline-flex", gap: 6 }}>
                 <button
                   className="btn-ghost"
-                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--ui-text-11-5)" }}
                   onClick={() =>
                     onUpdateViewMeta({ visibleLines: visibleLines + PREVIEW_LINE_STEP })
                   }
@@ -1089,7 +1089,7 @@ export const PreviewStage = memo(function PreviewStage({
                 </button>
                 <button
                   className="btn-ghost"
-                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--ui-text-11-5)" }}
                   onClick={() => onUpdateViewMeta({ visibleLines: splitDiffEntries.length })}
                 >
                   Show all
@@ -1121,7 +1121,7 @@ export const PreviewStage = memo(function PreviewStage({
               <div style={{ display: "inline-flex", gap: 6 }}>
                 <button
                   className="btn-ghost"
-                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--ui-text-11-5)" }}
                   onClick={() =>
                     onUpdateViewMeta({ visibleLines: visibleLines + PREVIEW_LINE_STEP })
                   }
@@ -1130,7 +1130,7 @@ export const PreviewStage = memo(function PreviewStage({
                 </button>
                 <button
                   className="btn-ghost"
-                  style={{ padding: "3px 8px", fontSize: 11.5 }}
+                  style={{ padding: "3px 8px", fontSize: "var(--ui-text-11-5)" }}
                   onClick={() => onUpdateViewMeta({ visibleLines: diffRows.length })}
                 >
                   Show all
@@ -1157,7 +1157,7 @@ export const PreviewStage = memo(function PreviewStage({
       {(annotations.length > 0 || reviewSent) && (
         <div className="preview-annotations-bar" aria-label="Review Annotations">
           <div className="preview-annotations-head">
-            <span style={{ fontWeight: 600, fontSize: 11.5 }}>
+            <span style={{ fontWeight: 600, fontSize: "var(--ui-text-11-5)" }}>
               Review Queue ({annotations.length})
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>

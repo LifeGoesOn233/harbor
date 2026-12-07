@@ -45,7 +45,7 @@
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--ui-text-12);
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -115,7 +115,7 @@
   background: var(--bg-elevated);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--ui-text-11-5);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -146,7 +146,7 @@
   .mini-select {
     max-width: 68px;
     padding: 0 4px;
-    font-size: 11px;
+    font-size: var(--ui-text-11);
   }
 }
 
@@ -359,12 +359,12 @@
 
 .wb-preview-header-slot .icon-btn {
   padding: 2px 6px;
-  font-size: 11px;
+  font-size: var(--ui-text-11);
 }
 
 .wb-preview-header-slot .mini-toggle-btn {
   padding: 2px 5px;
-  font-size: 10.5px;
+  font-size: var(--ui-text-10-5);
 }
 
 @container wb-pane (max-width: 520px) {
@@ -374,13 +374,13 @@
 
   .wb-preview-header-slot .icon-btn {
     padding: 2px 4px;
-    font-size: 10.5px;
+    font-size: var(--ui-text-10-5);
     gap: 3px;
   }
 
   .wb-preview-header-slot .mini-toggle-btn {
     padding: 2px 4px;
-    font-size: 10px;
+    font-size: var(--ui-text-10);
   }
 
   .wb-pane-actions > .icon-btn {
@@ -481,7 +481,7 @@
   background: var(--bg-chrome);
   border: 1px solid var(--accent);
   color: var(--text-primary);
-  font-size: 11px;
+  font-size: var(--ui-text-11);
   font-weight: 600;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
 }

@@ -486,7 +486,7 @@ export function WorkbenchStage({
           <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
             No project selected
           </div>
-          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+          <div style={{ fontSize: "var(--ui-text-12)", color: "var(--text-muted)" }}>
             Create a project or click/drag a session from the sidebar.
           </div>
           <button className="btn-primary" onClick={onOpenAddProjectModal}>
@@ -503,7 +503,7 @@ export function WorkbenchStage({
         <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
           {project.name}
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+        <div style={{ fontSize: "var(--ui-text-12)", color: "var(--text-muted)" }}>
           Click or drag any session from the sidebar, or launch a new one below.
         </div>
 

@@ -49,3 +49,7 @@
 先 `cargo build -p harbor-daemon -p harbor-cli && pnpm build:web`。分别运行 `pnpm test:e2e`（Web）、`pnpm test:e2e:remote`（Docker SSH）、`pnpm test:e2e:node`（Docker Node）、`pnpm test:e2e:electron`（生产 Electron）。单个测试用 `pnpm exec playwright test --project=node -g 'across Hub restart'` 等标题筛选。普通运行不需要开交互 UI，也不使用真实 Agent 账号。
 
 四项目一起跑时，为本轮分配新的 `--output` 目录和 `PLAYWRIGHT_HTML_OUTPUT_DIR`，以免下次覆盖失败截图、trace 和 HTML 报告。缺 Docker 或浏览器属于环境阻塞，不是通过；依赖共享夹具的用例应注明是否独立重跑过。真实输入法另列实机记录，不用 headless 截图替代。
+
+## 重构前集成回归（2026-12-07）
+
+集成分支 `feat/workbench-ui-font-size` 已包含远端画廊和 MP4、TUI 鼠标上报、Claude Stop 与后台通知、Project 折叠、SSH 清单空状态、Mermaid 和独立字号。生产构建通过；`pnpm exec playwright test --project=web --project=remote --project=node --project=electron --project=ime-right-edge --workers=1` 完整通过 35 项。Rust 工作区 91 项和 Clippy 通过。Linux 原生 Fcitx 5 候选窗的独立证据见上文，用户实际物理桌面仍待签收。
