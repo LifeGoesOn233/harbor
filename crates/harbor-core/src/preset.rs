@@ -2,13 +2,23 @@ use harbor_protocol::AgentPreset;
 
 /// Built-in TUI agent harness presets supported out of the box.
 pub fn builtin_presets() -> Vec<AgentPreset> {
+    // Pass settings for this invocation only. A quiet PTY or terminal bell is not
+    // a turn boundary; only Claude's top-level Stop hook knows the turn finished.
+    // Never forward hook stdin (it can contain the last assistant message).
+    let stop = r#"curl -q --noproxy '*' --fail --silent --show-error --max-time 2 --output /dev/null -H 'Content-Type: application/json' --data "{\"session_id\":\"$HARBOR_SESSION_ID\",\"state\":\"done\"}" "$HARBOR_HOOK_URL""#;
+    let settings = serde_json::json!({
+        "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": stop }] }] }
+    });
+    let claude_args = vec!["--settings".into(), settings.to_string()];
+    let mut claude_resume_args = claude_args.clone();
+    claude_resume_args.push("--resume".into());
     vec![
         AgentPreset {
             id: "claude-code".into(),
             name: "Claude Code".into(),
             command: "claude".into(),
-            args: vec![],
-            resume_args: Some(vec!["--resume".into()]),
+            args: claude_args,
+            resume_args: Some(claude_resume_args),
             description: "Anthropic Claude Code TUI CLI".into(),
         },
         AgentPreset {

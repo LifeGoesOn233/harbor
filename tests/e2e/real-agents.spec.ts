@@ -263,8 +263,7 @@ test.describe.serial("Harbor real-agent acceptance (Claude Code + Codex CLI with
     await waitForTerminalText(page, claudeSessionId, "CLAUDE_HARBOR_OK", 30_000);
 
     const claudeTab = page.locator(`.tab-btn[data-session-id="${claudeSessionId}"]`);
-    const claudeState = await claudeTab.getAttribute("data-session-state");
-    expect(claudeState).not.toBe("exited");
+    await expect(claudeTab).toHaveAttribute("data-session-state", "done");
 
     await page.screenshot({
       path: path.join(snapshotsDir, "real-01-claude-code-glm.png"),
