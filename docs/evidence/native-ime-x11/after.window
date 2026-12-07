@@ -1,0 +1,22 @@
+xwininfo: Window id: 0x200002 "Fcitx5 Input Window"
+
+  Absolute upper-left X:  1077
+  Absolute upper-left Y:  102
+  Relative upper-left X:  1077
+  Relative upper-left Y:  102
+  Width: 295
+  Height: 31
+  Depth: 24
+  Visual: 0x21
+  Visual Class: TrueColor
+  Border width: 0
+  Class: InputOutput
+  Colormap: 0x20 (installed)
+  Bit Gravity State: NorthWestGravity
+  Window Gravity State: NorthWestGravity
+  Backing Store State: WhenMapped
+  Save Under State: yes
+  Map State: IsUnMapped
+  Override Redirect State: yes
+  Corners:  +1077+102  -68+102  -68-767  +1077-767
+  -geometry 295x31-68+102
