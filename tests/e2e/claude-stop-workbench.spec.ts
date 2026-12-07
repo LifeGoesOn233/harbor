@@ -26,6 +26,14 @@ require('node:readline').createInterface({input: process.stdin}).on('line', () =
       extraEnv: { PATH: `${fixtures.rootDir}:${process.env.PATH}` } });
     vite = await startIsolatedVite({ webPort: await findFreePort(), daemonUrl: daemon.url });
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await page.addInitScript(() => {
+      const calls: string[] = [];
+      Object.assign(window, {
+        __HARBOR_DESKTOP__: { notify: ({ sessionId }: { sessionId: string }) => calls.push(sessionId) },
+        notificationCalls: calls,
+      });
+    });
+    const desktopCalls = () => page.evaluate(() => (window as Window & { notificationCalls: string[] }).notificationCalls);
     const notifications: string[] = [];
     page.on("websocket", ws => {
       if (new URL(ws.url()).pathname !== "/ws") return;
@@ -46,6 +54,20 @@ require('node:readline').createInterface({input: process.stdin}).on('line', () =
       await expect(row).toHaveAttribute("data-session-state", "done");
       await expect.poll(() => notifications.slice()).toEqual(Array(turn).fill(id));
     }
+    expect(await desktopCalls()).toEqual([]); // Already watching this terminal.
+
+    const tab = page.locator(`.tab-btn[data-session-id="${id}"]`);
+    await tab.locator('button[aria-label^="Close tab "]').click();
+    await expect(tab).toBeHidden();
+    await expect(row).toBeVisible(); // Closing the tab does not stop the process.
+    expect(await page.evaluate(() => document.hasFocus())).toBe(true);
+    for (const state of ["working", "done"]) {
+      const res = await page.request.post(`${daemon.url}/api/hooks/agent`, { data: { session_id: id, state } });
+      expect(res.ok()).toBe(true);
+      await expect(row).toHaveAttribute("data-session-state", state);
+    }
+    await expect.poll(() => notifications.slice()).toEqual([id, id, id]);
+    await expect.poll(desktopCalls, { timeout: 3000 }).toEqual([id]);
   } finally {
     await vite?.stop();
     await daemon?.stop();
