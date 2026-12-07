@@ -1,6 +1,6 @@
-import { Copy, ExternalLink, LocateFixed, Route } from "lucide-react";
-import { useState } from "react";
-import { openDesktopPath, revealDesktopPath } from "../api/client";
+import { Copy, ExternalLink, FolderOpen, LocateFixed, Route } from "lucide-react";
+import { useEffect, useState } from "react";
+import { harborApi, openDesktopPath, revealDesktopPath } from "../api/client";
 import { canOpenOwnedPath } from "../api/desktopPaths";
 import type { SessionSummary } from "../generated";
 
@@ -13,11 +13,21 @@ function absoluteFilePath(root: string, relative: string): string | null {
 }
 
 /** Both entry points pass the clicked file and its owner, never the focused preview. */
-export function FileContextActions({ session, relPath, onClose }: {
-  session: SessionSummary; relPath: string; onClose: () => void;
+export function FileContextActions({ session, relPath, isDirectory = false, onClose }: {
+  session: SessionSummary; relPath: string; isDirectory?: boolean; onClose: () => void;
 }) {
   const [error, setError] = useState<string | null>(null);
-  const absolute = absoluteFilePath(session.root_path, relPath);
+  const [sshRoot, setSshRoot] = useState<{ id: string; root: string } | null>(null);
+  const direct = absoluteFilePath(session.root_path, relPath);
+  useEffect(() => {
+    if (direct || session.node.kind !== "ssh") return;
+    let active = true;
+    void harborApi.listSessionFiles(session.id).then(({ resolved_root }) => {
+      if (active && resolved_root) setSshRoot({ id: session.id, root: resolved_root });
+    }).catch(e => { if (active) setError(String(e)); });
+    return () => { active = false; };
+  }, [direct, session.id, session.node.kind]);
+  const absolute = direct ?? (sshRoot?.id === session.id ? absoluteFilePath(sshRoot.root, relPath) : null);
   const owned = absolute !== null && canOpenOwnedPath(session.node.kind);
 
   const run = async (action: () => Promise<void | string | null>) => {
@@ -39,10 +49,11 @@ export function FileContextActions({ session, relPath, onClose }: {
   });
 
   return <>
-    {owned && <>
-      <button type="button" className="term-ctx-item" onClick={() => void native(revealDesktopPath)}><LocateFixed aria-hidden="true" />Show in File Manager</button>
-      <button type="button" className="term-ctx-item" onClick={() => void native(openDesktopPath)}><ExternalLink aria-hidden="true" />Open with Default App</button>
-    </>}
+    {owned && (isDirectory ?
+      <button type="button" className="term-ctx-item" onClick={() => void native(openDesktopPath)}><FolderOpen aria-hidden="true" />Open in File Manager</button> : <>
+        <button type="button" className="term-ctx-item" onClick={() => void native(revealDesktopPath)}><LocateFixed aria-hidden="true" />Show in File Manager</button>
+        <button type="button" className="term-ctx-item" onClick={() => void native(openDesktopPath)}><ExternalLink aria-hidden="true" />Open with Default App</button>
+      </>)}
     <button type="button" className="term-ctx-item" onClick={() => void copy(relPath)}><Copy aria-hidden="true" />Copy Relative Path</button>
     <button type="button" className="term-ctx-item" disabled={!absolute}
       onClick={() => { if (absolute) void copy(absolute); }}><Route aria-hidden="true" />Copy Absolute Path</button>

@@ -4,4 +4,4 @@ import type { FsEntry } from "./FsEntry";
 /**
  * Response payload for `GET /api/sessions/{id}/fs/list`.
  */
-export type FsListResponse = { rel_path: string, entries: Array<FsEntry>, };
+export type FsListResponse = { resolved_root?: string, rel_path: string, entries: Array<FsEntry>, };
