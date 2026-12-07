@@ -20,6 +20,7 @@ export interface AppearanceSettings {
   terminalTheme: TerminalThemeId;
   terminalCustomBg: string | null;
   terminalCustomCursor: string | null;
+  uiFontFamily: string;
   uiFontSize: number;
   uiZoom: number;
 }
@@ -45,6 +46,7 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = {
   terminalTheme: "ghostty-dark",
   terminalCustomBg: null,
   terminalCustomCursor: null,
+  uiFontFamily: "",
   uiFontSize: 13,
   uiZoom: 100,
 };
@@ -124,6 +126,7 @@ export function normalizeAppearance(
       : DEFAULT_APPEARANCE.terminalTheme,
     terminalCustomBg: normalizeHexColor(raw.terminalCustomBg),
     terminalCustomCursor: normalizeHexColor(raw.terminalCustomCursor),
+    uiFontFamily: typeof raw.uiFontFamily === "string" ? raw.uiFontFamily : DEFAULT_APPEARANCE.uiFontFamily,
     uiFontSize: Math.round(clampNumber(raw.uiFontSize, 11, 18, DEFAULT_APPEARANCE.uiFontSize)),
     uiZoom: Math.round(clampNumber(raw.uiZoom, 80, 150, DEFAULT_APPEARANCE.uiZoom) / 5) * 5,
   };
@@ -174,6 +177,10 @@ export function formatFontStackChoice(primaryFont: string): string {
 
 export function applyAppearanceToDocument(settings: AppearanceSettings): void {
   if (typeof document === "undefined") return;
+  const uiFont = settings.uiFontFamily.trim();
+  document.documentElement.style.setProperty(
+    "--workbench-font", CSS.supports("font-family", uiFont) ? uiFont : "",
+  );
   document.documentElement.style.setProperty("--font-mono", settings.terminalFontFamily);
   document.documentElement.style.setProperty(
     "--ui-font-scale", String(settings.uiFontSize / DEFAULT_APPEARANCE.uiFontSize),

@@ -1,7 +1,12 @@
 import { FileContextActions } from "./FileContextActions";
 import { ViewportContextMenu } from "./ViewportContextMenu";
 import {
+  Archive,
   Columns2,
+  CopyX,
+  Pencil,
+  Pin,
+  Trash2,
   Cpu,
   FolderGit2,
   GitCompareArrows,
@@ -1253,7 +1258,7 @@ export function WorkbenchStage({
                     onPinTab(paneId, tab.id);
                   }}
                 >
-                  Keep Open
+                  <Pin aria-hidden="true" /> Keep Open
                 </button>
               )}
               <button
@@ -1265,7 +1270,7 @@ export function WorkbenchStage({
                   onCloseTab(paneId, tab);
                 }}
               >
-                Close Tab
+                <X aria-hidden="true" /> Close Tab
               </button>
               <button
                 type="button"
@@ -1276,7 +1281,7 @@ export function WorkbenchStage({
                   onCloseOtherTabs(paneId, tab.id);
                 }}
               >
-                Close Other Tabs
+                <CopyX aria-hidden="true" /> Close Other Tabs
               </button>
               <button
                 type="button"
@@ -1287,7 +1292,7 @@ export function WorkbenchStage({
                   onSplitPane(pid, "horizontal");
                 }}
               >
-                Split Right
+                <Columns2 aria-hidden="true" /> Split Right
               </button>
               <button
                 type="button"
@@ -1298,7 +1303,7 @@ export function WorkbenchStage({
                   onSplitPane(pid, "vertical");
                 }}
               >
-                Split Down
+                <Rows2 aria-hidden="true" /> Split Down
               </button>
               <div className="term-ctx-sep" />
               <button
@@ -1310,7 +1315,7 @@ export function WorkbenchStage({
                   if (s) setEditingTab({ id: s.id, value: s.title });
                 }}
               >
-                Rename Session
+                <Pencil aria-hidden="true" /> Rename Session
               </button>
               {(() => {
                 const s = sessionMap.get(tabContextMenu.tab.sessionId);
@@ -1325,7 +1330,7 @@ export function WorkbenchStage({
                       onStopSession(sid);
                     }}
                   >
-                    Stop Process
+                    <Square aria-hidden="true" /> Stop Process
                   </button>
                 );
               })()}
@@ -1338,7 +1343,7 @@ export function WorkbenchStage({
                   onArchiveSession(sid, true);
                 }}
               >
-                Archive Session
+                <Archive aria-hidden="true" /> Archive Session
               </button>
               <button
                 type="button"
@@ -1349,7 +1354,7 @@ export function WorkbenchStage({
                   onDeleteSession(sid);
                 }}
               >
-                Delete Session
+                <Trash2 aria-hidden="true" /> Delete Session
               </button>
             </>
           ) : (
@@ -1369,7 +1374,7 @@ export function WorkbenchStage({
                     onPinTab(paneId, tab.id);
                   }}
                 >
-                  Keep Open
+                  <Pin aria-hidden="true" /> Keep Open
                 </button>
               )}
               <button
@@ -1381,7 +1386,7 @@ export function WorkbenchStage({
                   onCloseTab(paneId, tab);
                 }}
               >
-                Close Tab
+                <X aria-hidden="true" /> Close Tab
               </button>
               <button
                 type="button"
@@ -1392,7 +1397,7 @@ export function WorkbenchStage({
                   onCloseOtherTabs(paneId, tab.id);
                 }}
               >
-                Close Other Tabs
+                <CopyX aria-hidden="true" /> Close Other Tabs
               </button>
               <div className="term-ctx-sep" />
               <button
@@ -1404,7 +1409,7 @@ export function WorkbenchStage({
                   onSplitPane(pid, "horizontal");
                 }}
               >
-                Split Right
+                <Columns2 aria-hidden="true" /> Split Right
               </button>
               <button
                 type="button"
@@ -1415,7 +1420,7 @@ export function WorkbenchStage({
                   onSplitPane(pid, "vertical");
                 }}
               >
-                Split Down
+                <Rows2 aria-hidden="true" /> Split Down
               </button>
             </>
           )}

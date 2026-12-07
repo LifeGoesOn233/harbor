@@ -143,7 +143,11 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     const id = await launchSessionAndWait(page, () => modal.getByRole("button", { name: "Launch Session", exact: true }).click());
     await typeInActiveTerminal(page, 'test "$PWD" = "$HOME" && printf "LOGIN%s\\n" _HOME_OK', id);
     await waitForTerminalText(page, id, "LOGIN_HOME_OK");
-    await expect(page.locator(".tree-row", { hasText: /^workspace$/ })).toBeVisible();
+    const workspace = page.locator(".tree-row", { hasText: /^workspace$/ });
+    await workspace.click({ button: "right" });
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: vite.url });
+    await page.getByRole("button", { name: "Copy Absolute Path" }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(fakeSsh.remotePath);
   });
 
   test("runs interactive SSH PTY, remote command, and end-to-end SSH port forward", async ({

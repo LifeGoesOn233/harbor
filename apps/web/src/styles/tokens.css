@@ -45,8 +45,10 @@
   --status-stopped: #726b63;
   --status-idle: #9b9286;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Noto Sans CJK SC", "Segoe UI", Roboto, sans-serif;
-  --font-mono: "Maple Mono NF CN", "JetBrainsMono Nerd Font", "JetBrains Mono", "MesloLGS NF", "Symbols Nerd Font Mono", "Noto Sans Mono", "Noto Sans CJK SC", Menlo, Monaco, Consolas, monospace;
+  --font-sans: var(--workbench-font, -apple-system, BlinkMacSystemFont, "Inter", "Noto Sans CJK SC", "Segoe UI", Roboto, sans-serif);
+  --default-mono: "Maple Mono NF CN", "JetBrainsMono Nerd Font", "JetBrains Mono", "MesloLGS NF", "Symbols Nerd Font Mono", "Noto Sans Mono", "Noto Sans CJK SC", Menlo, Monaco, Consolas, monospace;
+  --font-ui-detail: var(--workbench-font, var(--default-mono));
+  --font-mono: var(--default-mono);
 
   --island-gap: 6px;
   --radius-xs: 3px;

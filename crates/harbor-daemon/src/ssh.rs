@@ -343,6 +343,7 @@ impl WorkspaceFs for SshWorkspaceFs {
         });
 
         Ok(FsListResponse {
+            resolved_root: Some(self.remote_root.clone()),
             rel_path: clean_rel,
             entries,
         })
