@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@codemirror/merge@6.13.0': 7c0810d094427a61af3b7538e5af477c351669b5b644d4f02f07ecbf8ae82ccd
+
 importers:
 
   .:
@@ -67,7 +70,7 @@ importers:
         version: 6.5.5
       '@codemirror/merge':
         specifier: ^6.13.0
-        version: 6.13.0
+        version: 6.13.0(patch_hash=7c0810d094427a61af3b7538e5af477c351669b5b644d4f02f07ecbf8ae82ccd)
       '@codemirror/state':
         specifier: ^6.7.6
         version: 6.7.6
@@ -1225,7 +1228,7 @@ snapshots:
       '@codemirror/view': 6.44.2
       crelt: 1.0.7
 
-  '@codemirror/merge@6.13.0':
+  '@codemirror/merge@6.13.0(patch_hash=7c0810d094427a61af3b7538e5af477c351669b5b644d4f02f07ecbf8ae82ccd)':
     dependencies:
       '@codemirror/language': 6.13.1
       '@codemirror/state': 6.7.6
