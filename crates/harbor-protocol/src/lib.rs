@@ -296,6 +296,9 @@ pub struct FsEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FsListResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_root: Option<String>,
     pub rel_path: String,
     pub entries: Vec<FsEntry>,
 }

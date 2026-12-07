@@ -108,6 +108,30 @@ for (const mode of ["browser", "owned desktop", "custom desktop profile", "deskt
       await copyAbs.click();
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(abs);
     }
+    await readmeRow.click();
+    await expect(activeTab).toBeVisible();
+    const folder = page.locator('.tree-row[title="repo-ui"]');
+    const openFolder = page.getByRole("button", { name: "Open in File Manager", exact: true });
+    for (const expanded of [true, false]) {
+      if (!expanded) await folder.click();
+      await folder.click({ button: "right" });
+      await expect(row).toHaveCount(expanded ? 1 : 0);
+      await expect(activeTab).toBeVisible();
+      const menu = page.locator(".wb-tab-context-menu");
+      await expect(menu.locator("button > svg")).toHaveCount(mode === "owned desktop" ? 3 : 2);
+      if (mode === "owned desktop") {
+        await page.screenshot({ path: info.outputPath(`folder-${expanded ? "expanded" : "collapsed"}.png`) });
+        const previous = nativeCalls.length;
+        await openFolder.click();
+        await expect.poll(() => nativeCalls.slice(previous)).toEqual([["open", path.dirname(abs)]]);
+        await folder.click({ button: "right" });
+      } else await expect(openFolder).toHaveCount(0);
+      await copyAbs.click();
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(path.dirname(abs));
+      await folder.click({ button: "right" });
+      await copyRel.click();
+      await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("repo-ui");
+    }
     if (mode === "owned desktop") {
       await readmeRow.click({ button: "right" });
       const menu = page.locator(".wb-tab-context-menu");

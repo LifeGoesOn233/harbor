@@ -375,6 +375,7 @@ impl WorkspaceFs for LocalWorkspaceFs {
         });
 
         Ok(FsListResponse {
+            resolved_root: None,
             rel_path: clean_rel,
             entries,
         })
