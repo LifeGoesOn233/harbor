@@ -835,3 +835,47 @@ pub enum WsClientEvent {
         session_id: String,
     },
 }
+
+#[cfg(test)]
+mod facts_compatibility {
+    use super::*;
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum LegacyEvent {
+        SessionStateChanged {
+            session_id: String,
+            state: SessionState,
+            exit_code: Option<i32>,
+        },
+    }
+
+    #[test]
+    fn old_and_new_readers_accept_the_other_wire_shape() {
+        let mut event = serde_json::json!({"type":"session_state_changed","session_id":"s","state":"idle","exit_code":null});
+        assert!(matches!(
+            serde_json::from_value::<WsServerEvent>(event.clone()).unwrap(),
+            WsServerEvent::SessionStateChanged { facts: None, .. }
+        ));
+        event["facts"] = serde_json::json!({"generation":"g","seq":1,"process":"running","turn":"blocked","source":"osc7501"});
+        let LegacyEvent::SessionStateChanged {
+            session_id,
+            state,
+            exit_code,
+        } = serde_json::from_value(event.clone()).unwrap();
+        assert_eq!(
+            (session_id.as_str(), state, exit_code),
+            ("s", SessionState::Idle, None)
+        );
+        assert!(matches!(
+            serde_json::from_value::<WsServerEvent>(event).unwrap(),
+            WsServerEvent::SessionStateChanged {
+                facts: Some(SessionFacts {
+                    turn: TurnState::Blocked,
+                    ..
+                }),
+                ..
+            }
+        ));
+    }
+}

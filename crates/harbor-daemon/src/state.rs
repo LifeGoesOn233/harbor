@@ -384,14 +384,22 @@ impl AppState {
         }
 
         if req.archived == Some(true) {
-            self.pty.kill_project_sessions(id);
+            for stopped in self.pty.kill_project_sessions(id) {
+                self.upsert_session(&stopped).map_err(|msg| (500, msg))?;
+            }
             if let Ok(stored) = self.list_stored_sessions(Some(id)) {
                 for s in stored {
                     if let (NodeRef::RemoteDaemon { endpoint }, Ok(uuid)) =
                         (&s.node, Uuid::parse_str(&s.id))
                     {
                         let client = self.nodes.client_for(endpoint);
-                        let _ = client.kill_session(uuid).await;
+                        if let Ok((_, Some(stopped))) = client.kill_session(uuid).await {
+                            let mut summary = s.clone();
+                            summary.state = stopped.state;
+                            summary.facts = stopped.facts;
+                            summary.exit_code = stopped.exit_code;
+                            self.upsert_session(&summary).map_err(|msg| (500, msg))?;
+                        }
                         self.nodes.unregister_session(uuid);
                     }
                 }
@@ -941,7 +949,9 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
     let cmds_json: String = row.get(11)?;
     let fwds_json: String = row.get(12)?;
     let archived: i64 = row.get(14)?;
-    let facts: Option<harbor_protocol::SessionFacts> = row.get::<_,Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok());
+    let facts: Option<harbor_protocol::SessionFacts> = row
+        .get::<_, Option<String>>(15)?
+        .and_then(|s| serde_json::from_str(&s).ok());
     Ok(SessionSummary {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -953,7 +963,14 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
         preset_id: row.get(8)?,
         command: row.get(9)?,
         args: serde_json::from_str(&args_json).unwrap_or_default(),
-        state: if facts.as_ref().is_some_and(|f| f.process == harbor_protocol::ProcessState::Exited) { SessionState::Exited } else { SessionState::Stopped },
+        state: if facts
+            .as_ref()
+            .is_some_and(|f| f.process == harbor_protocol::ProcessState::Exited)
+        {
+            SessionState::Exited
+        } else {
+            SessionState::Stopped
+        },
         exit_code: facts.as_ref().and_then(|f| f.exit_code),
         facts,
         repos: Vec::new(),

@@ -78,13 +78,22 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 
 ## 3. Three-Layer Agent State & OSC Protocol
 
-1. **L1 (Native CLI Hooks)**: Managed local PTYs inject `HARBOR_SESSION_ID` and `HARBOR_HOOK_URL`. CLIs or wrapper hooks can call `harbor hook <working|waiting_approval|idle|done> [--message "..."] [--title "..."]` (or POST directly to `/api/hooks/agent`).
-2. **L2 (Bypass `vte` OSC Scanner)**: Daemon PTY reader inspects output streams for:
-   - `OSC 0 / 2 ; <title>` (updates `LocalAgentTui` as well as non-shell `RemoteNodePty` / `RemoteSshShell` agent Session titles dynamically unless manually locked by user rename; strips transient spinner glyphs and ignores bare shell prompt titles so shell preexec never clobbers `Shell`/`SSH` tabs)
-   - `OSC 7501 ; state=<working|waiting_approval|idle|done> [; msg=<text>] [; title=<text>]` (Harbor status + title protocol)
-   - `OSC 9 ; <message>` & `OSC 777 ; notify ; <title> ; <body>` (emits `session_notification` and infers `waiting_approval` / `done` from notification text)
-   - Note: Frontend `xterm.js` also handles write-only **OSC 52** clipboard copy & **OSC 8** hyperlinks (`Unicode11Addon`).
-3. **L3 (Generic Fallback)**: 3-second output idle watchdog (`working` ↔ `idle`) and process exit status (`exited`).
+The execution owner (local Hub or Remote Node) creates a new UUID `generation` on each spawn, including restart of the same Session ID. `SessionSummary` and `session_state_changed` carry the same optional `facts` snapshot. Protocol v3's existing `state`, `exit_code`, and event types remain intact: old readers ignore extra fields; an absent `facts` from a legacy Hub/Node is not evidence of a turn.
+
+```
+facts = { generation, seq, process: running | stopped | exited, exit_code?,
+  turn: unknown | working | needs_input | approval | blocked | idle | ended,
+  source: none | hook | osc7501, turn_id?, request_id?,
+  last_turn_outcome?: { id, result: finished | failed | interrupted, at_ms },
+  activity?: { last_input_ms?, last_output_ms? } }
+```
+
+`seq` orders snapshots **within** a generation. All timestamps are Unix milliseconds. Outcomes have stable owner-issued IDs; `finished` confirms a turn boundary, not task success. Explicit idle or clear retains the last outcome. `needs_input`, `blocked`, and clear use legacy `idle`, never `waiting_approval`. Stopping/exiting closes active requests and rejects later semantic events. Receiving bytes, submitting a paste, typing, and PTY silence don't start a turn or resolve a request. Activity-only updates are coalesced; shells with no explicit evidence have `turn: unknown` even when the legacy activity indicator alternates between `working` and `idle`.
+
+- **Hook:** Local and Node PTYs inject `HARBOR_SESSION_ID`, `HARBOR_GENERATION` and `HARBOR_HOOK_URL`. The Claude preset registers invocation-local `UserPromptSubmit` and `Stop` commands sending only Session ID, generation, and `working`/`done`. They neither forward hook stdin nor write user configuration. `harbor hook` includes the generation from its matching session environment. `POST /api/hooks/agent` accepts legacy `{session_id,state,message?,title?}` and optional `generation`, `turn_id`, `request_id`, `result` (`done` only). An omitted generation is accepted for compatibility and cannot isolate late callbacks after restart. Only lifecycle code establishes stopped/exited.
+- **OSC:** Standard OSC 0/2 updates eligible unlocked titles. OSC 7501 supports Harbor semicolon fields and native colon fields. Native message fields are not needed to classify a turn and are not forwarded. Local/Node agy preset processes receive `AGY_CLI_OSC7501=on`; the probe `7501;?` is not answered. OSC 9/777 emits a generic notification, not a semantic transition. OSC 8 and OSC 52 remain frontend concerns.
+- **Conflicts:** Claude prefers observed hooks for starts/ends; Codex/agy prefer observed structured OSC. A repeated identified end or outstanding request emits one notification. A new explicit start allows another completion notification. Without a reliable start or provider ID, repeated primary-source Stops remain ambiguous and retain their native notifications. Ordinary output, activity-only updates and process exit do not emit completion notifications.
+- **Node transport:** Hub forwards live state/notification events and reads owner snapshots via `/node/sessions`. A failed list preserves the last known remote snapshot in the live Hub; use `nodes_changed` and runtime status to mark connectivity, not a fabricated `stopped`/`exited` event. Refresh snapshots on WS connection or Node connectivity change; never replay desktop notifications from snapshots. A live Node retains its generation across reconnections. Bare SSH does not install remote hooks or force remote environment variables.
 
 ## 4. WebSocket Data Plane (`/ws`)
 

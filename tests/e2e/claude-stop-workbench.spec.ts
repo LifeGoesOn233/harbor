@@ -6,7 +6,7 @@ import {
   startIsolatedDaemon, startIsolatedVite, typeInActiveTerminal, type RunningDaemon, type RunningVite,
 } from "./helpers/harborEnv";
 
-test("Claude preset sends one Done notification per Stop, not on watchdog idle", async ({ page }) => {
+test("Claude preset sends one Done notification per started turn, not per duplicate Stop or watchdog idle", async ({ page }) => {
   const fixtures = createTempFixtures();
   let daemon: RunningDaemon | undefined;
   let vite: RunningVite | undefined;
@@ -17,8 +17,8 @@ test("Claude preset sends one Done notification per Stop, not on watchdog idle",
 const { execFileSync } = require('node:child_process');
 const settings = JSON.parse(process.argv[process.argv.indexOf('--settings') + 1] || '{}');
 require('node:readline').createInterface({input: process.stdin}).on('line', () => {
-  for (const group of settings.hooks?.Stop || []) for (const hook of group.hooks) {
-    execFileSync('/bin/sh', ['-c', hook.command], {input: JSON.stringify({hook_event_name: 'Stop', session_id: 'claude-id', last_assistant_message: 'private response'})});
+  for (const event of ['UserPromptSubmit', 'Stop', 'Stop']) for (const group of settings.hooks?.[event] || []) for (const hook of group.hooks) {
+    execFileSync('/bin/sh', ['-c', hook.command], {input: JSON.stringify({hook_event_name: event, session_id: 'claude-id', last_assistant_message: 'private response'})});
   }
 });
 `, { mode: 0o755 });

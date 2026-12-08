@@ -340,13 +340,28 @@ pub(super) async fn create_session(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-async fn kill_live_session(state: &AppState, uuid: Uuid) -> Result<(bool, Option<SessionSummary>), ApiErr> {
+async fn kill_live_session(
+    state: &AppState,
+    uuid: Uuid,
+) -> Result<(bool, Option<SessionSummary>), ApiErr> {
     match state.pty.kill_session(uuid) {
         Ok(Some(summary)) => return Ok((true, Some(summary))),
         Ok(None) => {}
         Err(msg) => return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, "pty_error", msg)),
     }
-    if let Some(client) = state.nodes.client_for_session(uuid) {
+    // A restarted Hub may know the owner from storage before its first successful list.
+    let remote = state.nodes.client_for_session(uuid).or_else(|| {
+        match state
+            .get_stored_session(&uuid.to_string())
+            .ok()
+            .flatten()?
+            .node
+        {
+            NodeRef::RemoteDaemon { endpoint } => Some(state.nodes.client_for(&endpoint)),
+            _ => None,
+        }
+    });
+    if let Some(client) = remote {
         let killed = client
             .kill_session(uuid)
             .await
@@ -357,18 +372,33 @@ async fn kill_live_session(state: &AppState, uuid: Uuid) -> Result<(bool, Option
     Ok((false, None))
 }
 
-fn record_stopped(state: &AppState, summary: &mut SessionSummary, final_snapshot: Option<SessionSummary>) -> Result<(), ApiErr> {
+fn record_stopped(
+    state: &AppState,
+    summary: &mut SessionSummary,
+    final_snapshot: Option<SessionSummary>,
+) -> Result<(), ApiErr> {
     if let Some(final_snapshot) = final_snapshot {
         summary.state = final_snapshot.state;
         summary.exit_code = final_snapshot.exit_code;
         summary.facts = final_snapshot.facts;
-    } else if summary.facts.as_ref().is_none_or(|f| f.process == harbor_protocol::ProcessState::Running) {
+    } else if summary
+        .facts
+        .as_ref()
+        .is_none_or(|f| f.process == harbor_protocol::ProcessState::Running)
+    {
         summary.state = SessionState::Stopped;
         summary.exit_code = None;
         summary.facts = None; // Legacy owner cannot supply a sequenced terminal fact.
     }
-    state.upsert_session(summary).map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
-    let _ = state.events_tx.send(WsServerEvent::SessionStateChanged { session_id: summary.id.clone(), state: summary.state, exit_code: summary.exit_code, facts: summary.facts.clone() });
+    state
+        .upsert_session(summary)
+        .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
+    let _ = state.events_tx.send(WsServerEvent::SessionStateChanged {
+        session_id: summary.id.clone(),
+        state: summary.state,
+        exit_code: summary.exit_code,
+        facts: summary.facts.clone(),
+    });
     Ok(())
 }
 
@@ -570,13 +600,14 @@ pub(super) async fn agent_hook(
     State(state): State<AppState>,
     Json(req): Json<AgentHookRequest>,
 ) -> Result<StatusCode, ApiErr> {
-    let uuid = Uuid::parse_str(req.session_id.trim())
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
-    if state
-        .pty
-        .apply_hook_state(uuid, &req)
-        .is_ok()
-    {
+    let uuid = Uuid::parse_str(req.session_id.trim()).map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "Invalid session UUID",
+        )
+    })?;
+    if state.pty.apply_hook_state(uuid, &req).is_ok() {
         return Ok(StatusCode::NO_CONTENT);
     }
     if let Some(client) = state.nodes.client_for_session(uuid) {
