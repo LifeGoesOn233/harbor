@@ -26,7 +26,7 @@ function paste(text: string) {
 
 test.beforeEach(async ({ page }) => {
   fixtures = createTempFixtures();
-  fs.writeFileSync(path.join(fixtures.alphaPath, "review.ts"), "// one\n// two\n// three\n// four\n// five\n// six\n");
+  fs.writeFileSync(path.join(fixtures.alphaPath, "review.ts"), "  // one  \n// two\n// three\n// four\n// five\n// six\n");
   daemon = await startIsolatedDaemon({ port: await findFreePort(), dataDir: fixtures.dataDir });
   vite = await startIsolatedVite({ webPort: await findFreePort(), daemonUrl: daemon.url });
   await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "review-project");
@@ -87,10 +87,21 @@ test("dragged and keyboard source ranges reach only the toolbar and context menu
   const other = await recordSession(page, page.locator('button[title="New Shell in current directory"]'), "other");
   await page.locator(`.sidebar-session-row[data-session-id="${active.id}"]`).click();
   const preview = await openSource(page);
+  const menu = page.getByRole("menu", { name: "Send to Session Menu" });
   const lines = preview.getByTestId("cm-code-viewer").locator(".cm-content .cm-line");
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await preview.locator("button.code-ln", { hasText: /^1$/ }).click();
+  await lines.first().click({ button: "right" });
+  await expect(menu.locator(`[data-send-session-id="${other.id}"]`).getByRole("img", { name: "Running" })).toBeVisible();
+  await menu.getByRole("button", { name: "Copy Selected Text" }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("  // one  ");
+  await lines.first().click({ button: "right" });
+  await menu.getByRole("button", { name: "Send code snippet" }).click();
+  const snippetPaste = paste("@review.ts#L1\n```ts\n  // one  \n```\n");
+  await expect.poll(active.received).toBe(snippetPaste);
   await lines.nth(1).dragTo(lines.nth(2), { sourcePosition: { x: 2, y: 8 }, targetPosition: { x: 25, y: 8 } });
   await preview.locator(".wb-pane-header").getByRole("button", { name: "To TUI", exact: true }).click();
-  const toolbarPaste = paste("@review.ts#L2-L3 ");
+  const toolbarPaste = snippetPaste + paste("@review.ts#L2-L3 ");
   await expect.poll(active.received).toBe(toolbarPaste);
   expect(other.received()).toBe("");
 
@@ -99,7 +110,6 @@ test("dragged and keyboard source ranges reach only the toolbar and context menu
   await page.keyboard.press("Shift+ArrowDown");
   await page.keyboard.press("Shift+End");
   await lines.nth(3).click({ button: "right", position: { x: 14, y: 8 } });
-  const menu = page.getByRole("menu", { name: "Send to Session Menu" });
   await expect(menu.locator(".ctx-menu-header")).toHaveText("@review.ts#L4-L5");
   await menu.locator(`[data-send-session-id="${other.id}"]`).click();
   await expect.poll(other.received).toBe(paste("@review.ts#L4-L5 "));

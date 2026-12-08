@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "harbor-protocol",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cap-primitives",
  "dirs",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "bytes",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",

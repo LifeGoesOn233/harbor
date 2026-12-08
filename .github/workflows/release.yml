@@ -43,21 +43,15 @@ jobs:
       - name: Package release archive
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          PKG="harbor-${TAG}-${{ matrix.target }}"
-          STAGE="release-staging/${PKG}"
-          mkdir -p "${STAGE}/electron"
-          cp target/release/harbor-daemon target/release/harbor "${STAGE}/"
-          cp -r apps/web/dist "${STAGE}/web-dist"
-          cp apps/desktop/electron/main.mjs apps/desktop/electron/preload.cjs apps/desktop/package.json "${STAGE}/electron/"
-          cp LICENSE README.md CHANGELOG.md "${STAGE}/"
-          mkdir -p release-out
-          tar -C release-staging -czf "release-out/${PKG}.tar.gz" "${PKG}"
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd release-out && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
-          else
-            (cd release-out && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
-          fi
+          TAG="$(sed -n 's/^version = "\(.*\)"/v\1/p' Cargo.toml | head -1)"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$TAG"; fi
+          bash scripts/package-release.sh "$TAG" '${{ matrix.target }}' release-out
+
+      - name: Smoke-test the extracted Linux release
+        if: runner.os == 'Linux'
+        run: |
+          TAG="$(sed -n 's/^version = "\(.*\)"/v\1/p' Cargo.toml | head -1)"
+          node scripts/smoke-release.cjs "release-out/harbor-${TAG}-linux-x64.tar.gz" "${TAG#v}"
 
       - name: Upload target release archive
         uses: actions/upload-artifact@v4

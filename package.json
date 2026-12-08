@@ -1,6 +1,7 @@
 {
   "name": "harbor-monorepo",
   "private": true,
+  "packageManager": "pnpm@12.14.0",
   "scripts": {
     "typegen": "cargo run -p harbor-protocol --bin export-ts",
     "dev:daemon": "cargo run -p harbor-daemon",

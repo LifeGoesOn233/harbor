@@ -176,22 +176,30 @@ test.describe("Harbor Electron Desktop Shell", () => {
       );
       await waitForTerminalText(win, firstSessionId, "HARBOR_DECRQM_OK");
 
-      // Trigger preload notify bridge safely
+      // Exercise the real notification click handler without opening an OS popup.
+      await electronApp.evaluate(({ Notification }) => {
+        Notification.isSupported = () => true;
+        Notification.prototype.show = function () {
+          Object.assign(globalThis, { clickHubNotification: () => this.emit("click") });
+        };
+      });
       await win.evaluate(
-        ({ pId, sId }) => {
+        ({ pId, sId, hubUrl }) => {
           const b = (window as Window & {
             __HARBOR_DESKTOP__?: {
-              notify?: (p: { title: string; body: string; projectId: string; sessionId: string }) => void;
+              notify?: (p: { hubId: string; hubUrl: string; title: string; body: string; projectId: string; sessionId: string }) => void;
             };
           }).__HARBOR_DESKTOP__;
           b?.notify?.({
+            hubId: "default",
+            hubUrl,
             title: "Harbor Smoke",
             body: "Test notification",
             projectId: pId,
             sessionId: sId,
           });
         },
-        { pId: projectId, sId: firstSessionId },
+        { pId: projectId, sId: firstSessionId, hubUrl: daemon.url },
       );
 
       // Session 2 becomes active
@@ -216,6 +224,16 @@ test.describe("Harbor Electron Desktop Shell", () => {
         win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`),
       ).toBeVisible();
       await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
+      await win.locator(`.sidebar-session-row[data-session-id="${secondSessionId}"]`).click();
+      await expect(win.locator(`.terminal-pane-wrap[data-session-id="${secondSessionId}"]`)).toBeVisible();
+      await win.getByTestId("daemon-pill-btn").click();
+      await win.getByPlaceholder("Label (e.g. Lab GPU Hub)").fill("Other Hub");
+      await win.getByPlaceholder("http://10.0.0.5:4747").fill(`http://127.0.0.1:${await findFreePort()}`);
+      await win.getByRole("button", { name: "Add & Switch" }).click();
+      await expect(win.getByTestId("daemon-pill-btn")).toContainText("Other Hub");
+      await electronApp.evaluate(() => (globalThis as typeof globalThis & { clickHubNotification: () => void }).clickHubNotification());
+      await expect(win.getByTestId("daemon-pill-btn")).toContainText("daemon v");
+      await expect(win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`)).toBeVisible();
       expect(pageErrors).toEqual([]);
     } finally {
       await electronApp.close();

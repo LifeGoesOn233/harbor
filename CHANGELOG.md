@@ -2,6 +2,14 @@
 
 All notable changes to Harbor are documented in this file.
 
+## [0.2.1] - 2026-12-08
+
+- Maximize the active terminal or preview tab across nested splits; restore the original pane ratios on exit.
+- Distinguish process exit, requests for input or approval, and completed turns across local sessions and Remote Nodes. Clients track unread results independently.
+- Improve terminal input and link handling, review delivery, Git diff readability, and file previews (Mermaid, static HTML galleries and standalone video).
+- Add project icons and workbench fonts; align context menus across projects, sessions, files and terminals.
+- The native archive includes the CLI, daemon, web bundle and desktop entry point. With Electron installed, launch `electron apps/desktop/electron/main.mjs` from the extracted directory.
+
 ## [0.2.0] - 2026-12-04
 
 **Phase 1 & Phase 1.5 Milestone (`v0.2.0` · Protocol v3)** — converges Harbor onto the 2-level `Project → Session` + `Hub / Node` architecture, upgrades the IDE/Git/terminal workbench for daily high-intensity workflows, and delivers unified per-project multi-tab / multi-split panes.

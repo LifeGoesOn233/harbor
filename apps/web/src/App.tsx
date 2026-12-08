@@ -21,6 +21,8 @@ import {
   harborWs,
   onDesktopNotificationClick,
   sendDesktopNotification,
+  selectNotificationHub,
+  type NotificationTarget,
   type DaemonProfile,
 } from "./api/client";
 import { SessionStatusContext, useReadResults, needsAttention, displayState } from "./utils/sessionStatus";
@@ -103,16 +105,33 @@ export function App() {
   const [activeDaemonProfile, setActiveDaemonProfile] = useState<DaemonProfile>(() =>
     getActiveDaemonProfile(),
   );
+  const [notification, setNotification] = useState<NotificationTarget | null>(null);
+  useEffect(() => onDesktopNotificationClick(target => {
+    if (!target?.projectId) return;
+    const hub = selectNotificationHub(target);
+    if (!hub) return;
+    setActiveDaemonProfile(hub);
+    setNotification({ ...target });
+  }), []);
+  const selectProfile = useCallback((profile: DaemonProfile) => {
+    setNotification(null);
+    setActiveDaemonProfile(profile);
+  }, []);
+  const clearNotification = useCallback(() => setNotification(null), []);
   return (
     <HubWorkbench
       key={`${activeDaemonProfile.id}:${activeDaemonProfile.url}`}
       activeDaemonProfile={activeDaemonProfile}
-      onSelectProfile={setActiveDaemonProfile}
+      onSelectProfile={selectProfile}
+      notification={notification}
+      clearNotification={clearNotification}
     />
   );
 }
 
-function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
+function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clearNotification }: {
+  notification: NotificationTarget | null;
+  clearNotification: () => void;
   activeDaemonProfile: DaemonProfile;
   onSelectProfile: (profile: DaemonProfile) => void;
 }) {
@@ -201,6 +220,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
     seq: number;
   } | null>(null);
   const [showDaemonPopover, setShowDaemonPopover] = useState(false);
+  const closeDaemonPopover = useCallback(() => setShowDaemonPopover(false), []);
   const [showNodesPopover, setShowNodesPopover] = useState(false);
   const [showRunPopover, setShowRunPopover] = useState(false);
   const [winMaximized, setWinMaximized] = useState(false);
@@ -372,7 +392,10 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
         void refreshRuntimeStatus();
       } else if (evt.type === "session_notification") {
         if (!document.hasFocus() || evt.session_id !== focusedTerminalIdRef.current) {
+          const source = getActiveDaemonProfile();
           sendDesktopNotification({
+            hubId: source.id,
+            hubUrl: source.url,
             title: evt.title,
             body: evt.body,
             projectId: evt.project_id,
@@ -381,22 +404,23 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
         }
       }
     });
-    const unsubNotifyClick = onDesktopNotificationClick(({ projectId, sessionId }) => {
-      if (projectId) {
-        setActiveProjectId(projectId);
-        if (sessionId) {
-          updateProjectLayout(projectId, (prev) =>
-            focusOrOpenTerminalTab(prev, sessionId, { preview: false }),
-          );
-        }
-      }
-    });
     return () => {
       unsubStatus();
       unsubControl();
-      unsubNotifyClick();
     };
-  }, [refreshData, refreshRuntimeStatus, refreshSessions, updateProjectLayout]);
+  }, [refreshData, refreshRuntimeStatus, refreshSessions]);
+
+  useEffect(() => {
+    const projectId = notification?.projectId;
+    if (!projectId || !projects.some(p => p.id === projectId && !p.archived)) return;
+    const sessionId = notification.sessionId;
+    if (sessionId && !sessions.some(s => s.id === sessionId && s.project_id === projectId && !s.archived)) return;
+    setActiveProjectId(projectId);
+    if (sessionId) {
+      updateProjectLayout(projectId, prev => focusOrOpenTerminalTab(prev, sessionId, { preview: false }));
+    }
+    clearNotification();
+  }, [notification, projects, sessions, updateProjectLayout, clearNotification]);
 
   useEffect(() => {
     const onWindowResize = () => setViewportWidth(window.innerWidth);
@@ -2086,7 +2110,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
                 harborWs.reconnect();
                 void refreshData();
               }}
-              onClose={() => setShowDaemonPopover(false)}
+              onClose={closeDaemonPopover}
             />
           </div>
 

@@ -1,5 +1,5 @@
 import { Check, Plus, RefreshCw, Server, Trash2, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   addDaemonProfile,
   listDaemonProfiles,
@@ -32,6 +32,7 @@ export function DaemonSwitcherPopover({
   const [profiles, setProfiles] = useState<DaemonProfile[]>(() => listDaemonProfiles());
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("");
+  const probeRequest = useRef(0);
   const [probeState, setProbeState] = useState<{
     kind: "idle" | "probing" | "ok" | "err";
     text?: string;
@@ -48,7 +49,10 @@ export function DaemonSwitcherPopover({
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      probeRequest.current++;
+      window.removeEventListener("keydown", onKey);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
@@ -57,6 +61,7 @@ export function DaemonSwitcherPopover({
     activeProfile.url || (typeof window !== "undefined" ? window.location.origin : "same-origin");
 
   const handleProbe = async () => {
+    const request = ++probeRequest.current;
     if (!newUrl.trim()) {
       setProbeState({ kind: "err", text: "Enter a daemon URL first (e.g. http://127.0.0.1:4747)" });
       return;
@@ -65,12 +70,14 @@ export function DaemonSwitcherPopover({
     try {
       const started = performance.now();
       const res = await probeDaemonHealth(newUrl);
+      if (request !== probeRequest.current) return;
       const ms = Math.round(performance.now() - started);
       setProbeState({
         kind: "ok",
         text: `Reachable (${ms}ms) · v${res.version} · mode=${res.mode}`,
       });
     } catch (err) {
+      if (request !== probeRequest.current) return;
       setProbeState({
         kind: "err",
         text: err instanceof Error ? err.message : String(err),
@@ -80,6 +87,7 @@ export function DaemonSwitcherPopover({
 
   const handleAddAndConnect = (e: React.FormEvent) => {
     e.preventDefault();
+    probeRequest.current++;
     try {
       const created = addDaemonProfile(newName, newUrl);
       const selected = setActiveDaemonProfile(created.id);
@@ -98,17 +106,22 @@ export function DaemonSwitcherPopover({
   };
 
   const handleChoose = (profile: DaemonProfile) => {
-    const selected = setActiveDaemonProfile(profile.id);
-    onSelectProfile(selected);
-    onClose();
+    try {
+      onSelectProfile(setActiveDaemonProfile(profile.id));
+      onClose();
+    } catch (err) {
+      setProbeState({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   const handleDelete = (id: string) => {
-    const wasActive = id === activeProfile.id;
-    removeDaemonProfile(id);
-    setProfiles(listDaemonProfiles());
-    if (wasActive) {
-      onSelectProfile(listDaemonProfiles()[0]);
+    try {
+      removeDaemonProfile(id);
+      const remaining = listDaemonProfiles();
+      setProfiles(remaining);
+      if (id === activeProfile.id) onSelectProfile(remaining[0]);
+    } catch (err) {
+      setProbeState({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -207,7 +220,11 @@ export function DaemonSwitcherPopover({
             className="status-popover-input"
             style={{ flex: 1 }}
             value={newUrl}
-            onChange={(e) => setNewUrl(e.target.value)}
+            onChange={(e) => {
+              probeRequest.current++;
+              setNewUrl(e.target.value);
+              setProbeState({ kind: "idle" });
+            }}
             placeholder="http://10.0.0.5:4747"
           />
           <button

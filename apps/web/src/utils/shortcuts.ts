@@ -82,7 +82,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
   },
   {
     id: "maximizeStage",
-    label: "Toggle Maximize Terminal Stage",
+    label: "Toggle Maximize Current Tab",
     description: "Hide or restore sidebars and preview panes",
     category: "Terminal & Layout",
     mac: { key: "m", meta: true, shift: true },

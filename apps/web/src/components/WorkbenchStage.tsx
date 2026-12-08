@@ -340,13 +340,14 @@ export function WorkbenchStage({
   const visibleSessionIds = useMemo(() => {
     const set = new Set<string>();
     for (const pane of panes) {
+      if (stageMaximized && pane.id !== layout.focusedPaneId) continue;
       const act = activeTabInPane(pane);
       if (act?.kind === "terminal" && sessionMap.has(act.sessionId)) {
         set.add(act.sessionId);
       }
     }
     return set;
-  }, [panes, sessionMap]);
+  }, [panes, sessionMap, stageMaximized, layout.focusedPaneId]);
 
   const focusedPane = useMemo(
     () => panes.find((p) => p.id === layout.focusedPaneId) ?? panes[0] ?? null,
@@ -1067,13 +1068,14 @@ export function WorkbenchStage({
                 className={`icon-btn tab-action-secondary ${stageMaximized ? "active" : ""}`}
                 onClick={(e) => {
                   e.stopPropagation();
+                  onFocusPane(pane.id);
                   onToggleMaximizeStage();
                 }}
-                aria-label={stageMaximized ? "Restore Stage" : "Maximize Terminal Stage"}
+                aria-label={stageMaximized ? "Restore layout" : "Maximize current tab"}
                 title={
                   stageMaximized
-                    ? "Restore sidebars (Ctrl+Shift+M)"
-                    : "Maximize workbench stage (Ctrl+Shift+M)"
+                    ? "Restore layout (Ctrl+Shift+M)"
+                    : "Maximize current tab (Ctrl+Shift+M)"
                 }
               >
                 {stageMaximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
@@ -1160,14 +1162,14 @@ export function WorkbenchStage({
         data-split-id={node.id}
         data-split-direction={node.direction}
       >
-        <div className="wb-split-child" style={{ flex: `${node.ratio} 1 0%` }}>
+        <div className="wb-split-child" style={{ flex: stageMaximized ? 1 : `${node.ratio} 1 0%` }}>
           {renderNode(first)}
         </div>
         <div
           className={`wb-resizer wb-resizer-${node.direction}`}
           onMouseDown={startSplitResize(node.id, node.direction)}
         />
-        <div className="wb-split-child" style={{ flex: `${1 - node.ratio} 1 0%` }}>
+        <div className="wb-split-child" style={{ flex: stageMaximized ? 1 : `${1 - node.ratio} 1 0%` }}>
           {renderNode(second)}
         </div>
       </div>
@@ -1175,7 +1177,7 @@ export function WorkbenchStage({
   };
 
   return (
-    <main className="pane pane-agent" aria-label="Agent TUI Stage">
+    <main data-tab-maximized={stageMaximized} className="pane pane-agent" aria-label="Agent TUI Stage">
       {spawnError && (
         <div style={{ padding: "8px 12px" }}>
           <div className="error-banner">{spawnError}</div>

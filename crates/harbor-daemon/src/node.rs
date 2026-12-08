@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -608,11 +608,20 @@ pub fn http_to_ws_url(endpoint: &str, path_suffix: &str) -> String {
     format!("{ws_base}{path_suffix}")
 }
 
+const MAX_PENDING_GENERATIONS: usize = 256;
+
+struct PendingState {
+    id: String,
+    state: SessionState,
+    code: Option<i32>,
+    facts: SessionFacts,
+}
+
 #[derive(Default)]
 struct NodeSnapshots {
     sessions: HashMap<String, SessionSummary>,
-    // Events for sessions the control socket sees before their HTTP summaries arrive.
-    pending: HashMap<(String, String), (SessionState, Option<i32>, SessionFacts)>,
+    // Most recently updated last. A generation is authoritative only after an owner snapshot.
+    pending: VecDeque<PendingState>,
 }
 
 impl NodeSnapshots {
@@ -623,38 +632,63 @@ impl NodeSnapshots {
         code: Option<i32>,
         facts: &Option<SessionFacts>,
     ) -> bool {
-        if let Some(s) = self.sessions.get_mut(id) {
-            if let (Some(old), Some(new)) = (&s.facts, facts)
-                && (old.generation != new.generation || old.seq > new.seq)
-            {
-                return false;
+        let session = self.sessions.get_mut(id);
+        let unknown_session = session.is_none();
+        if let Some(s) = session {
+            let different_generation = matches!((&s.facts, facts), (Some(old), Some(new)) if old.generation != new.generation);
+            if !different_generation {
+                if matches!((&s.facts, facts), (Some(old), Some(new)) if old.seq > new.seq) {
+                    return false;
+                }
+                s.state = state;
+                s.exit_code = code;
+                s.facts.clone_from(facts);
+                return true;
             }
-            s.state = state;
-            s.exit_code = code;
-            s.facts.clone_from(facts);
-        } else if let Some(f) = facts {
-            let key = (id.to_owned(), f.generation.clone());
-            if self
-                .pending
-                .get(&key)
-                .is_some_and(|(_, _, old)| old.seq > f.seq)
-            {
-                return false;
-            }
-            self.pending.insert(key, (state, code, f.clone()));
         }
-        true
+        if let Some(f) = facts {
+            if let Some(i) = self.pending.iter().position(|p| {
+                p.id == id && p.facts.generation == f.generation
+            }) {
+                if self.pending[i].facts.seq >= f.seq {
+                    return false;
+                }
+                self.pending.remove(i);
+            } else if self.pending.len() == MAX_PENDING_GENERATIONS {
+                self.pending.pop_front();
+            }
+            self.pending.push_back(PendingState {
+                id: id.into(),
+                state,
+                code,
+                facts: f.clone(),
+            });
+        }
+        unknown_session
     }
 
     fn reconcile(&mut self, s: &mut SessionSummary) {
         if let Some(f) = &s.facts {
-            if let Some((state, code, latest)) =
-                self.pending.remove(&(s.id.clone(), f.generation.clone()))
-                && latest.seq > f.seq
-            {
+            let same_generation = self.sessions.get(&s.id).and_then(|prev| prev.facts.as_ref())
+                .is_some_and(|prev| prev.generation == f.generation);
+            let mut latest = None;
+            self.pending.retain(|p| {
+                if p.id != s.id {
+                    return true;
+                }
+                if p.facts.generation != f.generation {
+                    // An in-flight snapshot can still describe the previously cached generation.
+                    return same_generation;
+                }
+                if p.facts.seq > f.seq {
+                    latest = Some((p.state, p.code, p.facts.clone()));
+                }
+                false
+            });
+            if let Some((state, code, facts)) = latest {
                 s.state = state;
                 s.exit_code = code;
-                s.facts = Some(latest);
+                s.facts = Some(facts);
             }
             if let Some(prev) = self.sessions.get(&s.id)
                 && let (Some(a), Some(b)) = (&prev.facts, &s.facts)
@@ -1245,7 +1279,8 @@ impl RemoteNodeClient {
             cache.reconcile(s);
         }
         cache.sessions = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
-        cache.pending.clear();
+        let NodeSnapshots { sessions: known, pending } = &mut *cache;
+        pending.retain(|p| known.contains_key(&p.id));
         Ok(sessions)
     }
 
@@ -1648,6 +1683,48 @@ mod tests {
         let old = TurnTracker::new("previous".into());
         assert!(!cache.observe("s", SessionState::Working, None, &Some(old.facts)));
         assert_eq!(cache.sessions["s"].exit_code, Some(7));
+    }
+
+    #[test]
+    fn cached_generation_waits_for_owner_before_applying_early_state() {
+        use crate::turn::TurnTracker;
+        use harbor_protocol::ProcessState;
+
+        let old = TurnTracker::new("old".into()).facts;
+        let mut summary: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": "s", "project_id": "p", "title": "test", "kind": "local_shell",
+            "node": {"kind": "local"}, "root_path": "/tmp", "command": "sh", "args": [],
+            "cwd": "/tmp", "created_at": "now", "state": "working", "facts": old,
+            "repos": [], "commands": [], "forwards": [], "archived": false
+        })).unwrap();
+        let mut cache = NodeSnapshots::default();
+        cache.sessions.insert(summary.id.clone(), summary.clone());
+        let mut tracker = TurnTracker::new("new".into());
+        let snapshot = Some(tracker.facts.clone());
+        tracker.terminate(ProcessState::Exited, Some(9));
+        let latest = Some(tracker.facts);
+        assert!(!cache.observe("s", SessionState::Exited, Some(9), &latest));
+        assert!(!cache.observe("s", SessionState::Working, None, &snapshot));
+        cache.reconcile(&mut summary);
+        assert_eq!(summary.facts, Some(old));
+        assert_eq!(cache.sessions["s"].state, SessionState::Working);
+        summary.facts = snapshot;
+        cache.reconcile(&mut summary);
+        assert_eq!(summary.facts, latest);
+        assert_eq!(summary.state, SessionState::Exited);
+        assert_eq!(summary.exit_code, Some(9));
+        assert!(cache.pending.is_empty());
+    }
+
+    #[test]
+    fn early_state_cache_evicts_oldest_generation() {
+        let mut cache = NodeSnapshots::default();
+        for i in 0..=MAX_PENDING_GENERATIONS {
+            let facts = crate::turn::TurnTracker::new(i.to_string()).facts;
+            cache.observe("s", SessionState::Working, None, &Some(facts));
+        }
+        assert_eq!(cache.pending.len(), MAX_PENDING_GENERATIONS);
+        assert_eq!(cache.pending.front().unwrap().facts.generation, "1");
     }
 
     #[test]

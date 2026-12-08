@@ -12,6 +12,7 @@ function parseDelimitedText(raw: string, delimiter: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let cell = "";
+  let rowStart = 0;
   let inQuotes = false;
 
   for (let i = 0; i < raw.length; i++) {
@@ -35,15 +36,13 @@ function parseDelimitedText(raw: string, delimiter: string): string[][] {
     } else if (ch === delimiter) {
       row.push(cell);
       cell = "";
-    } else if (ch === "\r") {
-      if (raw[i + 1] === "\n") i += 1;
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else if (ch === "\n") {
-      row.push(cell);
-      rows.push(row);
+    } else if (ch === "\r" || ch === "\n") {
+      if (i > rowStart) {
+        row.push(cell);
+        rows.push(row);
+      }
+      if (ch === "\r" && raw[i + 1] === "\n") i += 1;
+      rowStart = i + 1;
       row = [];
       cell = "";
     } else {
@@ -51,12 +50,12 @@ function parseDelimitedText(raw: string, delimiter: string): string[][] {
     }
   }
 
-  if (cell.length > 0 || row.length > 0) {
+  if (rowStart < raw.length) {
     row.push(cell);
     rows.push(row);
   }
 
-  return rows.filter((r) => !(r.length === 1 && r[0] === ""));
+  return rows;
 }
 
 export function CsvTableView({ content, delimiter = "," }: CsvTableViewProps) {

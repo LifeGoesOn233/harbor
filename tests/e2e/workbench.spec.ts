@@ -815,9 +815,27 @@ test.describe("Harbor Web Workbench", () => {
     await alphaPaneBox.locator('button[aria-label="Split Down"]').click();
     await expect(page.locator('.wb-split[data-split-direction="vertical"]')).toBeVisible();
 
-    await page.locator('button[aria-label="Maximize Terminal Stage"]').first().click();
+    const beforeSplit = await page.locator(".wb-pane:visible").count();
+    // Nest a horizontal split inside the vertical one so both axes must expand.
+    await page.locator(".wb-pane:visible").last().getByRole("button", { name: "Split Right" }).click();
+    await expect(page.locator(".wb-pane:visible")).toHaveCount(beforeSplit + 1);
+    const panesBefore = await page.locator(".wb-pane:visible").count();
+    const target = page.locator(".wb-pane:visible").last();
+    const targetId = await target.getAttribute("data-pane-id");
+    await target.getByRole("button", { name: "Maximize current tab" }).click();
+    await expect(page.locator(".wb-pane:visible")).toHaveCount(1);
+    await expect(page.locator(".wb-pane:visible")).toHaveAttribute("data-pane-id", targetId!);
+    await expect(page.locator(".wb-resizer:visible")).toHaveCount(0);
+    const bounds = (el: Element) => {
+      const { width, height } = el.getBoundingClientRect();
+      return [Math.round(width), Math.round(height)];
+    };
+    await expect.poll(() => page.locator(".wb-pane:visible").evaluate(bounds)).toEqual(
+      await page.locator(".wb-root").evaluate(bounds),
+    );
     await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeHidden();
-    await page.locator('button[aria-label="Restore Stage"]').first().click();
+    await page.getByRole("button", { name: "Restore layout" }).click();
+    await expect(page.locator(".wb-pane:visible")).toHaveCount(panesBefore);
     await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeVisible();
 
     // Approval jump from footer chip back to proj-beta-pinned's waiting session
@@ -853,6 +871,61 @@ test.describe("Harbor Web Workbench", () => {
     expect(bgTerm).toBe("#1a1b26");
     await modal.getByRole("button", { name: "Done" }).click();
   });
+
+  test("maximizing a single-column CSV preview hides the terminal and preserves quoted empty fields", async ({ page }) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    fs.writeFileSync(path.join(fixtures.alphaPath, "quoted-empty.csv"), 'value\r\n""\r\n\r\nmiddle\n\n""');
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    if (!(await page.locator(".terminal-pane-wrap:visible").count())) {
+      await launchSessionAndWait(page, () => page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
+    }
+    const terminalId = await page.locator(".terminal-pane-wrap:visible").first().getAttribute("data-session-id");
+    const terminal = page.locator(`.terminal-pane-wrap[data-session-id="${terminalId}"]`);
+    await page.locator(".tree-row", { hasText: "quoted-empty.csv" }).click();
+    const values = page.getByTestId("csv-table-viewer").locator("tbody tr td:last-child");
+    await expect(values).toHaveText(["", "middle", ""]);
+    await expect(terminal).toHaveCSS("display", "flex");
+    const preview = page.locator(".wb-pane.pane-preview");
+    await preview.getByRole("button", { name: "Maximize current tab" }).click();
+    // Check the terminal's own visible prop, even when its split parent is hidden.
+    await expect(terminal).toHaveCSS("display", "none");
+    await preview.getByRole("button", { name: "Restore layout" }).click();
+    await expect(terminal).toHaveCSS("display", "flex");
+  });
+
+  for (const kind of ["ssh", "remote_daemon"] as const) {
+    test(`new session inherits commands and forwards from the same ${kind} target`, async ({ page }) => {
+      const root = "/workspace/shared";
+      const nodes = kind === "ssh"
+        ? [{ kind, ssh_host: "builder-a" }, { kind, ssh_host: "builder-b" }]
+        : [{ kind, endpoint: "https://builder-b:4748" }, { kind, endpoint: "http://builder-b:4748" }];
+      const locations = nodes.map((node, i) => ({
+        id: `location-${i}`, label: `Location ${i}`, node, root_path: root,
+        commands: [{ name: "Build", cmd: `build-${i}` }],
+        forwards: [{ name: "web", remote_port: 8000 + i, local_port: 9000 + i }],
+      }));
+      const project = { id: "same-path", name: "Same path", locations, archived: false, pinned: false };
+      const node = kind === "ssh" ? nodes[1] : { kind, endpoint: "builder-b:4748///" };
+      const session = { id: "origin", project_id: project.id, title: "Origin", node, root_path: root,
+        kind: kind === "ssh" ? "remote_ssh_shell" : "remote_node_pty", state: "idle", archived: false,
+        args: [], commands: [], repos: [], forwards: [], command: "sh", cwd: root, exit_code: null };
+      await page.route("**/api/projects", route => route.fulfill({ json: [project] }));
+      await page.route("**/api/sessions", route => route.request().method() === "POST"
+        ? route.fulfill({ status: 400, json: { message: "Test captured launch" } })
+        : route.fulfill({ json: [session] }));
+      await gotoHarbor(page, vite.url);
+      const row = page.locator('.sidebar-session-row[data-session-id="origin"]');
+      await row.hover();
+      await row.getByRole("button", { name: `New session in ${root}` }).click();
+      const [launch] = await Promise.all([
+        page.waitForRequest(req => req.url().endsWith("/api/sessions") && req.method() === "POST"),
+        page.getByRole("button", { name: "Launch Session" }).click(),
+      ]);
+      expect(launch.postDataJSON()).toMatchObject({ node, root_path: root,
+        commands: locations[1].commands, forwards: locations[1].forwards });
+    });
+  }
 
   test("a TUI receives ordinary clicks but not the Ctrl-click used to open a link", async ({ page }) => {
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
