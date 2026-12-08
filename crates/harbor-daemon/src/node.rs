@@ -29,7 +29,7 @@ use harbor_protocol::{
     GitDiscardRequest, GitFileLineChangesResponse, GitLogResponse, GitStageRequest,
     GitStructuredDiffResponse, GitSyncRequest, HealthResponse, NodeCreateSessionRequest,
     NodeDiscoverResponse, NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse,
-    SessionSummary, WsClientEvent, WsServerEvent,
+    SessionFacts, SessionState, SessionSummary, WsClientEvent, WsServerEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -608,6 +608,67 @@ pub fn http_to_ws_url(endpoint: &str, path_suffix: &str) -> String {
     format!("{ws_base}{path_suffix}")
 }
 
+#[derive(Default)]
+struct NodeSnapshots {
+    sessions: HashMap<String, SessionSummary>,
+    // Events for sessions the control socket sees before their HTTP summaries arrive.
+    pending: HashMap<(String, String), (SessionState, Option<i32>, SessionFacts)>,
+}
+
+impl NodeSnapshots {
+    fn observe(
+        &mut self,
+        id: &str,
+        state: SessionState,
+        code: Option<i32>,
+        facts: &Option<SessionFacts>,
+    ) -> bool {
+        if let Some(s) = self.sessions.get_mut(id) {
+            if let (Some(old), Some(new)) = (&s.facts, facts)
+                && (old.generation != new.generation || old.seq > new.seq)
+            {
+                return false;
+            }
+            s.state = state;
+            s.exit_code = code;
+            s.facts.clone_from(facts);
+        } else if let Some(f) = facts {
+            let key = (id.to_owned(), f.generation.clone());
+            if self
+                .pending
+                .get(&key)
+                .is_some_and(|(_, _, old)| old.seq > f.seq)
+            {
+                return false;
+            }
+            self.pending.insert(key, (state, code, f.clone()));
+        }
+        true
+    }
+
+    fn reconcile(&mut self, s: &mut SessionSummary) {
+        if let Some(f) = &s.facts {
+            if let Some((state, code, latest)) =
+                self.pending.remove(&(s.id.clone(), f.generation.clone()))
+                && latest.seq > f.seq
+            {
+                s.state = state;
+                s.exit_code = code;
+                s.facts = Some(latest);
+            }
+            if let Some(prev) = self.sessions.get(&s.id)
+                && let (Some(a), Some(b)) = (&prev.facts, &s.facts)
+                && a.generation == b.generation
+                && a.seq > b.seq
+            {
+                s.state = prev.state;
+                s.exit_code = prev.exit_code;
+                s.facts.clone_from(&prev.facts);
+            }
+        }
+    }
+}
+
 /// Deduplicated Hub-side client for one remote `harbor-daemon --mode node` instance.
 pub struct RemoteNodeClient {
     pub endpoint: String,
@@ -616,7 +677,8 @@ pub struct RemoteNodeClient {
     connected: Arc<AtomicBool>,
     last_error: Arc<StdMutex<Option<String>>>,
     control_task: Mutex<Option<JoinHandle<()>>>,
-    snapshots: Arc<StdMutex<HashMap<String, SessionSummary>>>,
+    snapshots: Arc<StdMutex<NodeSnapshots>>,
+    snapshot_requests: Arc<Mutex<()>>,
 }
 
 impl RemoteNodeClient {
@@ -631,7 +693,11 @@ impl RemoteNodeClient {
         let ws_url = http_to_ws_url(&endpoint, "/node/ws");
         let connected = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(StdMutex::new(None::<String>));
-        let snapshots = Arc::new(StdMutex::new(HashMap::<String, SessionSummary>::new()));
+        let snapshots = Arc::new(StdMutex::new(NodeSnapshots::default()));
+        let snapshot_requests = Arc::new(Mutex::new(()));
+        let control_requests = snapshot_requests.clone();
+        let control_http = http.clone();
+        let control_endpoint = endpoint.clone();
         let snapshots_task = snapshots.clone();
         let connected_task = Arc::clone(&connected);
         let last_error_task = Arc::clone(&last_error);
@@ -666,6 +732,26 @@ impl RemoteNodeClient {
                 }
                 let _ = events_tx.send(WsServerEvent::NodesChanged);
 
+                {
+                    let _request = control_requests.lock().await;
+                    let old_projects: HashSet<_> = snapshots_task
+                        .lock()
+                        .expect("node snapshots")
+                        .sessions
+                        .values()
+                        .map(|s| s.project_id.clone())
+                        .collect();
+                    if let Ok(fresh) =
+                        Self::fetch_sessions(&control_http, &control_endpoint, &snapshots_task)
+                            .await
+                    {
+                        let mut projects = old_projects;
+                        projects.extend(fresh.into_iter().map(|s| s.project_id));
+                        for project_id in projects {
+                            let _ = events_tx.send(WsServerEvent::SessionsChanged { project_id });
+                        }
+                    }
+                }
                 let (mut sink, mut stream) = ws_stream.split();
                 loop {
                     tokio::select! {
@@ -681,10 +767,7 @@ impl RemoteNodeClient {
                                 Some(Ok(TungsteniteMsg::Text(txt))) => {
                                     if let Ok(evt) = serde_json::from_str::<WsServerEvent>(&txt) {
                                         if let WsServerEvent::SessionStateChanged { session_id, state, exit_code, facts } = &evt
-                                            && let Some(s) = snapshots_task.lock().expect("node snapshots").get_mut(session_id) {
-                                            if let (Some(old), Some(new)) = (&s.facts, facts) && old.generation == new.generation && old.seq > new.seq { continue; }
-                                            s.state = *state; s.exit_code = *exit_code; s.facts = facts.clone();
-                                        }
+                                            && !snapshots_task.lock().expect("node snapshots").observe(session_id, *state, *exit_code, facts) { continue; }
                                         match evt {
                                             WsServerEvent::SessionsChanged { .. }
                                             | WsServerEvent::SessionStateChanged { .. }
@@ -727,6 +810,7 @@ impl RemoteNodeClient {
             connected,
             last_error,
             snapshots,
+            snapshot_requests,
             control_task: Mutex::new(Some(task)),
         }
     }
@@ -1129,9 +1213,17 @@ impl RemoteNodeClient {
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String> {
-        let res = self
-            .http
-            .get(format!("{}/node/sessions", self.endpoint))
+        let _request = self.snapshot_requests.lock().await;
+        Self::fetch_sessions(&self.http, &self.endpoint, &self.snapshots).await
+    }
+
+    async fn fetch_sessions(
+        http: &reqwest::Client,
+        endpoint: &str,
+        snapshots: &StdMutex<NodeSnapshots>,
+    ) -> Result<Vec<SessionSummary>, String> {
+        let res = http
+            .get(format!("{endpoint}/node/sessions"))
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -1145,22 +1237,15 @@ impl RemoteNodeClient {
             .map_err(|e| format!("Invalid sessions response: {e}"))?;
         for s in &mut sessions {
             s.node = NodeRef::RemoteDaemon {
-                endpoint: self.endpoint.clone(),
+                endpoint: endpoint.to_owned(),
             };
         }
-        let mut cache = self.snapshots.lock().expect("node snapshots");
+        let mut cache = snapshots.lock().expect("node snapshots");
         for s in &mut sessions {
-            if let Some(prev) = cache.get(&s.id)
-                && let (Some(a), Some(b)) = (&prev.facts, &s.facts)
-                && a.generation == b.generation
-                && a.seq > b.seq
-            {
-                s.state = prev.state;
-                s.exit_code = prev.exit_code;
-                s.facts = prev.facts.clone();
-            }
+            cache.reconcile(s);
         }
-        *cache = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
+        cache.sessions = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
+        cache.pending.clear();
         Ok(sessions)
     }
 
@@ -1168,6 +1253,7 @@ impl RemoteNodeClient {
         &self,
         req: NodeCreateSessionRequest,
     ) -> Result<SessionSummary, String> {
+        let _request = self.snapshot_requests.lock().await;
         let res = self
             .http
             .post(format!("{}/node/sessions", self.endpoint))
@@ -1185,14 +1271,14 @@ impl RemoteNodeClient {
         summary.node = NodeRef::RemoteDaemon {
             endpoint: self.endpoint.clone(),
         };
-        self.snapshots
-            .lock()
-            .expect("node snapshots")
-            .insert(summary.id.clone(), summary.clone());
+        let mut cache = self.snapshots.lock().expect("node snapshots");
+        cache.reconcile(&mut summary);
+        cache.sessions.insert(summary.id.clone(), summary.clone());
         Ok(summary)
     }
 
     pub async fn kill_session(&self, id: Uuid) -> Result<(bool, Option<SessionSummary>), String> {
+        let _request = self.snapshot_requests.lock().await;
         let res = self
             .http
             .delete(format!("{}/node/sessions/{id}", self.endpoint))
@@ -1208,6 +1294,7 @@ impl RemoteNodeClient {
         self.snapshots
             .lock()
             .expect("node snapshots")
+            .sessions
             .remove(&id.to_string());
         if res.status() == StatusCode::NO_CONTENT {
             return Ok((true, None));
@@ -1370,6 +1457,7 @@ impl NodeManager {
                         .snapshots
                         .lock()
                         .expect("node snapshots")
+                        .sessions
                         .values()
                         .cloned(),
                 );
@@ -1421,7 +1509,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn reconnect_uses_owner_snapshot_without_replaying_notifications() {
-        use harbor_protocol::{SessionState, TurnState};
+        use harbor_protocol::TurnState;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let node = NodeRuntime::open(std::env::temp_dir(), endpoint.clone());
@@ -1508,12 +1596,27 @@ mod tests {
         assert_eq!(stale, before);
         online.send(true).unwrap();
         wait_connected(true).await;
-        let fresh = nodes
-            .sync_sessions(&endpoints)
-            .await
-            .remove(0)
-            .facts
-            .unwrap();
+        let fresh = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    WsServerEvent::SessionsChanged { .. } => {
+                        let cache = client.snapshots.lock().unwrap();
+                        if let Some(facts) = cache
+                            .sessions
+                            .get(&session.id)
+                            .and_then(|s| s.facts.clone())
+                            && facts.turn == TurnState::Ended
+                        {
+                            break facts;
+                        }
+                    }
+                    WsServerEvent::SessionNotification { .. } => panic!("replayed notification"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(fresh.generation, before.generation);
         assert!(fresh.seq > before.seq && fresh.last_turn_outcome.is_some());
         assert_eq!(fresh.turn, TurnState::Ended);
@@ -1523,6 +1626,28 @@ mod tests {
         nodes.shutdown_all().await;
         node.shutdown();
         server.abort();
+    }
+
+    #[test]
+    fn initial_summary_keeps_early_events_from_its_own_generation() {
+        use crate::turn::TurnTracker;
+        use harbor_protocol::ProcessState;
+        let mut cache = NodeSnapshots::default();
+        let mut tracker = TurnTracker::new("current".into());
+        let mut summary: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": "s", "project_id": "p", "title": "test", "kind": "local_shell",
+            "node": {"kind": "local"}, "root_path": "/tmp", "command": "sh", "args": [],
+            "cwd": "/tmp", "created_at": "now", "state": "working", "facts": tracker.facts,
+            "repos": [], "commands": [], "forwards": [], "archived": false
+        })).unwrap();
+        tracker.terminate(ProcessState::Exited, Some(7));
+        assert!(cache.observe("s", SessionState::Exited, Some(7), &Some(tracker.facts.clone())));
+        cache.reconcile(&mut summary);
+        assert_eq!(summary.facts, Some(tracker.facts));
+        cache.sessions.insert("s".into(), summary);
+        let old = TurnTracker::new("previous".into());
+        assert!(!cache.observe("s", SessionState::Working, None, &Some(old.facts)));
+        assert_eq!(cache.sessions["s"].exit_code, Some(7));
     }
 
     #[test]

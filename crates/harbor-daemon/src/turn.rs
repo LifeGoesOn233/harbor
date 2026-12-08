@@ -13,6 +13,7 @@ pub struct TurnTracker {
     completed: bool,
     provider_turn: bool,
     completed_ids: HashSet<String>,
+    retired_requests: HashSet<String>,
     completion_source: TurnSource,
     merged_echo: bool,
 }
@@ -36,6 +37,7 @@ impl TurnTracker {
             completed: false,
             provider_turn: false,
             completed_ids: HashSet::new(),
+            retired_requests: HashSet::new(),
             completion_source: TurnSource::None,
             merged_echo: false,
         }
@@ -66,6 +68,14 @@ impl TurnTracker {
         self.facts.seq += 1;
     }
 
+    pub fn accepts(&self, turn: TurnState, id: Option<&str>, request: Option<&str>) -> bool {
+        let different = id.is_some() && id != self.facts.turn_id.as_deref();
+        self.facts.process == ProcessState::Running
+            && !id.is_some_and(|id| self.completed_ids.contains(id))
+            && !(different && turn != TurnState::Working && self.provider_turn && !self.completed)
+            && (different || !request.is_some_and(|id| self.retired_requests.contains(id)))
+    }
+
     /// Return a notification only for a newly observed request or result. A producer
     /// without a reliable start/ID keeps its native Stop notifications, not global
     /// same-state deduplication. Different sources closing the same turn are merged.
@@ -78,17 +88,20 @@ impl TurnTracker {
         result: Option<TurnResult>,
         now: i64,
     ) -> bool {
+        if !self.accepts(turn, turn_id, request_id) {
+            return false;
+        }
         let f = &mut self.facts;
-        if f.process != ProcessState::Running
-            || turn_id.is_some_and(|id| self.completed_ids.contains(id))
-        {
-            return false;
-        }
         let different = turn_id.is_some() && turn_id != f.turn_id.as_deref();
-        if different && turn != TurnState::Working && self.provider_turn && !self.completed {
-            return false;
+        let new_turn =
+            different || (turn == TurnState::Working && (self.completed || !self.bounded));
+        if new_turn {
+            self.retired_requests.clear();
         }
-        if turn == TurnState::Working && (different || self.completed || !self.bounded) {
+        if self.completed && turn != TurnState::Ended {
+            self.merged_echo = true;
+        }
+        if turn == TurnState::Working && new_turn {
             self.bounded = true;
             self.completed = false;
             if different
@@ -111,11 +124,17 @@ impl TurnTracker {
         }
         let notify = match turn {
             TurnState::Ended => {
-                if self.completed && self.bounded {
-                    return false;
-                }
-                if self.completed && !self.merged_echo && self.completion_source != source {
-                    self.merged_echo = true;
+                let echo = self.completed && !self.merged_echo && self.completion_source != source;
+                if self.completed && (self.bounded || echo) {
+                    self.merged_echo |= echo;
+                    if let (Some(outcome), Some(result)) = (&mut f.last_turn_outcome, result)
+                        && outcome.result == TurnResult::Finished
+                        && result != outcome.result
+                    {
+                        outcome.result = result;
+                        f.source = source;
+                        f.seq += 1;
+                    }
                     return false;
                 }
                 self.completed = true;
@@ -160,6 +179,12 @@ impl TurnTracker {
             || notify
             || f.source == TurnSource::None
         {
+            if !new_turn
+                && f.request_id != req
+                && let Some(old) = &f.request_id
+            {
+                self.retired_requests.insert(old.clone());
+            }
             f.turn = turn;
             f.request_id = req;
             f.source = source;
@@ -216,6 +241,24 @@ mod tests {
         t.activity(false, 12);
         assert!(!t.observe(Working, Hook, None, None, None, 13));
         assert_eq!(t.facts, snapshot);
+    }
+
+    #[test]
+    fn stale_requests_and_intervening_idle_do_not_hide_new_outcomes() {
+        let mut t = TurnTracker::new("g".into());
+        assert!(t.observe(Ended, Osc7501, None, None, None, 1));
+        t.observe(Idle, Osc7501, None, None, None, 2);
+        assert!(t.observe(Ended, Hook, None, None, Some(TurnResult::Failed), 3));
+        assert_eq!(
+            t.facts.last_turn_outcome.as_ref().unwrap().result,
+            TurnResult::Failed
+        );
+        t.observe(Working, Hook, Some("turn"), None, None, 4);
+        assert!(t.observe(Approval, Hook, Some("turn"), Some("a"), None, 5));
+        assert!(t.observe(Approval, Hook, Some("turn"), Some("b"), None, 6));
+        let current = t.facts.clone();
+        assert!(!t.observe(Approval, Hook, Some("turn"), Some("a"), None, 7));
+        assert_eq!(current, t.facts);
     }
 
     #[test]

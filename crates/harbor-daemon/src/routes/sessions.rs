@@ -68,23 +68,10 @@ pub(super) async fn collect_all_sessions(
                 .entry(live.id.clone())
                 .and_modify(|prev| {
                     let mut merged = live.clone();
-                    if title_locked || live.title.trim().is_empty() {
-                        if !prev.title.is_empty() {
-                            merged.title = prev.title.clone();
-                        }
-                    } else if live.title != prev.title {
+                    if !title_locked && !live.title.trim().is_empty() && live.title != prev.title {
                         unlocked_titles.push((live.id.clone(), live.title.clone()));
                     }
-                    if merged.commands.is_empty() {
-                        merged.commands = prev.commands.clone();
-                    }
-                    if merged.forwards.is_empty() {
-                        merged.forwards = prev.forwards.clone();
-                    }
-                    if merged.repos.is_empty() {
-                        merged.repos = prev.repos.clone();
-                    }
-                    merged.archived = prev.archived;
+                    merge_remote_metadata(&mut merged, prev, title_locked);
                     *prev = merged;
                 })
                 .or_insert(live);
@@ -100,6 +87,22 @@ pub(super) async fn collect_all_sessions(
     }
     out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     out
+}
+
+fn merge_remote_metadata(live: &mut SessionSummary, stored: &SessionSummary, title_locked: bool) {
+    if (title_locked || live.title.trim().is_empty()) && !stored.title.is_empty() {
+        live.title.clone_from(&stored.title);
+    }
+    if live.commands.is_empty() {
+        live.commands.clone_from(&stored.commands);
+    }
+    if live.forwards.is_empty() {
+        live.forwards.clone_from(&stored.forwards);
+    }
+    if live.repos.is_empty() {
+        live.repos.clone_from(&stored.repos);
+    }
+    live.archived = stored.archived;
 }
 
 pub(super) async fn list_sessions(
@@ -128,7 +131,10 @@ pub(super) async fn resolve_session_summary(
     let endpoints = state.remote_node_endpoints();
     if !endpoints.is_empty() {
         let remote_sessions = state.nodes.sync_sessions(&endpoints).await;
-        if let Some(live) = remote_sessions.into_iter().find(|s| s.id == id) {
+        if let Some(mut live) = remote_sessions.into_iter().find(|s| s.id == id) {
+            if let Ok(Some(stored)) = state.get_stored_session(id) {
+                merge_remote_metadata(&mut live, &stored, state.is_session_title_locked(id));
+            }
             return Ok(state.hydrate_session(live).await);
         }
     }
@@ -312,7 +318,21 @@ async fn spawn_resolved_session(
         &summary.commands,
         &summary.forwards,
     );
-    let _ = state.upsert_session(&summary);
+    state
+        .upsert_session(&summary)
+        .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
+    // The PTY may already have exited before the initial database insert.
+    if let Ok(id) = Uuid::parse_str(&summary.id)
+        && let Some(live) = state.pty.session_summary(id)
+        && let Some(f) = live.facts
+        && f.process != harbor_protocol::ProcessState::Running
+        && summary
+            .facts
+            .as_ref()
+            .is_some_and(|initial| initial.generation == f.generation)
+    {
+        state.persist_terminal_facts(&summary.id, &f);
+    }
     let _ = state.events_tx.send(WsServerEvent::ProjectsChanged);
     let _ = state.events_tx.send(WsServerEvent::SessionsChanged {
         project_id: project.id.clone(),
@@ -351,12 +371,15 @@ async fn kill_live_session(
     }
     // A restarted Hub may know the owner from storage before its first successful list.
     let remote = state.nodes.client_for_session(uuid).or_else(|| {
-        match state
-            .get_stored_session(&uuid.to_string())
-            .ok()
-            .flatten()?
-            .node
+        let stored = state.get_stored_session(&uuid.to_string()).ok().flatten()?;
+        if stored
+            .facts
+            .as_ref()
+            .is_some_and(|f| f.process == harbor_protocol::ProcessState::Stopped)
         {
+            return None;
+        }
+        match stored.node {
             NodeRef::RemoteDaemon { endpoint } => Some(state.nodes.client_for(&endpoint)),
             _ => None,
         }
@@ -424,7 +447,7 @@ pub(super) async fn restart_session(
 ) -> Result<Json<SessionSummary>, ApiErr> {
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
-    let prev = resolve_session_summary(&state, &id).await?;
+    let mut prev = resolve_session_summary(&state, &id).await?;
     let project = state
         .get_project(&prev.project_id)
         .await
@@ -437,7 +460,8 @@ pub(super) async fn restart_session(
             )
         })?;
 
-    let _ = kill_live_session(&state, uuid).await?;
+    let (_, stopped) = kill_live_session(&state, uuid).await?;
+    record_stopped(&state, &mut prev, stopped)?;
 
     let resume = body.map(|b| b.0.resume).unwrap_or(false);
     let cwd_rel = if matches!(prev.node, NodeRef::Local | NodeRef::RemoteDaemon { .. })
