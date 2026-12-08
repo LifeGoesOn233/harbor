@@ -1,6 +1,15 @@
 # Agent 状态与工作台图标调研
 
-2026-12-07 · 研究基线 `7b527ec` · 方案待评审
+2026-12-07 调研，2026-12-08 实施。下文的现状、采样与接口草案以研究基线 `7b527ec` 为准。
+
+## 实施结果
+
+- **A · 菜单。** Project、侧栏 Session 和终端正文使用与 Tab、文件菜单一致的 Lucide 动作图标。右击目标、字号和菜单布局有浏览器回归。[工作台回归](../tests/e2e/workbench.spec.ts)
+- **B1 / B2 · 信号与轮次。** daemon 解析旧分号和原生冒号格式；原生回复字段不进入通知。普通输入、重绘及静默只影响活动记录。顶层开始信号或供应商 ID 能识别轮次时，重复结束只通知一次。协议保留无可靠边界的旧 Stop 行为。[OSC 解析](../crates/harbor-daemon/src/osc.rs) · [轮次跟踪](../crates/harbor-daemon/src/turn.rs) · [两轮通知回归](../tests/e2e/claude-stop-workbench.spec.ts)
+- **C · 协议。** 执行端按进程生成代次，HTTP 快照与 WS 增量携带相同结构的可选 `facts`。Remote Node 重连后恢复当前快照。旧客户端可以读取 `state`，旧 Hub 也可以驱动新版侧栏。[协议](protocol.md) · [Node 重连](../tests/e2e/remote-node.spec.ts) · [旧 Hub 兼容](../tests/e2e/daemon-profiles.spec.ts)
+- **D · 展示。** 侧栏、Tab、States 和命令面板使用统一状态映射。每个客户端单独确认最近结果，`done → idle` 后后台客户端仍能看到 Done。聚焦终端抑制桌面提醒。形状和标签区分等待回答、审批和阻塞，减少动态效果时保留静态标识。[双客户端回归](../tests/e2e/session-status-workbench.spec.ts) · [视觉规范](DESIGN.md)
+
+供应商采样范围见下表。各 CLI 的真实工具审批、模型主动提问、取消和异常仍按版本逐项取证。`7501;?` 应答保持关闭；Claude 沿用调用级 hook。
 
 ## 建议先做什么
 

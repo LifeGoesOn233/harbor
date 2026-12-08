@@ -79,8 +79,9 @@ test("legacy Hub snapshots and state events render without turn facts", async ({
     else if (pathname === "/api/sessions") await route.fulfill({ json: [session] });
     else if (pathname === `/api/sessions/${session.id}/git/status`) {
       await route.fulfill({ json: { project_id: project.id, session_id: session.id, repos: [] } });
-    }
-    else return false;
+    } else if (pathname === `/api/sessions/${session.id}/fs/list`) {
+      await route.fulfill({ json: { rel_path: "", entries: [] } });
+    } else return false;
     return true;
   }, ws => { socket = ws; });
   const row = page.locator(`[data-session-id="${session.id}"].sidebar-session-row`);

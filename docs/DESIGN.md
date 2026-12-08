@@ -26,6 +26,12 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 
 ---
 
+### Session 状态图标
+
+侧栏、Tab、States 和命令面板复用同一套 Lucide 图形和可访问名称。需要回答用问句气泡，审批用盾牌，阻塞用禁止符号。明确执行中用开口环，每 1.1 秒旋转一周，减少动态效果时显示静态环。其余状态均保持静止。
+
+完成用圆勾，轮次失败用圆叉，中断用暂停。进程主动停止用方块，正常退出用退出门，非零退出用八角警示并显示退出码。轮次未知但进程存活时使用终端图形和 Running，连接中断用断开插头。侧栏显示文字，紧凑入口保留图形的可访问名称；折叠 Project 仍显示待处理数量。[共享图标与标签](../apps/web/src/components/SessionStateBadge.tsx)
+
 ## 2. Color Tokens & Concentric Geometry (Warm Obsidian)
 
 | Role | Token | Hex / Value |
