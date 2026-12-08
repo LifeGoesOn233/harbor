@@ -13,27 +13,29 @@ import {
   X,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useState } from "react";
-import type { NodeRef, Project, SessionState, SessionSummary } from "../generated";
+import type { NodeRef, Project, SessionSummary } from "../generated";
 import { ViewportContextMenu } from "./ViewportContextMenu";
 import { ProjectIcon, ProjectIconDialog } from "./ProjectIcon";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
-import { SessionStateGlyph, SessionStatePill } from "./SessionStateBadge";
+import { SessionStateGlyph, SessionStatePill, sessionStateLabel } from "./SessionStateBadge";
+
+import { needsAttention, useDisplayState, type DisplayState } from "../utils/sessionStatus";
 
 type SidebarViewMode = "projects" | "states" | "archived";
 
 interface StateGroupDef {
-  id: "needs_input" | "working" | "done" | "idle";
+  id: "needs_input" | "working" | "done" | "idle" | "ended" | "offline";
   label: string;
-  states: SessionState[];
+  states: DisplayState[];
   dotClass: string;
 }
 
 const STATE_GROUPS: readonly StateGroupDef[] = [
   {
     id: "needs_input",
-    label: "Needs Input",
-    states: ["waiting_approval"],
-    dotClass: "dot-warn dot-pulse",
+    label: "Needs attention",
+    states: ["waiting_approval", "needs_input", "blocked"],
+    dotClass: "dot-warn",
   },
   {
     id: "working",
@@ -43,14 +45,26 @@ const STATE_GROUPS: readonly StateGroupDef[] = [
   },
   {
     id: "done",
-    label: "Done",
-    states: ["done"],
+    label: "Turn ended",
+    states: ["done", "failed", "interrupted"],
     dotClass: "dot-done",
   },
   {
     id: "idle",
-    label: "Idle / Stopped",
-    states: ["idle", "stopped", "exited"],
+    label: "Idle / Running",
+    states: ["idle", "running"],
+    dotClass: "dot-idle",
+  },
+  {
+    id: "ended",
+    label: "Process ended",
+    states: ["stopped", "exited"],
+    dotClass: "dot-idle",
+  },
+  {
+    id: "offline",
+    label: "Disconnected",
+    states: ["offline"],
     dotClass: "dot-idle",
   },
 ];
@@ -161,6 +175,7 @@ export const LeftSidebar = memo(function LeftSidebar({
     id: string;
     value: string;
   } | null>(null);
+  const statusFor = useDisplayState();
   const [iconProjectId, setIconProjectId] = useState<string | null>(null);
   const iconProject = projects.find(project => project.id === iconProjectId);
   const [ctxMenu, setCtxMenu] = useState<
@@ -257,6 +272,7 @@ export const LeftSidebar = memo(function LeftSidebar({
 
   const renderSessionRow = (s: SessionSummary, opts?: { showProject?: boolean }) => {
     const locMeta = sessionLocationMeta(s);
+    const status = statusFor(s);
     const isStopped = s.state === "stopped" || s.state === "exited";
     const projName = opts?.showProject ? projectMap.get(s.project_id)?.name : undefined;
     return (
@@ -267,6 +283,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         className={`sidebar-session-row ${s.id === activeSessionId ? "active" : ""}`}
         data-session-id={s.id}
         data-session-state={s.state}
+        data-session-status={status}
         data-session-archived={s.archived ? "true" : "false"}
         draggable={editing?.id !== s.id && !s.archived && s.project_id === activeProjectId}
         onDragStart={(e) => {
@@ -299,7 +316,7 @@ export const LeftSidebar = memo(function LeftSidebar({
             onSelectSession(s.project_id, s.id);
           }
         }}
-        title={`${s.title} (${s.state}) — ${s.root_path}`}
+        title={`${s.title} (${sessionStateLabel(status, s.exit_code)}) — ${s.root_path}`}
       >
         <div className="sidebar-session-top">
           <span
@@ -311,7 +328,7 @@ export const LeftSidebar = memo(function LeftSidebar({
               flex: "1 1 auto",
             }}
           >
-            <SessionStateGlyph state={s.state} exitCode={s.exit_code} />
+            <SessionStateGlyph state={status} exitCode={s.exit_code} />
             {editing?.kind === "session" && editing.id === s.id ? (
               <input
                 className="inline-rename-input"
@@ -344,7 +361,7 @@ export const LeftSidebar = memo(function LeftSidebar({
             {locMeta.badge && <span className="kbd">{locMeta.badge}</span>}
           </span>
           <span className="session-state-pill-wrap">
-            <SessionStatePill state={s.state} exitCode={s.exit_code} />
+            <SessionStatePill state={status} exitCode={s.exit_code} />
           </span>
           <span className="row-action-tray">
             <button
@@ -472,7 +489,7 @@ export const LeftSidebar = memo(function LeftSidebar({
           ) : (
             <div className="state-view-list">
               {STATE_GROUPS.map((group) => {
-                const items = activeSessions.filter((s) => group.states.includes(s.state));
+                const items = activeSessions.filter((s) => group.states.includes(statusFor(s)));
                 if (items.length === 0) return null;
                 const isGroupCollapsed = Boolean(collapsedStateGroups[group.id]);
                 return (
@@ -616,10 +633,10 @@ export const LeftSidebar = memo(function LeftSidebar({
             const projectSessions = activeSessions.filter((s) => s.project_id === project.id);
             const hasSessions = projectSessions.length > 0;
             const waitingCount = projectSessions.filter(
-              (s) => s.state === "waiting_approval",
+              (s) => needsAttention(statusFor(s)),
             ).length;
-            const workingCount = projectSessions.filter((s) => s.state === "working").length;
-            const doneCount = projectSessions.filter((s) => s.state === "done").length;
+            const workingCount = projectSessions.filter((s) => statusFor(s) === "working").length;
+            const doneCount = projectSessions.filter((s) => statusFor(s) === "done").length;
             const errCount = projectSessions.filter(
               (s) => s.state === "exited" && s.exit_code !== null && s.exit_code !== 0,
             ).length;
@@ -767,9 +784,9 @@ export const LeftSidebar = memo(function LeftSidebar({
                           {waitingCount > 0 && (
                             <span
                               className="state-chip state-chip-warn"
-                              title={`${waitingCount} awaiting approval`}
+                              title={`${waitingCount} needing attention`}
                             >
-                              <span className="dot dot-warn dot-pulse" />
+                              <span className="dot dot-warn" />
                               {waitingCount}
                             </span>
                           )}

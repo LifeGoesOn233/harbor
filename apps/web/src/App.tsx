@@ -23,6 +23,7 @@ import {
   sendDesktopNotification,
   type DaemonProfile,
 } from "./api/client";
+import { SessionStatusContext, useReadResults, needsAttention, displayState } from "./utils/sessionStatus";
 import { CommandPalette } from "./components/CommandPalette";
 import { CreateProjectModal } from "./components/CreateProjectModal";
 import { DaemonSwitcherPopover } from "./components/DaemonSwitcherPopover";
@@ -265,14 +266,38 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
     [schedulePersistLayouts],
   );
 
+  const snapshotRequest = useRef(0);
+  const appliedSnapshot = useRef(0);
+  const refreshSessionList = useCallback(async () => {
+    const hub = getActiveDaemonProfile();
+    const request = ++snapshotRequest.current;
+    const initial = new Map(sessionsRef.current.map(s => [s.id, s.facts?.generation]));
+    const snapshot = await harborApi.listSessions();
+    if (hub !== getActiveDaemonProfile() || request < appliedSnapshot.current) return;
+    appliedSnapshot.current = request;
+    setSessions(current => {
+      const live = new Map(current.map(s => [s.id, s]));
+      return snapshot.map(row => {
+        const previous = live.get(row.id);
+        const facts = previous?.facts;
+        if (!previous || !facts) return row;
+        // WS can deliver a later state (or a restart) while the list is in flight.
+        const advanced = row.facts?.generation === facts.generation
+          ? row.facts.seq < facts.seq
+          : initial.get(row.id) !== facts.generation;
+        return advanced ? { ...row, state: previous.state, exit_code: previous.exit_code, facts } : row;
+      });
+    });
+  }, []);
+
   const refreshData = useCallback(async () => {
     const hub = getActiveDaemonProfile();
     try {
-      const [h, ps, prs, ss, hosts, fonts, rt] = await Promise.all([
+      const [h, ps, prs, , hosts, fonts, rt] = await Promise.all([
         harborApi.health(),
         harborApi.listProjects(),
         harborApi.listPresets(),
-        harborApi.listSessions(),
+        refreshSessionList(),
         harborApi.listSshHosts().catch(() => [] as SshHostEntry[]),
         harborApi.listFonts().catch(() => [] as string[]),
         harborApi.runtimeStatus().catch(() => null),
@@ -281,7 +306,6 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
       setHealth(h);
       setProjects(ps);
       setPresets(prs);
-      setSessions(ss);
       setSshHosts(hosts);
       setSystemFonts(fonts);
       setRuntimeStatus(rt);
@@ -294,17 +318,15 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
       setHealth(null);
       setRuntimeStatus(null);
     }
-  }, []);
+  }, [refreshSessionList]);
 
   const refreshSessions = useCallback(async () => {
     try {
-      const hub = getActiveDaemonProfile();
-      const ss = await harborApi.listSessions();
-      if (hub === getActiveDaemonProfile()) setSessions(ss);
+      await refreshSessionList();
     } catch {
       // ignore transient errors
     }
-  }, []);
+  }, [refreshSessionList]);
 
   const refreshRuntimeStatus = useCallback(async () => {
     try {
@@ -329,13 +351,15 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
         void refreshSessions();
         void refreshRuntimeStatus();
       } else if (evt.type === "nodes_changed") {
+        void refreshSessions();
         void refreshRuntimeStatus();
       } else if (evt.type === "session_state_changed") {
         if (evt.state === "exited") void refreshRuntimeStatus();
         setSessions((prev) =>
           prev.map((s) =>
             s.id === evt.session_id
-              ? { ...s, state: evt.state, exit_code: evt.exit_code }
+              ? (s.facts && evt.facts?.generation === s.facts.generation && evt.facts.seq < s.facts.seq
+                ? s : { ...s, state: evt.state, exit_code: evt.exit_code, facts: evt.facts })
               : s,
           ),
         );
@@ -422,6 +446,15 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
       : null;
   // The paste target may outlive its tab; suppress notifications only for the terminal being viewed.
   focusedTerminalIdRef.current = focusedTerminalTabSession?.id ?? null;
+  const offlineNodes = useMemo(() => new Set(runtimeStatus?.nodes.filter(n => !n.connected).map(n => n.endpoint)), [runtimeStatus]);
+  const isOffline = useCallback((s: SessionSummary) => {
+    if (!wsConnected) return true;
+    if (s.node.kind !== "remote_daemon") return false;
+    const endpoint = s.node.endpoint.replace(/\/+$/, "");
+    return offlineNodes.has(endpoint.includes("://") ? endpoint : `http://${endpoint}`);
+  }, [wsConnected, offlineNodes]);
+  const readResults = useReadResults(activeDaemonProfile.url, focusedTerminalTabSession && !isOffline(focusedTerminalTabSession) ? focusedTerminalTabSession : null);
+  const statusFor = useCallback((s: SessionSummary) => isOffline(s) ? "offline" : displayState(s, readResults), [isOffline, readResults]);
   const lastFocusedTerminal = currentLayout.lastFocusedSessionId
     ? (activeProjectSessions.find((s) => s.id === currentLayout.lastFocusedSessionId) ?? null)
     : null;
@@ -1122,10 +1155,10 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
     [focusedActiveTab, focusedSession?.id],
   );
 
-  const waitingSessions = sessions.filter((s) => s.state === "waiting_approval" && !s.archived);
+  const waitingSessions = sessions.filter((s) => needsAttention(statusFor(s)) && !s.archived);
 
   const handleJumpNextApproval = useCallback(() => {
-    const waiting = sessions.filter((s) => s.state === "waiting_approval" && !s.archived);
+    const waiting = sessions.filter((s) => needsAttention(statusFor(s)) && !s.archived);
     if (waiting.length === 0) return;
     const currIdx = waiting.findIndex((s) => s.id === focusedSession?.id);
     const target = waiting[(currIdx + 1) % waiting.length];
@@ -1133,7 +1166,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
     updateProjectLayout(target.project_id, (prev) =>
       focusOrOpenTerminalTab(prev, target.id, { preview: false }),
     );
-  }, [sessions, focusedSession?.id, updateProjectLayout]);
+  }, [sessions, statusFor, focusedSession?.id, updateProjectLayout]);
 
   const toggleLeftSidebar = useCallback(() => {
     setStageMaximized(false);
@@ -1586,6 +1619,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
     activeProject;
 
   return (
+    <SessionStatusContext.Provider value={statusFor}>
     <div className="harbor-shell">
       <header
         className={`topbar ${isMacDesktop ? "mac-inset" : ""}`}
@@ -2132,10 +2166,10 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
               type="button"
               className="status-btn status-approval"
               onClick={handleJumpNextApproval}
-              title={`Jump to next session awaiting approval (${formatShortcut("nextApproval")})`}
+              title={`Jump to next session needing attention (${formatShortcut("nextApproval")})`}
             >
-              <span className="dot dot-warn dot-pulse" />
-              {waitingSessions.length} waiting approval
+              <span className="dot dot-warn" />
+              {waitingSessions.length} need attention
             </button>
           )}
         </div>
@@ -2300,6 +2334,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
         onClose={() => setShowSessionModal(false)}
       />
     </div>
+    </SessionStatusContext.Provider>
   );
 }
 

@@ -224,7 +224,7 @@
   }
 }
 
-.sidebar-session-row[data-session-state="waiting_approval"] {
+.sidebar-session-row:is([data-session-status="waiting_approval"], [data-session-status="needs_input"], [data-session-status="blocked"]) {
   background: rgba(240, 180, 76, 0.09);
   border-color: rgba(240, 180, 76, 0.22);
 }
