@@ -179,6 +179,12 @@
   overflow: hidden;
 }
 
+/* Keep hidden editors and terminals mounted; the split tree and its ratios stay intact. */
+[data-tab-maximized="true"] .wb-split-child:not(:has(.wb-pane.focused)),
+[data-tab-maximized="true"] .wb-resizer {
+  display: none;
+}
+
 .wb-split-horizontal {
   flex-direction: row;
 }

@@ -1067,13 +1067,14 @@ export function WorkbenchStage({
                 className={`icon-btn tab-action-secondary ${stageMaximized ? "active" : ""}`}
                 onClick={(e) => {
                   e.stopPropagation();
+                  onFocusPane(pane.id);
                   onToggleMaximizeStage();
                 }}
-                aria-label={stageMaximized ? "Restore Stage" : "Maximize Terminal Stage"}
+                aria-label={stageMaximized ? "Restore layout" : "Maximize current tab"}
                 title={
                   stageMaximized
-                    ? "Restore sidebars (Ctrl+Shift+M)"
-                    : "Maximize workbench stage (Ctrl+Shift+M)"
+                    ? "Restore layout (Ctrl+Shift+M)"
+                    : "Maximize current tab (Ctrl+Shift+M)"
                 }
               >
                 {stageMaximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
@@ -1175,7 +1176,7 @@ export function WorkbenchStage({
   };
 
   return (
-    <main className="pane pane-agent" aria-label="Agent TUI Stage">
+    <main data-tab-maximized={stageMaximized} className="pane pane-agent" aria-label="Agent TUI Stage">
       {spawnError && (
         <div style={{ padding: "8px 12px" }}>
           <div className="error-banner">{spawnError}</div>

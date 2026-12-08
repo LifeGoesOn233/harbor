@@ -815,9 +815,16 @@ test.describe("Harbor Web Workbench", () => {
     await alphaPaneBox.locator('button[aria-label="Split Down"]').click();
     await expect(page.locator('.wb-split[data-split-direction="vertical"]')).toBeVisible();
 
-    await page.locator('button[aria-label="Maximize Terminal Stage"]').first().click();
+    const panesBefore = await page.locator(".wb-pane:visible").count();
+    const target = page.locator(".wb-pane:visible").last();
+    const targetId = await target.getAttribute("data-pane-id");
+    await target.getByRole("button", { name: "Maximize current tab" }).click();
+    await expect(page.locator(".wb-pane:visible")).toHaveCount(1);
+    await expect(page.locator(".wb-pane:visible")).toHaveAttribute("data-pane-id", targetId!);
+    await expect(page.locator(".wb-resizer:visible")).toHaveCount(0);
     await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeHidden();
-    await page.locator('button[aria-label="Restore Stage"]').first().click();
+    await page.getByRole("button", { name: "Restore layout" }).click();
+    await expect(page.locator(".wb-pane:visible")).toHaveCount(panesBefore);
     await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeVisible();
 
     // Approval jump from footer chip back to proj-beta-pinned's waiting session

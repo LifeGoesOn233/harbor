@@ -181,7 +181,7 @@ export function CommandPalette({
       },
       {
         id: "act:max-stage",
-        label: "Toggle Maximize Terminal Stage",
+        label: "Toggle Maximize Current Tab",
         hint: "Hide or restore sidebars and preview",
         badge: formatShortcut("maximizeStage") || undefined,
         icon: <Maximize2 size={14} />,
