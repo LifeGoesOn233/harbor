@@ -41,10 +41,9 @@ test("rejects malformed inputs and restores only valid stored endpoints", async 
     const before = localStorage.getItem(key);
     const good = client.addDaemonProfile("good", "LOCALHOST:4747/");
     localStorage.setItem(key, JSON.stringify([ { ...good, id: "bad", url: "https://" }, good ]));
-    return { before, ids: client.listDaemonProfiles().map((p: {name: string}) => p.name), url: good.url,
-      selected: client.setActiveDaemonProfile("bad").id };
+    return { before, ids: client.listDaemonProfiles().map((p: {name: string}) => p.name), url: good.url };
   });
-  expect(result).toEqual({ before: null, ids: ["Default Hub", "good"], url: "http://localhost:4747", selected: "default" });
+  expect(result).toEqual({ before: null, ids: ["Default Hub", "good"], url: "http://localhost:4747" });
 });
 
 test("active deletion switches both transports and leaves other tabs pinned", async ({ page, context }) => {
@@ -125,3 +124,110 @@ for (const status of [200, 503]) {
     await expect(page.getByTestId("daemon-pill-btn")).toHaveText("Hub B vB");
   });
 }
+
+test("failed profile storage keeps the current Hub and both transports", async ({ page }) => {
+  const sockets = await mockHub(page);
+  await addB(page);
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (key === "harbor.daemonProfiles.v1") throw new DOMException("quota", "QuotaExceededError");
+      setItem.call(this, key, value);
+    };
+  });
+  const before = [...sockets];
+  await page.getByTestId("daemon-pill-btn").click();
+  await page.getByPlaceholder("http://10.0.0.5:4747").fill("http://hub-c");
+  await page.getByRole("button", { name: "Add & Switch" }).click();
+  await expect(page.getByText("Could not save Hub profiles to local storage")).toBeVisible();
+  await expect(page.getByTestId("daemon-pill-btn")).toHaveText("Hub B vB");
+  expect(await page.evaluate(async () => (await (await import("/src/api/client.ts")).harborApi.health()).version)).toBe("B");
+  expect(sockets).toEqual(before);
+});
+
+for (const status of [200, 503]) {
+  test(`edited URL ignores a late probe (${status})`, async ({ page }) => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await mockHub(page, async route => {
+      if (route.request().url() !== `${hubB}/api/health`) return false;
+      await gate;
+      await route.fulfill({ status, json: { version: "stale" } });
+      return true;
+    });
+    await page.getByTestId("daemon-pill-btn").click();
+    const url = page.getByPlaceholder("http://10.0.0.5:4747");
+    await url.fill(hubB);
+    const pending = page.waitForRequest(`${hubB}/api/health`);
+    await page.getByRole("button", { name: "Test", exact: true }).click();
+    await pending;
+    await url.fill(vite.url);
+    await page.getByRole("button", { name: "Test", exact: true }).click();
+    const result = page.locator(".status-popover-hint");
+    await expect(result).toContainText("vA");
+    const finished = page.waitForEvent("requestfinished", r => r.url() === `${hubB}/api/health`);
+    release();
+    await finished;
+    await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+    await expect(result).toContainText("vA");
+  });
+}
+
+test("browser notification click returns to the originating custom Hub", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "Notification", { value: class {
+      static permission = "granted";
+      onclick?: () => void;
+      constructor() { Object.assign(window, { clickHubNotification: () => this.onclick?.() }); }
+    } });
+  });
+  let socket: WebSocketRoute | undefined;
+  const project = { id: "original", name: "Original", archived: false, locations: [] };
+  const session = { id: "session", title: "Source session", project_id: project.id, archived: false,
+    state: "running", node: { kind: "local" }, root_path: "/fixture", kind: "local_shell", cwd: "/fixture",
+    command: "sh", args: [], commands: [], repos: [], forwards: [] };
+  await mockHub(page, async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== hubB) return false;
+    if (url.pathname === "/api/projects") await route.fulfill({ json: [{ ...project, id: "first", name: "First" }, project] });
+    else if (url.pathname === "/api/sessions") await route.fulfill({ json: [session] });
+    else if (url.pathname.endsWith("/git/status")) await route.fulfill({ json: { repos: [] } });
+    else if (url.pathname.endsWith("/fs/list")) await route.fulfill({ json: { rel_path: "", entries: [] } });
+    else return false;
+    return true;
+  }, ws => { if (ws.url().startsWith(hubB.replace("http:", "ws:"))) socket = ws; });
+  await addB(page);
+  await expect.poll(() => !!socket).toBe(true);
+  socket!.send(JSON.stringify({ type: "session_notification", title: "Ready", body: "", project_id: project.id, session_id: session.id }));
+  await page.waitForFunction(() => "clickHubNotification" in window);
+  await page.getByTestId("daemon-pill-btn").click();
+  await page.getByRole("button", { name: /Default Hub.*Same-origin/ }).click();
+  await expect(page.getByTestId("daemon-pill-btn")).toHaveText("daemon vA");
+  await page.evaluate(() => (window as Window & { clickHubNotification: () => void }).clickHubNotification());
+  await expect(page.getByTestId("daemon-pill-btn")).toHaveText("Hub B vB");
+  await expect(page.locator(`.terminal-pane-wrap[data-session-id="${session.id}"]`)).toBeVisible();
+});
+
+
+test("unscoped, changed or deleted notification sources cannot select a different Hub", async ({ page }) => {
+  await mockHub(page);
+  const result = await page.evaluate(async () => {
+    const c = await import("/src/api/client.ts");
+    const hub = c.addDaemonProfile("B", "http://hub-b");
+    const click = (target: { hubId?: string; hubUrl?: string }) => c.selectNotificationHub(target)?.id ?? null;
+    const initialLegacy = click({});
+    c.setActiveDaemonProfile(hub.id);
+    const customLegacy = click({});
+    let missingRejected = false;
+    try { c.setActiveDaemonProfile("missing"); } catch { missingRejected = true; }
+    const stillOnB = c.getActiveDaemonProfile().id === hub.id;
+    c.setActiveDaemonProfile("default");
+    const lateLegacy = click({});
+    const changedUrl = click({ hubId: hub.id, hubUrl: "http://other" });
+    c.removeDaemonProfile(hub.id);
+    const deleted = click({ hubId: hub.id, hubUrl: hub.url });
+    return { initialLegacy, customLegacy, missingRejected, stillOnB, lateLegacy, changedUrl, deleted, active: c.getActiveDaemonProfile().id };
+  });
+  expect(result).toEqual({ initialLegacy: "default", customLegacy: null, missingRejected: true, stillOnB: true,
+    lateLegacy: null, changedUrl: null, deleted: null, active: "default" });
+});

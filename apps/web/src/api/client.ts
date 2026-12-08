@@ -36,11 +36,16 @@ import type {
   WsServerEvent,
 } from "../generated";
 
-export interface DesktopNotificationPayload {
+export interface NotificationTarget {
+  hubId?: string;
+  hubUrl?: string;
+  projectId?: string;
+  sessionId?: string;
+}
+
+export interface DesktopNotificationPayload extends Required<NotificationTarget> {
   title: string;
   body: string;
-  projectId: string;
-  sessionId: string;
 }
 
 interface HarborDesktopBridge {
@@ -49,7 +54,7 @@ interface HarborDesktopBridge {
   daemonUrl?: string;
   notify?: (payload: DesktopNotificationPayload) => void;
   onNotificationClick?: (
-    cb: (payload: { projectId?: string; sessionId?: string }) => void,
+    cb: (payload: NotificationTarget) => void,
   ) => () => void;
   windowControls?: {
     minimize: () => void;
@@ -153,12 +158,19 @@ export function sendDesktopNotification(payload: DesktopNotificationPayload): vo
     return;
   }
   if (typeof window !== "undefined" && "Notification" in window) {
+    const show = () => {
+      const notification = new Notification(payload.title, { body: payload.body });
+      notification.onclick = () => {
+        window.focus();
+        window.dispatchEvent(new CustomEvent("harbor:focus-session", { detail: payload }));
+      };
+    };
     if (Notification.permission === "granted") {
-      new Notification(payload.title, { body: payload.body });
+      show();
     } else if (Notification.permission === "default") {
       void Notification.requestPermission().then((perm) => {
         if (perm === "granted") {
-          new Notification(payload.title, { body: payload.body });
+          show();
         }
       });
     }
@@ -166,13 +178,15 @@ export function sendDesktopNotification(payload: DesktopNotificationPayload): vo
 }
 
 export function onDesktopNotificationClick(
-  cb: (payload: { projectId?: string; sessionId?: string }) => void,
+  cb: (payload: NotificationTarget) => void,
 ): () => void {
   const bridge = getDesktopBridge();
   if (bridge?.onNotificationClick) {
     return bridge.onNotificationClick(cb);
   }
-  return () => {};
+  const handleClick = (event: Event) => cb((event as CustomEvent<NotificationTarget>).detail);
+  window.addEventListener("harbor:focus-session", handleClick);
+  return () => window.removeEventListener("harbor:focus-session", handleClick);
 }
 
 export interface DaemonProfile {
@@ -245,12 +259,10 @@ function loadCustomDaemonProfiles(): DaemonProfile[] {
 }
 
 function saveCustomDaemonProfiles(profiles: DaemonProfile[]): void {
-  if (typeof window === "undefined") return;
   try {
-    const filtered = profiles.filter((p) => p.id !== DEFAULT_DAEMON_ID);
-    window.localStorage.setItem(DAEMON_PROFILES_KEY, JSON.stringify(filtered));
+    window.localStorage.setItem(DAEMON_PROFILES_KEY, JSON.stringify(profiles));
   } catch {
-    // ignore storage errors
+    throw new Error("Could not save Hub profiles to local storage");
   }
 }
 
@@ -282,6 +294,7 @@ function restoreDaemonProfile(): DaemonProfile {
 
 // HTTP, WebSocket, and the UI use the same snapshot until this tab selects a hub.
 let activeDaemonProfile: DaemonProfile | undefined;
+let hasSwitchedHub = false;
 
 export function getActiveDaemonProfile(): DaemonProfile {
   return activeDaemonProfile ??= restoreDaemonProfile();
@@ -314,8 +327,15 @@ export function removeDaemonProfile(id: string): void {
 
 export function setActiveDaemonProfile(id: string): DaemonProfile {
   const profiles = listDaemonProfiles();
-  const target = profiles.find((p) => p.id === id) ?? profiles[0];
+  const target = profiles.find((p) => p.id === id);
+  if (!target) throw new Error("This Hub profile is no longer available");
+  return activateProfile(target);
+}
+
+function activateProfile(target: DaemonProfile): DaemonProfile {
   const previous = getActiveDaemonProfile();
+  const switchingHub = previous.id !== target.id || previous.url !== target.url;
+  if (switchingHub) hasSwitchedHub = true;
   activeDaemonProfile = target;
   if (typeof window !== "undefined") {
     try {
@@ -326,8 +346,19 @@ export function setActiveDaemonProfile(id: string): DaemonProfile {
       // ignore
     }
   }
-  harborWs.reconnect(previous.id !== target.id || previous.url !== target.url);
+  harborWs.reconnect(switchingHub);
   return target;
+}
+
+export function selectNotificationHub(target: NotificationTarget): DaemonProfile | undefined {
+  const current = getActiveDaemonProfile();
+  // Legacy IPC has no source. Preserve default-Hub clicks only before any switch.
+  if (target.hubId === undefined && target.hubUrl === undefined) {
+    return !hasSwitchedHub && current.id === DEFAULT_DAEMON_ID ? current : undefined;
+  }
+  if (current.id === target.hubId && current.url === target.hubUrl) return current;
+  const saved = listDaemonProfiles().find(p => p.id === target.hubId && p.url === target.hubUrl);
+  return saved && activateProfile(saved);
 }
 
 export async function probeDaemonHealth(rawUrl: string, timeoutMs = 2500): Promise<HealthResponse> {

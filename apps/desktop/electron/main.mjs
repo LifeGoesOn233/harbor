@@ -173,7 +173,8 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    ipcMain.on("harbor:notify", (_event, payload) => {
+    ipcMain.on("harbor:notify", (event, payload) => {
+      if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) return;
       if (!payload || !Notification.isSupported()) return;
       const notification = new Notification({
         title: String(payload.title || "Harbor"),
@@ -185,6 +186,8 @@ if (!gotLock) {
           mainWindow.show();
           mainWindow.focus();
           mainWindow.webContents.send("harbor:focus-session", {
+            hubId: payload.hubId,
+            hubUrl: payload.hubUrl,
             projectId: payload.projectId,
             sessionId: payload.sessionId,
           });
