@@ -538,12 +538,12 @@ async fn node_create_session(
 async fn node_delete_session(
     State(state): State<NodeRuntime>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<SessionSummary>, (StatusCode, Json<ApiError>)> {
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| node_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     match state.pty.kill_session(uuid) {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err(node_err(
+        Ok(Some(summary)) => Ok(Json(summary)),
+        Ok(None) => Err(node_err(
             StatusCode::NOT_FOUND,
             "not_found",
             format!("Session '{id}' not found"),
@@ -574,7 +574,7 @@ async fn node_agent_hook(
         .map_err(|_| node_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     state
         .pty
-        .apply_hook_state(uuid, req.state, req.message, req.title)
+        .apply_hook_state(uuid, &req)
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|msg| node_err(StatusCode::NOT_FOUND, "not_found", msg))
 }
@@ -616,6 +616,7 @@ pub struct RemoteNodeClient {
     connected: Arc<AtomicBool>,
     last_error: Arc<StdMutex<Option<String>>>,
     control_task: Mutex<Option<JoinHandle<()>>>,
+    snapshots: Arc<StdMutex<HashMap<String, SessionSummary>>>,
 }
 
 impl RemoteNodeClient {
@@ -630,6 +631,8 @@ impl RemoteNodeClient {
         let ws_url = http_to_ws_url(&endpoint, "/node/ws");
         let connected = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(StdMutex::new(None::<String>));
+        let snapshots = Arc::new(StdMutex::new(HashMap::<String, SessionSummary>::new()));
+        let snapshots_task = snapshots.clone();
         let connected_task = Arc::clone(&connected);
         let last_error_task = Arc::clone(&last_error);
 
@@ -677,6 +680,11 @@ impl RemoteNodeClient {
                             match incoming {
                                 Some(Ok(TungsteniteMsg::Text(txt))) => {
                                     if let Ok(evt) = serde_json::from_str::<WsServerEvent>(&txt) {
+                                        if let WsServerEvent::SessionStateChanged { session_id, state, exit_code, facts } = &evt
+                                            && let Some(s) = snapshots_task.lock().expect("node snapshots").get_mut(session_id) {
+                                            if let (Some(old), Some(new)) = (&s.facts, facts) && old.generation == new.generation && old.seq > new.seq { continue; }
+                                            s.state = *state; s.exit_code = *exit_code; s.facts = facts.clone();
+                                        }
                                         match evt {
                                             WsServerEvent::SessionsChanged { .. }
                                             | WsServerEvent::SessionStateChanged { .. }
@@ -718,6 +726,7 @@ impl RemoteNodeClient {
             out_tx,
             connected,
             last_error,
+            snapshots,
             control_task: Mutex::new(Some(task)),
         }
     }
@@ -1139,6 +1148,19 @@ impl RemoteNodeClient {
                 endpoint: self.endpoint.clone(),
             };
         }
+        let mut cache = self.snapshots.lock().expect("node snapshots");
+        for s in &mut sessions {
+            if let Some(prev) = cache.get(&s.id)
+                && let (Some(a), Some(b)) = (&prev.facts, &s.facts)
+                && a.generation == b.generation
+                && a.seq > b.seq
+            {
+                s.state = prev.state;
+                s.exit_code = prev.exit_code;
+                s.facts = prev.facts.clone();
+            }
+        }
+        *cache = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
         Ok(sessions)
     }
 
@@ -1163,10 +1185,14 @@ impl RemoteNodeClient {
         summary.node = NodeRef::RemoteDaemon {
             endpoint: self.endpoint.clone(),
         };
+        self.snapshots
+            .lock()
+            .expect("node snapshots")
+            .insert(summary.id.clone(), summary.clone());
         Ok(summary)
     }
 
-    pub async fn kill_session(&self, id: Uuid) -> Result<bool, String> {
+    pub async fn kill_session(&self, id: Uuid) -> Result<(bool, Option<SessionSummary>), String> {
         let res = self
             .http
             .delete(format!("{}/node/sessions/{id}", self.endpoint))
@@ -1174,12 +1200,23 @@ impl RemoteNodeClient {
             .await
             .map_err(|e| format!("Node delete session failed: {e}"))?;
         if res.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
+            return Ok((false, None));
         }
         if !res.status().is_success() {
             return Err(Self::decode_api_error(res).await);
         }
-        Ok(true)
+        self.snapshots
+            .lock()
+            .expect("node snapshots")
+            .remove(&id.to_string());
+        if res.status() == StatusCode::NO_CONTENT {
+            return Ok((true, None));
+        } // legacy node
+        let summary = res
+            .json()
+            .await
+            .map_err(|e| format!("Invalid stopped session: {e}"))?;
+        Ok((true, Some(summary)))
     }
 
     pub async fn paste_session(&self, id: Uuid, req: &PasteSessionRequest) -> Result<(), String> {
@@ -1326,6 +1363,16 @@ impl NodeManager {
                     }
                 }
                 all.extend(sessions);
+            } else {
+                // Losing observability is not a process exit. NodesChanged carries connectivity.
+                all.extend(
+                    client
+                        .snapshots
+                        .lock()
+                        .expect("node snapshots")
+                        .values()
+                        .cloned(),
+                );
             }
         }
         all
@@ -1370,6 +1417,113 @@ impl NodeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnect_uses_owner_snapshot_without_replaying_notifications() {
+        use harbor_protocol::{SessionState, TurnState};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let node = NodeRuntime::open(std::env::temp_dir(), endpoint.clone());
+        let (online, availability) = tokio::sync::watch::channel(true);
+        // Provide a controllable network boundary in front of the real PTY owner.
+        let ws_node = node.clone();
+        let sockets = availability.clone();
+        let inner = Router::new().route("/node/sessions",get(node_list_sessions).post(node_create_session)).route("/node/hooks/agent",post(node_agent_hook)).with_state(node.clone()).route("/node/ws", get(move |ws: WebSocketUpgrade| {
+            let mut available = sockets.clone();
+            available.borrow_and_update();
+            let mut events = ws_node.events_tx.subscribe();
+            async move { ws.on_upgrade(move |mut socket| async move {
+                loop { tokio::select! {
+                    _ = available.changed() => break,
+                    Ok(event) = events.recv() => {
+                        let text = serde_json::to_string(&event).unwrap();
+                        if socket.send(axum::extract::ws::Message::Text(text.into())).await.is_err() { break; }
+                    }
+                } }
+            }) }
+        }));
+        let app = Router::new()
+            .fallback_service(inner)
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let reachable = *availability.borrow();
+                    async move {
+                        if !reachable {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        next.run(req).await
+                    }
+                },
+            ));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (tx, mut events) = broadcast::channel(128);
+        let nodes = NodeManager::new(tx);
+        let client = nodes.client_for(&endpoint);
+        let wait_connected = |wanted| {
+            let client = client.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    while client.connected.load(Ordering::Relaxed) != wanted {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        wait_connected(true).await;
+        let session = client
+            .spawn_session(
+                serde_json::from_value(
+                    serde_json::json!({"project_id":"p","root_path":"/tmp","command":"/bin/cat"}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = Uuid::parse_str(&session.id).unwrap();
+        let mut hook: AgentHookRequest = serde_json::from_value(serde_json::json!({"session_id":session.id,"state":"working","generation":session.facts.unwrap().generation})).unwrap();
+        client.apply_hook(&hook).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async { loop { if matches!(events.recv().await.unwrap(), WsServerEvent::SessionStateChanged { facts:Some(f), .. } if f.turn == TurnState::Working) { break; } } }).await.unwrap();
+        let endpoints = [endpoint];
+        let before = nodes
+            .sync_sessions(&endpoints)
+            .await
+            .remove(0)
+            .facts
+            .unwrap();
+        online.send(false).unwrap();
+        wait_connected(false).await;
+        hook.state = SessionState::Done;
+        node.pty.apply_hook_state(id, &hook).unwrap();
+        let stale = nodes
+            .sync_sessions(&endpoints)
+            .await
+            .remove(0)
+            .facts
+            .unwrap();
+        assert_eq!(stale, before);
+        online.send(true).unwrap();
+        wait_connected(true).await;
+        let fresh = nodes
+            .sync_sessions(&endpoints)
+            .await
+            .remove(0)
+            .facts
+            .unwrap();
+        assert_eq!(fresh.generation, before.generation);
+        assert!(fresh.seq > before.seq && fresh.last_turn_outcome.is_some());
+        assert_eq!(fresh.turn, TurnState::Ended);
+        while let Ok(evt) = events.try_recv() {
+            assert!(!matches!(evt, WsServerEvent::SessionNotification { .. }));
+        }
+        nodes.shutdown_all().await;
+        node.shutdown();
+        server.abort();
+    }
 
     #[test]
     fn normalizes_endpoints_and_ws_urls() {

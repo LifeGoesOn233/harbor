@@ -11,3 +11,6 @@ path = "src/bin/export_ts.rs"
 [dependencies]
 serde.workspace = true
 ts-rs.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
