@@ -7,6 +7,8 @@ import {
   FolderGit2,
   Pencil,
   Pin,
+  PinOff,
+  SquareTerminal,
   Plus,
   RotateCcw,
   Trash2,
@@ -14,7 +16,7 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useState } from "react";
 import type { NodeRef, Project, SessionSummary } from "../generated";
-import { ViewportContextMenu } from "./ViewportContextMenu";
+import { MenuAction, ViewportContextMenu } from "./ViewportContextMenu";
 import { ProjectIcon, ProjectIconDialog } from "./ProjectIcon";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
 import { SessionStateGlyph, SessionStatePill, sessionStateLabel } from "./SessionStateBadge";
@@ -908,9 +910,8 @@ export const LeftSidebar = memo(function LeftSidebar({
             <>
               {!ctxMenu.project.archived && (
                 <>
-                  <button
-                    type="button"
-                    className="term-ctx-item"
+                  <MenuAction
+                    icon={SquareTerminal}
                     onClick={() => {
                       const pid = ctxMenu.project.id;
                       setCtxMenu(null);
@@ -918,10 +919,9 @@ export const LeftSidebar = memo(function LeftSidebar({
                     }}
                   >
                     New Session
-                  </button>
-                  <button
-                    type="button"
-                    className="term-ctx-item"
+                  </MenuAction>
+                  <MenuAction
+                    icon={ctxMenu.project.pinned ? PinOff : Pin}
                     onClick={() => {
                       const p = ctxMenu.project;
                       setCtxMenu(null);
@@ -929,10 +929,9 @@ export const LeftSidebar = memo(function LeftSidebar({
                     }}
                   >
                     {ctxMenu.project.pinned ? "Unpin Project" : "Pin Project"}
-                  </button>
-                  <button
-                    type="button"
-                    className="term-ctx-item"
+                  </MenuAction>
+                  <MenuAction
+                    icon={Pencil}
                     onClick={() => {
                       const p = ctxMenu.project;
                       setCtxMenu(null);
@@ -940,15 +939,14 @@ export const LeftSidebar = memo(function LeftSidebar({
                     }}
                   >
                     Rename Project
-                  </button>
-                  <button type="button" className="term-ctx-item" onClick={() => { setIconProjectId(ctxMenu.project.id); setCtxMenu(null); }}>
-                    Change Icon… <ImagePlus size={14} aria-hidden="true" />
-                  </button>
+                  </MenuAction>
+                  <MenuAction icon={ImagePlus} onClick={() => { setIconProjectId(ctxMenu.project.id); setCtxMenu(null); }}>
+                    Change Icon…
+                  </MenuAction>
                 </>
               )}
-              <button
-                type="button"
-                className="term-ctx-item"
+              <MenuAction
+                icon={ctxMenu.project.archived ? ArchiveRestore : Archive}
                 onClick={() => {
                   const p = ctxMenu.project;
                   setCtxMenu(null);
@@ -956,12 +954,11 @@ export const LeftSidebar = memo(function LeftSidebar({
                 }}
               >
                 {ctxMenu.project.archived ? "Unarchive Project" : "Archive Project"}
-              </button>
+              </MenuAction>
               <div className="term-ctx-sep" />
-              <button
-                type="button"
-                className="term-ctx-item"
-                style={{ color: "var(--status-err)" }}
+              <MenuAction
+                icon={Trash2}
+                danger
                 onClick={() => {
                   const pid = ctxMenu.project.id;
                   setCtxMenu(null);
@@ -969,13 +966,12 @@ export const LeftSidebar = memo(function LeftSidebar({
                 }}
               >
                 Delete Project
-              </button>
+              </MenuAction>
             </>
           ) : (
             <>
-              <button
-                type="button"
-                className="term-ctx-item"
+              <MenuAction
+                icon={Pencil}
                 onClick={() => {
                   const s = ctxMenu.session;
                   setCtxMenu(null);
@@ -983,11 +979,10 @@ export const LeftSidebar = memo(function LeftSidebar({
                 }}
               >
                 Rename Session
-              </button>
+              </MenuAction>
               {(ctxMenu.session.state === "stopped" || ctxMenu.session.state === "exited") && (
-                <button
-                  type="button"
-                  className="term-ctx-item"
+                <MenuAction
+                  icon={RotateCcw}
                   onClick={() => {
                     const s = ctxMenu.session;
                     setCtxMenu(null);
@@ -995,11 +990,10 @@ export const LeftSidebar = memo(function LeftSidebar({
                   }}
                 >
                   Restart Session
-                </button>
+                </MenuAction>
               )}
-              <button
-                type="button"
-                className="term-ctx-item"
+              <MenuAction
+                icon={ctxMenu.session.archived ? ArchiveRestore : Archive}
                 onClick={() => {
                   const s = ctxMenu.session;
                   setCtxMenu(null);
@@ -1007,12 +1001,11 @@ export const LeftSidebar = memo(function LeftSidebar({
                 }}
               >
                 {ctxMenu.session.archived ? "Unarchive Session" : "Archive Session"}
-              </button>
+              </MenuAction>
               <div className="term-ctx-sep" />
-              <button
-                type="button"
-                className="term-ctx-item"
-                style={{ color: "var(--status-err)" }}
+              <MenuAction
+                icon={Trash2}
+                danger
                 onClick={() => {
                   const sid = ctxMenu.session.id;
                   setCtxMenu(null);
@@ -1020,7 +1013,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                 }}
               >
                 Delete Session
-              </button>
+              </MenuAction>
             </>
           )}
         </ViewportContextMenu>

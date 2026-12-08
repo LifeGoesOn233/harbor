@@ -1,5 +1,23 @@
+import type { LucideIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+
+export function MenuAction({ icon: Icon, children, shortcut, danger, disabled, onClick }: {
+  icon: LucideIcon;
+  children: ReactNode;
+  shortcut?: string;
+  danger?: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" className={danger ? "term-ctx-item danger" : "term-ctx-item"} disabled={disabled} onClick={onClick}>
+      <Icon aria-hidden="true" />
+      {children}
+      {shortcut && <span className="kbd">{shortcut}</span>}
+    </button>
+  );
+}
 
 export function ViewportContextMenu({ x, y, onClose, label, children }: {
   x: number; y: number; onClose: () => void; label?: string; children: ReactNode;
