@@ -495,8 +495,8 @@ impl AppState {
         let fwds_json = serde_json::to_string(&summary.forwards).unwrap_or_else(|_| "[]".into());
 
         conn.execute(
-            "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at, terminal_facts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
                title = excluded.title,
                kind = excluded.kind,
@@ -509,7 +509,8 @@ impl AppState {
                args_json = excluded.args_json,
                commands_json = excluded.commands_json,
                forwards_json = excluded.forwards_json,
-               archived = excluded.archived",
+               archived = excluded.archived,
+               terminal_facts = excluded.terminal_facts",
             params![
                 &summary.id,
                 &summary.project_id,
@@ -525,7 +526,8 @@ impl AppState {
                 &cmds_json,
                 &fwds_json,
                 i64::from(summary.archived),
-                &summary.created_at
+                &summary.created_at,
+                summary.facts.as_ref().filter(|f| f.process != harbor_protocol::ProcessState::Running).map(|f| serde_json::to_string(f).expect("serialize facts"))
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -535,10 +537,10 @@ impl AppState {
     pub fn list_stored_sessions(&self, project_id: Option<&str>) -> Result<Vec<SessionSummary>, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let sql = if project_id.is_some() {
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts
              FROM sessions WHERE project_id = ?1 ORDER BY created_at ASC"
         } else {
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts
              FROM sessions ORDER BY created_at ASC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -556,7 +558,7 @@ impl AppState {
     pub fn get_stored_session(&self, id: &str) -> Result<Option<SessionSummary>, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts
              FROM sessions WHERE id = ?1",
             params![id],
             map_stored_session_row,
@@ -876,6 +878,9 @@ fn init_and_migrate_db(conn: &Connection) -> Result<(), Box<dyn std::error::Erro
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;")?;
     }
 
+    if !table_has_column(conn, "sessions", "terminal_facts")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN terminal_facts TEXT;")?;
+    }
     if !table_has_column(conn, "sessions", "archived")? {
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
     }
@@ -936,6 +941,7 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
     let cmds_json: String = row.get(11)?;
     let fwds_json: String = row.get(12)?;
     let archived: i64 = row.get(14)?;
+    let facts: Option<harbor_protocol::SessionFacts> = row.get::<_,Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok());
     Ok(SessionSummary {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -947,8 +953,9 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
         preset_id: row.get(8)?,
         command: row.get(9)?,
         args: serde_json::from_str(&args_json).unwrap_or_default(),
-        state: SessionState::Stopped,
-        exit_code: None,
+        state: if facts.as_ref().is_some_and(|f| f.process == harbor_protocol::ProcessState::Exited) { SessionState::Exited } else { SessionState::Stopped },
+        exit_code: facts.as_ref().and_then(|f| f.exit_code),
+        facts,
         repos: Vec::new(),
         commands: serde_json::from_str(&cmds_json).unwrap_or_default(),
         forwards: serde_json::from_str(&fwds_json).unwrap_or_default(),
@@ -1195,6 +1202,7 @@ mod tests {
         let sid = Uuid::new_v4().to_string();
         state
             .upsert_session(&SessionSummary {
+                facts: None,
                 id: sid.clone(),
                 project_id: p1.id.clone(),
                 title: "Shell".into(),
