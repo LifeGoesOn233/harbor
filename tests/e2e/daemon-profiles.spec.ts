@@ -67,6 +67,29 @@ test("active deletion switches both transports and leaves other tabs pinned", as
   await expect(other.getByTestId("daemon-pill-btn")).toHaveText("Hub B vB");
 });
 
+test("legacy Hub snapshots and state events render without turn facts", async ({ page }) => {
+  let socket: WebSocketRoute | undefined;
+  const project = { id: "legacy-project", name: "Legacy", archived: false, pinned: false, locations: [] };
+  const session = { id: "legacy-session", project_id: project.id, title: "Legacy session", state: "waiting_approval",
+    node: { kind: "local" }, root_path: "/fixture", kind: "local_shell", command: "sh", cwd: "/fixture",
+    archived: false, exit_code: null, args: [], commands: [], repos: [], forwards: [] };
+  await mockHub(page, async route => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/api/projects") await route.fulfill({ json: [project] });
+    else if (pathname === "/api/sessions") await route.fulfill({ json: [session] });
+    else if (pathname === `/api/sessions/${session.id}/git/status`) {
+      await route.fulfill({ json: { project_id: project.id, session_id: session.id, repos: [] } });
+    } else if (pathname === `/api/sessions/${session.id}/fs/list`) {
+      await route.fulfill({ json: { rel_path: "", entries: [] } });
+    } else return false;
+    return true;
+  }, ws => { socket = ws; });
+  const row = page.locator(`[data-session-id="${session.id}"].sidebar-session-row`);
+  await expect(row.locator(".state-pill")).toHaveText("Approval");
+  socket!.send(JSON.stringify({ type: "session_state_changed", session_id: session.id, state: "done", exit_code: null }));
+  await expect(row.locator(".state-pill")).toHaveText("Done");
+});
+
 test("natural session exit refreshes runtime counts", async ({ page }) => {
   let socket: WebSocketRoute | undefined;
   let count = 1;

@@ -50,7 +50,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
   },
   {
     id: "nextApproval",
-    label: "Next Waiting Approval",
+    label: "Next Session Needing Attention",
     description: "Jump to the next session waiting for user input",
     category: "Navigation",
     mac: { key: "a", alt: true },

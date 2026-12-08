@@ -248,8 +248,20 @@ test.describe("Harbor Docker remote-node workbench", () => {
       await typeInActiveTerminal(page, "echo BEFORE_HUB_RESTART_MARKER", remoteSessionId);
       await waitForTerminalText(page, remoteSessionId, "BEFORE_HUB_RESTART_MARKER");
 
-      // Stop Hub ONLY while remote Docker node keeps running
+      const remoteRow = page.locator(`.sidebar-session-row[data-session-id="${remoteSessionId}"]`);
+      const snapshots = async () => (await (await page.request.get(`${daemon.url}/api/sessions`)).json()) as Array<{
+        id: string; facts?: { generation: string; last_turn_outcome?: { id: string } };
+      }>;
+      const originalLocal = (await snapshots()).find(s => s.id === localSessionId)?.facts?.generation;
+      expect(originalLocal).toBeTruthy();
+      await typeInActiveTerminal(page, "printf '\\033]7501;state=done:app=codex\\007'", remoteSessionId);
+      await expect(remoteRow).toHaveAttribute("data-session-status", "done");
+      const before = (await snapshots()).find(s => s.id === remoteSessionId)?.facts;
+      expect(before?.last_turn_outcome?.id).toBeTruthy();
+
+      // Stop Hub ONLY while remote Docker node keeps running.
       await daemon.stop();
+      await expect(remoteRow).toHaveAttribute("data-session-status", "offline");
 
       // Restart Hub on the exact same port & SQLite dataDir
       daemon = await startIsolatedDaemon({
@@ -259,8 +271,11 @@ test.describe("Harbor Docker remote-node workbench", () => {
 
       await gotoHarbor(page, vite.url);
 
-      // Remote-node session survived with identical global UUID, live PTY & scrollback replay
-      const remoteRow = page.locator(`.sidebar-session-row[data-session-id="${remoteSessionId}"]`);
+      // Remote-node session survived with identical generation, result and scrollback.
+      await expect(remoteRow).toHaveAttribute("data-session-status", "done");
+      const restored = (await snapshots()).find(s => s.id === remoteSessionId)?.facts;
+      expect(restored?.generation).toBe(before?.generation);
+      expect(restored?.last_turn_outcome?.id).toBe(before?.last_turn_outcome?.id);
       await expect(remoteRow).toBeVisible({ timeout: 10000 });
       await expect(remoteRow).not.toHaveAttribute("data-session-state", "stopped");
       await remoteRow.click();
@@ -281,6 +296,9 @@ test.describe("Harbor Docker remote-node workbench", () => {
       await expect(localRow).not.toHaveAttribute("data-session-state", "stopped");
       await typeInActiveTerminal(page, "echo LOCAL_RESTARTED_OK", localSessionId);
       await waitForTerminalText(page, localSessionId, "LOCAL_RESTARTED_OK");
+      const restarted = (await snapshots()).find(s => s.id === localSessionId)?.facts?.generation;
+      expect(restarted).toBeTruthy();
+      expect(restarted).not.toBe(originalLocal);
     } finally {
       await vite.stop();
       await daemon.stop();

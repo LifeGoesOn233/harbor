@@ -17,7 +17,8 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project, SessionSummary } from "../generated";
 import { formatShortcut } from "../utils/shortcuts";
-import { SessionStateGlyph } from "./SessionStateBadge";
+import { useDisplayState } from "../utils/sessionStatus";
+import { SessionStateGlyph, sessionStateLabel } from "./SessionStateBadge";
 
 interface CommandItem {
   id: string;
@@ -101,6 +102,7 @@ export function CommandPalette({
     };
   }, [open]);
 
+  const statusFor = useDisplayState();
   const items = useMemo<CommandItem[]>(() => {
     const projectMap = new Map(projects.map((p) => [p.id, p]));
     const out: CommandItem[] = [];
@@ -110,9 +112,9 @@ export function CommandPalette({
       out.push({
         id: `session:${s.id}`,
         label: s.title,
-        hint: `${projName} · ${s.root_path}`,
+        hint: `${projName} · ${s.root_path} · ${sessionStateLabel(statusFor(s), s.exit_code)}`,
         badge: s.node.kind === "remote_daemon" ? "NODE" : s.node.kind === "ssh" ? "SSH" : undefined,
-        icon: <SessionStateGlyph state={s.state} exitCode={s.exit_code} />,
+        icon: <SessionStateGlyph state={statusFor(s)} exitCode={s.exit_code} />,
         run: () => onSelectSession(s.project_id, s.id),
       });
     }
@@ -130,8 +132,8 @@ export function CommandPalette({
     if (waitingApprovalCount > 0) {
       out.unshift({
         id: "act:next-approval",
-        label: "Jump to Next Waiting Approval",
-        hint: `${waitingApprovalCount} waiting for approval`,
+        label: "Jump to Next Session Needing Attention",
+        hint: `${waitingApprovalCount} needing attention`,
         badge: formatShortcut("nextApproval") || undefined,
         icon: <AlertTriangle size={14} color="var(--status-warn)" />,
         run: onJumpNextApproval,
@@ -252,6 +254,7 @@ export function CommandPalette({
         (item.hint && item.hint.toLowerCase().includes(needle)),
     );
   }, [
+    statusFor,
     projects,
     sessions,
     waitingApprovalCount,

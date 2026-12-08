@@ -55,7 +55,8 @@ import {
   type WorkbenchTab,
 } from "../utils/workbenchLayout";
 import { PreviewStage } from "./PreviewStage";
-import { SessionStateGlyph } from "./SessionStateBadge";
+import { needsAttention, useDisplayState } from "../utils/sessionStatus";
+import { SessionStateGlyph, SessionStatePill, sessionStateDescription } from "./SessionStateBadge";
 import { TerminalPane } from "./TerminalPane";
 
 interface TerminalSlotProps {
@@ -284,6 +285,7 @@ export function WorkbenchStage({
     return host;
   }, []);
 
+  const statusFor = useDisplayState();
   const sessionMap = useMemo(
     () => new Map(sessions.map((s) => [s.id, s])),
     [sessions],
@@ -701,6 +703,7 @@ export function WorkbenchStage({
               if (tab.kind === "terminal") {
                 const s = sessionMap.get(tab.sessionId);
                 if (!s) return null;
+                const status = statusFor(s);
                 const isEphemeral = Boolean(tab.isPreview);
                 return (
                   <div
@@ -712,6 +715,7 @@ export function WorkbenchStage({
                     className={`tab-btn ${isActive ? "active" : ""} ${isEphemeral ? "wb-tab-ephemeral" : ""} ${isDraggingThis ? "dragging" : ""}`}
                     data-session-id={s.id}
                     data-session-state={s.state}
+                    data-session-status={status}
                     data-pane-tab={tab.id}
                     data-tab-preview={isEphemeral ? "true" : "false"}
                     onDragStart={(e) => {
@@ -778,9 +782,9 @@ export function WorkbenchStage({
                         onFocusPane(pane.id, tab.id);
                       }
                     }}
-                    title={`${s.title} — ${s.command} (${s.cwd})${isEphemeral ? " (Preview — double-click to keep open)" : ""}`}
+                    title={`${s.title} — ${s.command} (${s.cwd})${isEphemeral ? " (Preview — double-click to keep open)" : ""}\n${sessionStateDescription(s, status)}`}
                   >
-                    <SessionStateGlyph state={s.state} exitCode={s.exit_code} />
+                    <SessionStateGlyph state={status} exitCode={s.exit_code} />
                     {editingTab?.id === s.id ? (
                       <input
                         className="inline-rename-input"
@@ -816,8 +820,8 @@ export function WorkbenchStage({
                         {s.title}
                       </span>
                     )}
-                    {s.state === "waiting_approval" && (
-                      <span className="state-pill state-pill-warn">Approval</span>
+                    {needsAttention(status) && (
+                      <SessionStatePill state={status} />
                     )}
                     {s.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
                     {s.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
