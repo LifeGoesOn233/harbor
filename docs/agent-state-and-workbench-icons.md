@@ -44,7 +44,10 @@ exit 7
 | --- | --- | --- |
 | Codex `0.174.0`，原生交互 TUI，回环 Responses 测试服务提供两次合成答复 | 启动 `7501;state=idle:app=codex`；两轮各发 `working` 和 `done`，轮间或退出前另有 `idle`，结束时 `state=clear`，进程退出码 0 | 回放得到 22 个标题、**零个状态事件**。单帧 `7501;state=done:app=codex` 未被识别；阳性对照仅把 `:` 换成 `;` 即得到一个 Done。真实客户端已给出完成信号，首选修解析器，无需更换成 App Server。 |
 | Claude Code `2.1.337`，受控目录、工具关闭、实际供应商完成两轮短回复 | 启动发 `7501;?`，此次未应答探测；有 OSC 标题变化。第二次用临时只读观察 hook，精确得到 `SessionStart → UserPromptSubmit → Stop → UserPromptSubmit → Stop → SessionEnd` | 两次 OSC 回放均为零个状态事件（分别有 8、13 个标题）。顶层 hook 可以区分「本轮结束，CLI 仍在」和「会话结束」。这两轮没有触发审批或输入类工具；有能力应答时的 OSC 行为仍待验证。 |
-| agy `1.5.25`，隔离目录启动，停在登录界面 | 默认先发 `7501;?`；仅对测试进程设 `AGY_CLI_OSC7501=on` 后出现 `7501;state=blocked:kind=auth:app=antigravity:msg=…`（需登录），退出前发 `idle`，退出码 0 | 两种捕获均解析出零个状态事件。此帧的状态是 `blocked`，工作台显示 `Blocked`。登录是本次采样的触发条件。当前没有已认证轮次、工具审批或普通提问的对话轨迹；本机 changelog 中列出的工作／等待／完成／失败属于候选，不应当写成已实测。 |
+| agy `1.5.25`，隔离目录启动，停在登录界面 | 默认先发 `7501;?`；仅对测试进程设 `AGY_CLI_OSC7501=on` 后出现 `7501;state=blocked:kind=auth:app=antigravity:msg=…`（需登录），退出前发 `idle`，退出码 0 | 两种捕获均解析出零个状态事件。此帧的状态是 `blocked`，工作台显示 `Blocked`。登录是本次采样的触发条件。首次设置还观察到 `blocked:kind=question`；这是设置界面，工具审批、模型主动提问和失败轮次仍待采样。 |
+| agy `1.5.25`，2026-12-08 补测：文件授权、真实 PTY 和真实服务 | 同一进程连续回答两个无工具问题，答案均符合预期；两轮各观察到 `idle → working → done`。正常关闭又发 `idle`，进程退出码 0。 | 可用显式 `done` 识别本轮结束，用进程等待结果确认退出。`done` 帧的 `msg` 在样本中携带了编码后的回复；状态映射只需读取 `state`。本次观测点为 CLI 的 PTY，尚未验证 Harbor UI 端到端展示。 |
+
+文件授权实测方法（Linux，agy 1.5.25）：在空工作目录和临时 HOME 中，仅将本机已授权的 agy OAuth 条目写入 `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`（文件 `0600`，临时根目录 `0700`）。测试进程设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` 并断开 D-Bus 凭据服务；`agy usage --json` 成功，`agy -p` 得到预期真实回复。交互测试沿用本机已有的 `cache/onboarding.json` 设置选择，并设 `AGY_CLI_OSC7501=on`，以 `--mode plan --sandbox` 启动。首次设置与 OAuth 是两个独立条件。测试结束自动清除凭据副本。此过程仅用于验证 CLI 信号，Harbor 运行时无需读取 OAuth 文件。
 
 **第一项技术验证应是兼容 OSC 7501 两种字段格式。** 保留 Harbor 既有分号格式，按供应商实际字段和转义约定解析冒号格式，覆盖 BEL / ST 终止、跨块、带分隔符的消息和未知字段。`state=blocked` 映射为 `Blocked`，有无 `kind=auth` 均使用同一个状态标签。`clear` 清理瞬时指示，退出仍以进程事件为准。Codex 的 `done → idle` 可保存最近一次轮次结果，后续 `idle` 不能抹掉尚未查看的完成事件。对 `7501;?` 先验证已安装版本的应答协议；由持有 PTY 的执行端统一应答，多窗口打开时也只回复一次。尚未验证应答协议前，保留现有 Claude hook 路径。
 
