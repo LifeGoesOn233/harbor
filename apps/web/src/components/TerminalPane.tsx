@@ -4,7 +4,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal, type ILink } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { ChevronDown, ChevronUp, Play, RotateCcw, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronUp, ClipboardPaste, Columns2, Copy, Download, Eraser, Play, RotateCcw, Rows2, Search, Trash2, X } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   getDroppedFilePath,
@@ -24,7 +24,7 @@ import {
   parseFileUri,
   resolveSessionFileLink,
 } from "../utils/terminalLinks";
-import { ViewportContextMenu } from "./ViewportContextMenu";
+import { MenuAction, ViewportContextMenu } from "./ViewportContextMenu";
 import { containTerminalIme } from "../utils/terminalIme";
 import { fitTerminalSafely } from "../utils/terminalFit";
 import { shouldBypassTerminalKeyEvent } from "../utils/shortcuts";
@@ -843,9 +843,9 @@ export const TerminalPane = memo(function TerminalPane({
           label="Terminal Context Menu"
           onClose={() => setContextMenu(null)}
         >
-          <button
-            type="button"
-            className="term-ctx-item"
+          <MenuAction
+            icon={Copy}
+            shortcut="Ctrl+Shift+C"
             disabled={!termRef.current?.hasSelection()}
             onClick={() => {
               const sel = termRef.current?.getSelection();
@@ -854,67 +854,61 @@ export const TerminalPane = memo(function TerminalPane({
             }}
           >
             Copy
-            <span className="kbd">Ctrl+Shift+C</span>
-          </button>
-          <button
-            type="button"
-            className="term-ctx-item"
+          </MenuAction>
+          <MenuAction
+            icon={ClipboardPaste}
+            shortcut="Ctrl+Shift+V"
             disabled={isStopped}
             onClick={() => void handleContextPaste()}
           >
             Paste
-            <span className="kbd">Ctrl+Shift+V</span>
-          </button>
-          <button
-            type="button"
-            className="term-ctx-item"
+          </MenuAction>
+          <MenuAction
+            icon={Eraser}
             onClick={() => {
               termRef.current?.clear();
               setContextMenu(null);
             }}
           >
             Clear Buffer
-          </button>
-          <button
-            type="button"
-            className="term-ctx-item"
+          </MenuAction>
+          <MenuAction
+            icon={Search}
+            shortcut="Ctrl+Shift+F"
             onClick={() => {
               setContextMenu(null);
               openSearch();
             }}
           >
             Find in Terminal
-            <span className="kbd">Ctrl+Shift+F</span>
-          </button>
+          </MenuAction>
           {onSplitWithDirection && (
             <>
               <div className="term-ctx-sep" />
-              <button
-                type="button"
-                className="term-ctx-item"
+              <MenuAction
+                icon={Columns2}
                 onClick={() => {
                   setContextMenu(null);
                   onSplitWithDirectionRef.current?.(session.id, "horizontal");
                 }}
               >
                 Split Right (Horizontal)
-              </button>
-              <button
-                type="button"
-                className="term-ctx-item"
+              </MenuAction>
+              <MenuAction
+                icon={Rows2}
                 onClick={() => {
                   setContextMenu(null);
                   onSplitWithDirectionRef.current?.(session.id, "vertical");
                 }}
               >
                 Split Down (Vertical)
-              </button>
+              </MenuAction>
             </>
           )}
           <div className="term-ctx-sep" />
-          <button type="button" className="term-ctx-item" onClick={handleExportLog}>
+          <MenuAction icon={Download} onClick={handleExportLog}>
             Export Session Log (.log)
-          </button>
+          </MenuAction>
         </ViewportContextMenu>
       )}
 
