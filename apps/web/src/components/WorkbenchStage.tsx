@@ -340,13 +340,14 @@ export function WorkbenchStage({
   const visibleSessionIds = useMemo(() => {
     const set = new Set<string>();
     for (const pane of panes) {
+      if (stageMaximized && pane.id !== layout.focusedPaneId) continue;
       const act = activeTabInPane(pane);
       if (act?.kind === "terminal" && sessionMap.has(act.sessionId)) {
         set.add(act.sessionId);
       }
     }
     return set;
-  }, [panes, sessionMap]);
+  }, [panes, sessionMap, stageMaximized, layout.focusedPaneId]);
 
   const focusedPane = useMemo(
     () => panes.find((p) => p.id === layout.focusedPaneId) ?? panes[0] ?? null,

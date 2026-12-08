@@ -29,6 +29,20 @@ interface NewSessionModalProps {
   onClose: () => void;
 }
 
+// Match the daemon's node::normalize_endpoint when identifying a saved location.
+function endpointKey(endpoint: string) {
+  const value = endpoint.trim().replace(/\/+$/, "");
+  return /^https?:\/\//.test(value) ? value : `http://${value}`;
+}
+
+function sameNode(a: NodeRef, b: NodeRef): boolean {
+  switch (a.kind) {
+    case "local": return b.kind === "local";
+    case "ssh": return b.kind === "ssh" && a.ssh_host.trim() === b.ssh_host.trim();
+    case "remote_daemon": return b.kind === "remote_daemon" && endpointKey(a.endpoint) === endpointKey(b.endpoint);
+  }
+}
+
 function buildNodeRef(mode: SessionNodeMode, sshHost: string, endpoint: string): NodeRef {
   if (mode === "ssh") {
     return { kind: "ssh", ssh_host: sshHost.trim() };
@@ -110,7 +124,7 @@ export function NewSessionModal({
 
     if (initialNode && initialPath) {
       const matchedLoc = project.locations.find(
-        (l) => l.root_path === initialPath && l.node.kind === initialNode.kind,
+        (l) => l.root_path === initialPath && sameNode(l.node, initialNode),
       );
       setCommands(matchedLoc?.commands ?? []);
       setForwards(matchedLoc?.forwards ?? []);

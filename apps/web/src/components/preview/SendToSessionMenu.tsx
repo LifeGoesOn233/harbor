@@ -1,6 +1,7 @@
 import { ClipboardCopy, Code2, MessageSquarePlus, Send } from "lucide-react";
 import { useEffect } from "react";
 import type { SessionSummary } from "../../generated";
+import { useDisplayState } from "../../utils/sessionStatus";
 import { SessionStateGlyph } from "../SessionStateBadge";
 
 export interface SendToSessionContextMenuState {
@@ -28,6 +29,7 @@ export function SendToSessionMenu({
   onAnnotate,
   onClose,
 }: SendToSessionMenuProps) {
+  const statusFor = useDisplayState();
   useEffect(() => {
     if (!menu) return;
     const handleMouseDown = () => onClose();
@@ -47,9 +49,9 @@ export function SendToSessionMenu({
 
   if (!menu) return null;
 
-  const trimmedSelection = menu.selectedText?.trim() ?? "";
-  const hasSnippet = trimmedSelection.length > 0;
-  const snippetText = `${menu.refString}\n\`\`\`${menu.langHint ?? ""}\n${trimmedSelection}\n\`\`\`\n`;
+  const selectedText = menu.selectedText ?? "";
+  const hasSnippet = selectedText.trim().length > 0;
+  const snippetText = `${menu.refString}\n\`\`\`${menu.langHint ?? ""}\n${selectedText}\n\`\`\`\n`;
 
   const defaultSession =
     (defaultSessionId ? liveSessions.find((s) => s.id === defaultSessionId) : null) ??
@@ -154,7 +156,7 @@ export function SendToSessionMenu({
                 }}
               >
                 <span className="ctx-item-label">
-                  <SessionStateGlyph state={sess.state} exitCode={sess.exit_code} />
+                  <SessionStateGlyph state={statusFor(sess)} exitCode={sess.exit_code} />
                   <span>{sess.title}</span>
                 </span>
                 <span className="ctx-item-tags">
@@ -209,7 +211,7 @@ export function SendToSessionMenu({
           type="button"
           className="term-ctx-item"
           onClick={() => {
-            void navigator.clipboard?.writeText(trimmedSelection).catch(() => {});
+            void navigator.clipboard?.writeText(selectedText).catch(() => {});
             onClose();
           }}
         >
