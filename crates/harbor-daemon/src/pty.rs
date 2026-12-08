@@ -99,11 +99,14 @@ impl ManagedSession {
     }
 }
 
+type ExitCallback = Arc<dyn Fn(Uuid, &harbor_protocol::SessionFacts) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<Uuid, Arc<ManagedSession>>>>,
     events_tx: broadcast::Sender<WsServerEvent>,
     daemon_url: String,
+    pub on_exit: Option<ExitCallback>,
 }
 
 impl PtyManager {
@@ -112,6 +115,7 @@ impl PtyManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             daemon_url,
+            on_exit: None,
         };
         mgr.spawn_idle_watchdog();
         mgr
@@ -146,6 +150,14 @@ impl PtyManager {
                 }
             }
         });
+    }
+
+    pub fn session_summary(&self, id: Uuid) -> Option<SessionSummary> {
+        self.sessions
+            .lock()
+            .expect("sessions map lock")
+            .get(&id)
+            .map(|s| s.summary())
     }
 
     pub fn list_sessions(&self, project_id: Option<&str>) -> Vec<SessionSummary> {
@@ -392,6 +404,7 @@ impl PtyManager {
         });
 
         // Dedicated OS thread for blocking PTY reads -> non-blocking Tokio broadcast + L2 OSC scan
+        let on_exit = self.on_exit.clone();
         let reader_session = session.clone();
         let events_tx = self.events_tx.clone();
         std::thread::Builder::new()
@@ -444,6 +457,9 @@ impl PtyManager {
                         m.state = SessionState::Exited;
                         m.exit_code = exit_code;
                         m.tracker.terminate(ProcessState::Exited, exit_code);
+                        if let Some(save) = on_exit {
+                            save(id, &m.tracker.facts);
+                        }
                         publish(&mut m, reader_session.id, &events_tx);
                     }
                 }
@@ -474,6 +490,12 @@ impl PtyManager {
         let Some(turn) = turn_for(req.state) else {
             return Ok(());
         };
+        if !m
+            .tracker
+            .accepts(turn, req.turn_id.as_deref(), req.request_id.as_deref())
+        {
+            return Ok(());
+        }
         if let Some(title) = req
             .title
             .as_deref()
@@ -610,11 +632,18 @@ impl PtyManager {
 
     pub fn kill_session(&self, id: Uuid) -> Result<Option<SessionSummary>, String> {
         let mut map = self.sessions.lock().expect("sessions map lock");
-        let Some(session) = map.get(&id).cloned() else { return Ok(None); };
+        let Some(session) = map.get(&id).cloned() else {
+            return Ok(None);
+        };
         let project_id = {
             let mut m = session.meta.lock().expect("meta lock");
             if m.tracker.facts.process == ProcessState::Running {
-                session.killer.lock().expect("killer lock").kill().map_err(|e| format!("PTY stop failed: {e}"))?;
+                session
+                    .killer
+                    .lock()
+                    .expect("killer lock")
+                    .kill()
+                    .map_err(|e| format!("PTY stop failed: {e}"))?;
                 session.killed_explicitly.store(true, Ordering::SeqCst);
                 m.state = SessionState::Stopped;
                 m.tracker.terminate(ProcessState::Stopped, None);
@@ -636,7 +665,9 @@ impl PtyManager {
                 .map(|(id, _)| *id)
                 .collect()
         };
-        ids.into_iter().filter_map(|id| self.kill_session(id).ok().flatten()).collect()
+        ids.into_iter()
+            .filter_map(|id| self.kill_session(id).ok().flatten())
+            .collect()
     }
 
     /// Terminates all active PTY sessions on daemon shutdown.
@@ -944,8 +975,19 @@ mod tests {
         hook.state = SessionState::WaitingApproval;
         manager.apply_hook_state(id, &hook).unwrap();
         let live = manager.sessions.lock().unwrap().get(&id).unwrap().clone();
-        dispatch_osc_event(&live, &manager.events_tx, OscEvent::Signal(OscSignal::Clear));
-        dispatch_osc_event(&live, &manager.events_tx, OscEvent::State { state: SessionState::Idle, message: None });
+        dispatch_osc_event(
+            &live,
+            &manager.events_tx,
+            OscEvent::Signal(OscSignal::Clear),
+        );
+        dispatch_osc_event(
+            &live,
+            &manager.events_tx,
+            OscEvent::State {
+                state: SessionState::Idle,
+                message: None,
+            },
+        );
         manager.write_input(id, b"\x1b[A\x1b\r").unwrap();
         manager.bracketed_paste(id, "draft", false).unwrap();
         tokio::time::sleep(IDLE_AFTER + Duration::from_secs(1)).await;
