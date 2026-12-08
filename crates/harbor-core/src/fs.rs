@@ -262,42 +262,54 @@ impl LocalWorkspaceFs {
         .map_err(std::io::Error::other)?
     }
 
+    async fn open_regular_file(&self, rel_path: &str) -> CoreResult<(tokio::fs::File, u64, String)> {
+        let (rel, target) = self.resolve_safe_path(rel_path)?;
+        tokio::task::spawn_blocking(move || {
+            use cap_primitives::fs::{OpenOptions, open_ambient};
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            options._cap_fs_ext_nonblock(true);
+            let file = open_ambient(&target, &options, cap_primitives::ambient_authority())?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(CoreError::InvalidPath(format!("'{rel}' is not a regular file")));
+            }
+            Ok((tokio::fs::File::from_std(file), meta.len(), rel))
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     /// Opens a workspace file for chunked/Range HTTP streaming (`<= MAX_STREAM_FILE_BYTES`).
     pub async fn open_raw_file(
         &self,
         rel_path: &str,
     ) -> CoreResult<(tokio::fs::File, u64, &'static str)> {
-        let (clean_rel, target) = self.resolve_safe_path(rel_path)?;
-        let meta = tokio::fs::metadata(&target).await?;
-        if meta.is_dir() {
-            return Err(CoreError::InvalidPath(format!(
-                "'{clean_rel}' is a directory"
-            )));
-        }
-        if meta.len() > MAX_STREAM_FILE_BYTES {
+        let (file, len, clean_rel) = self.open_regular_file(rel_path).await?;
+        if len > MAX_STREAM_FILE_BYTES {
             return Err(CoreError::InvalidPath(format!(
                 "'{clean_rel}' exceeds raw stream limit ({MAX_STREAM_FILE_BYTES} bytes)"
             )));
         }
-        let file = tokio::fs::File::open(&target).await?;
-        Ok((file, meta.len(), guess_mime_type(&clean_rel)))
+        Ok((file, len, guess_mime_type(&clean_rel)))
     }
 
     /// Reads raw bytes (up to `MAX_RAW_FILE_BYTES`) and inferred MIME type from inside `root_path`.
     pub async fn read_file_raw(&self, rel_path: &str) -> CoreResult<(Vec<u8>, &'static str)> {
-        let (clean_rel, target) = self.resolve_safe_path(rel_path)?;
-        let meta = tokio::fs::metadata(&target).await?;
-        if meta.is_dir() {
-            return Err(CoreError::InvalidPath(format!(
-                "'{clean_rel}' is a directory"
-            )));
-        }
-        if meta.len() > MAX_RAW_FILE_BYTES as u64 {
+        let (file, len, clean_rel) = self.open_regular_file(rel_path).await?;
+        if len > MAX_RAW_FILE_BYTES as u64 {
             return Err(CoreError::InvalidPath(format!(
                 "'{clean_rel}' exceeds raw file limit ({MAX_RAW_FILE_BYTES} bytes)"
             )));
         }
-        let bytes = tokio::fs::read(&target).await?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take(MAX_RAW_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() > MAX_RAW_FILE_BYTES {
+            return Err(CoreError::InvalidPath(format!(
+                "'{clean_rel}' exceeds raw file limit ({MAX_RAW_FILE_BYTES} bytes)"
+            )));
+        }
         Ok((bytes, guess_mime_type(&clean_rel)))
     }
 
@@ -472,6 +484,31 @@ mod tests {
         assert!(!file.is_binary);
         assert!(!file.content.contains('\u{FFFD}'));
         assert_eq!(file.content.len(), MAX_PREVIEW_BYTES - 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_files_reject_character_devices() {
+        let fs = LocalWorkspaceFs::new(PathBuf::from("/dev"));
+        assert!(matches!(fs.open_raw_file("null").await, Err(CoreError::InvalidPath(_))));
+        assert!(matches!(fs.read_file_raw("null").await, Err(CoreError::InvalidPath(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn raw_stream_length_matches_handle_after_path_replacement() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        std::fs::write(&path, b"original").unwrap();
+        let fs = LocalWorkspaceFs::new(dir.path().to_owned());
+        let (mut file, len, _) = fs.open_raw_file("image.png").await.unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"new").unwrap();
+        std::fs::rename(replacement, path).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"original");
+        assert_eq!(len, bytes.len() as u64);
     }
 
     #[tokio::test]
