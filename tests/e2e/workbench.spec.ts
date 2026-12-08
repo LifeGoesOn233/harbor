@@ -815,6 +815,10 @@ test.describe("Harbor Web Workbench", () => {
     await alphaPaneBox.locator('button[aria-label="Split Down"]').click();
     await expect(page.locator('.wb-split[data-split-direction="vertical"]')).toBeVisible();
 
+    const beforeSplit = await page.locator(".wb-pane:visible").count();
+    // Nest a horizontal split inside the vertical one so both axes must expand.
+    await page.locator(".wb-pane:visible").last().getByRole("button", { name: "Split Right" }).click();
+    await expect(page.locator(".wb-pane:visible")).toHaveCount(beforeSplit + 1);
     const panesBefore = await page.locator(".wb-pane:visible").count();
     const target = page.locator(".wb-pane:visible").last();
     const targetId = await target.getAttribute("data-pane-id");
@@ -822,6 +826,13 @@ test.describe("Harbor Web Workbench", () => {
     await expect(page.locator(".wb-pane:visible")).toHaveCount(1);
     await expect(page.locator(".wb-pane:visible")).toHaveAttribute("data-pane-id", targetId!);
     await expect(page.locator(".wb-resizer:visible")).toHaveCount(0);
+    const bounds = (el: Element) => {
+      const { width, height } = el.getBoundingClientRect();
+      return [Math.round(width), Math.round(height)];
+    };
+    await expect.poll(() => page.locator(".wb-pane:visible").evaluate(bounds)).toEqual(
+      await page.locator(".wb-root").evaluate(bounds),
+    );
     await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeHidden();
     await page.getByRole("button", { name: "Restore layout" }).click();
     await expect(page.locator(".wb-pane:visible")).toHaveCount(panesBefore);

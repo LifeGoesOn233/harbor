@@ -1161,14 +1161,14 @@ export function WorkbenchStage({
         data-split-id={node.id}
         data-split-direction={node.direction}
       >
-        <div className="wb-split-child" style={{ flex: `${node.ratio} 1 0%` }}>
+        <div className="wb-split-child" style={{ flex: stageMaximized ? 1 : `${node.ratio} 1 0%` }}>
           {renderNode(first)}
         </div>
         <div
           className={`wb-resizer wb-resizer-${node.direction}`}
           onMouseDown={startSplitResize(node.id, node.direction)}
         />
-        <div className="wb-split-child" style={{ flex: `${1 - node.ratio} 1 0%` }}>
+        <div className="wb-split-child" style={{ flex: stageMaximized ? 1 : `${1 - node.ratio} 1 0%` }}>
           {renderNode(second)}
         </div>
       </div>
