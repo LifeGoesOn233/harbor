@@ -446,7 +446,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
       : null;
   // The paste target may outlive its tab; suppress notifications only for the terminal being viewed.
   focusedTerminalIdRef.current = focusedTerminalTabSession?.id ?? null;
-  const offlineNodes = useMemo(() => new Set(runtimeStatus?.nodes.filter(n => !n.connected).map(n => n.endpoint)), [runtimeStatus]);
+  const offlineNodes = useMemo(() => new Set(runtimeStatus?.nodes?.filter(n => !n.connected).map(n => n.endpoint)), [runtimeStatus]);
   const isOffline = useCallback((s: SessionSummary) => {
     if (!wsConnected) return true;
     if (s.node.kind !== "remote_daemon") return false;
@@ -2093,7 +2093,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile }: {
           {(() => {
             const activeCount = sessions.filter((s) => !s.archived).length;
             const liveCount = sessions.filter(
-              (s) => !s.archived && s.state !== "stopped",
+              (s) => !s.archived && !isOffline(s) && s.state !== "stopped" && s.state !== "exited",
             ).length;
             return (
               <span

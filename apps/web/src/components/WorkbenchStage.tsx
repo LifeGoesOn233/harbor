@@ -56,7 +56,7 @@ import {
 } from "../utils/workbenchLayout";
 import { PreviewStage } from "./PreviewStage";
 import { needsAttention, useDisplayState } from "../utils/sessionStatus";
-import { SessionStateGlyph, SessionStatePill } from "./SessionStateBadge";
+import { SessionStateGlyph, SessionStatePill, sessionStateDescription } from "./SessionStateBadge";
 import { TerminalPane } from "./TerminalPane";
 
 interface TerminalSlotProps {
@@ -782,7 +782,7 @@ export function WorkbenchStage({
                         onFocusPane(pane.id, tab.id);
                       }
                     }}
-                    title={`${s.title} — ${s.command} (${s.cwd})${isEphemeral ? " (Preview — double-click to keep open)" : ""}`}
+                    title={`${s.title} — ${s.command} (${s.cwd})${isEphemeral ? " (Preview — double-click to keep open)" : ""}\n${sessionStateDescription(s, status)}`}
                   >
                     <SessionStateGlyph state={status} exitCode={s.exit_code} />
                     {editingTab?.id === s.id ? (

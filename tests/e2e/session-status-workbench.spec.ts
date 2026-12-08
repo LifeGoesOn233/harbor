@@ -33,9 +33,9 @@ test("native turn signals reach both clients; idle preserves each client's unrea
     const step = (index: number) => writeFileSync(path.join(fixtures.alphaPath, `step-${index}`), "");
     step(0);
     await expect(row.locator(".state-pill")).toHaveText("Blocked");
-    await page.getByRole("button", { name: "Collapse Signals" }).click();
+    await page.getByRole("button", { name: "Collapse Signals", exact: true }).click();
     await expect(page.locator('.project-state-summary [title="1 needing attention"]')).toBeVisible();
-    await page.getByRole("button", { name: "Expand Signals" }).click();
+    await page.getByRole("button", { name: "Expand Signals", exact: true }).click();
     step(1);
     await expect(row.locator(".state-pill")).toHaveText("Needs input");
     await expect(otherRow.locator(".state-pill")).toHaveText("Needs input");

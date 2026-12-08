@@ -19,7 +19,7 @@ import type { NodeRef, Project, SessionSummary } from "../generated";
 import { MenuAction, ViewportContextMenu } from "./ViewportContextMenu";
 import { ProjectIcon, ProjectIconDialog } from "./ProjectIcon";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
-import { SessionStateGlyph, SessionStatePill, sessionStateLabel } from "./SessionStateBadge";
+import { SessionStateGlyph, SessionStatePill, sessionStateDescription } from "./SessionStateBadge";
 
 import { needsAttention, useDisplayState, type DisplayState } from "../utils/sessionStatus";
 
@@ -318,7 +318,7 @@ export const LeftSidebar = memo(function LeftSidebar({
             onSelectSession(s.project_id, s.id);
           }
         }}
-        title={`${s.title} (${sessionStateLabel(status, s.exit_code)}) — ${s.root_path}`}
+        title={`${s.title} — ${s.root_path}\n${sessionStateDescription(s, status)}`}
       >
         <div className="sidebar-session-top">
           <span

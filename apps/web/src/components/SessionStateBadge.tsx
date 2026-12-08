@@ -2,7 +2,8 @@ import {
   Ban, Circle, CircleCheck, CirclePause, CircleX, LoaderCircle, LogOut,
   MessageCircleQuestion, OctagonAlert, ShieldQuestion, Square, Terminal, Unplug,
 } from "lucide-react";
-import type { DisplayState } from "../utils/sessionStatus";
+import type { SessionSummary } from "../generated";
+import { displayState, type DisplayState } from "../utils/sessionStatus";
 
 const states = {
   offline: [Unplug, "Disconnected", "dot-idle", "muted"],
@@ -29,6 +30,19 @@ function details(state: DisplayState, exitCode?: number | null) {
 type Props = { state: DisplayState; exitCode?: number | null };
 export function sessionStateLabel(state: DisplayState, exitCode?: number | null) {
   return details(state, exitCode)[1];
+}
+
+export function sessionStateDescription(s: SessionSummary, state: DisplayState) {
+  const lines: string[] = [sessionStateLabel(state, s.exit_code)];
+  if (state === "offline") lines.push(`Last known: ${sessionStateLabel(displayState(s), s.exit_code)}`);
+  if (state === "running") lines.push("Turn status unknown");
+  const facts = s.facts;
+  if (facts && facts.source !== "none") lines.push(`Source: ${facts.source === "hook" ? "agent hook" : "OSC 7501"}`);
+  if (facts?.last_turn_outcome) {
+    const { result, at_ms } = facts.last_turn_outcome;
+    lines.push(`Last turn: ${result} · ${new Date(at_ms).toLocaleString()}`);
+  }
+  return lines.join("\n");
 }
 
 export function SessionStateGlyph({ state, exitCode }: Props) {
