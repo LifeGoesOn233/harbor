@@ -197,6 +197,7 @@
 
 > 原规划或讨论中需要向外部 Agent CLI（`claude`、`codex`、`agy` 等）注入配置/Hook 或依赖其内部会话格式的改造，全部集中在此阶段推进：
 
+- [ ] **将 States 改版为 IM 式会话视图（Chat / Threads / Events）**。以聊天和群聊组织会话列表，在会话中查看讨论线程与相关事件。列表跨 Project 展示，不按 Project 分组；用户可以直接在 States 中新建群聊，无需先选择 Project。
 - [ ] **任务草稿与上下文收集（Phase 2）**：将用户选取的终端摘录、源码行、Diff 批注收进可编辑、可持久化的草稿；保留来源与目标 Session，失败不清稿。不影响 Phase 1 的单次 `To TUI`。
 - [ ] **人工发起的跨 Agent 交接（Handoff，Phase 2）**：用户确认目标、已验证结论、未决问题和随附材料后交给目标 Session；区分工作树变更与 Agent 自身历史，不把交接等同于精确 Resume。
 - [ ] **轻量无感 Hook 与 `agent_session_id` 动态追踪 / 精确 Resume**
