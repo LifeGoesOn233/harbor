@@ -2,7 +2,15 @@ use harbor_protocol::SessionState;
 use vte::{Parser, Perform};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OscSignal {
+    Blocked,
+    NeedsInput,
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OscEvent {
+    Signal(OscSignal),
     State {
         state: SessionState,
         message: Option<String>,
@@ -24,7 +32,8 @@ pub enum OscEvent {
 /// - `OSC 0 / 2 ; <title>` (standard xterm window/icon title emitted by TUI agents)
 /// - `OSC 9 ; <msg>` (iTerm2 / generic terminal notification)
 /// - `OSC 777 ; notify ; <title> ; <body>` (rxvt/foot/ghostty notification)
-/// - `OSC 7501 ; state=<working|waiting_approval|idle|done> [; msg=<text>] [; title=<text>]` (Harbor status protocol)
+/// - `OSC 7501 ; state=<state> [; msg=<text>] [; title=<text>]` (Harbor status)
+/// - `OSC 7501 ; state=<state> [:kind=<kind>]:app=<app>[:msg=<opaque>]` (native status)
 pub struct OscScanner {
     parser: Parser,
     performer: OscPerformer,
@@ -94,11 +103,10 @@ impl Perform for OscPerformer {
                 .trim()
                 .to_string();
             if !msg.is_empty() {
-                let inferred_state = infer_state_from_text(&msg);
                 self.events.push(OscEvent::Notify {
                     title: None,
                     body: msg,
-                    inferred_state,
+                    inferred_state: None,
                 });
             }
         } else if *cmd == b"777" {
@@ -118,22 +126,34 @@ impl Perform for OscPerformer {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                let combined = match (&title, body.is_empty()) {
-                    (Some(t), false) => format!("{t} {body}"),
-                    (Some(t), true) => t.clone(),
-                    (None, _) => body.clone(),
-                };
-                if !combined.is_empty() {
-                    let inferred_state = infer_state_from_text(&combined);
+                if title.is_some() || !body.is_empty() {
                     self.events.push(OscEvent::Notify {
                         title,
                         body,
-                        inferred_state,
+                        inferred_state: None,
                     });
                 }
             }
         } else if *cmd == b"7501" {
-            let mut state: Option<SessionState> = None;
+            // vte splits OSC parameters on ';', not ':'. Only switch dialects
+            // on a native state header, never on punctuation in a Harbor title/msg.
+            if let Some(header) = params.get(1).and_then(|p| p.strip_prefix(b"state="))
+                && header.contains(&b':')
+            {
+                let mut fields = header.split(|&b| b == b':');
+                let raw = fields.next().unwrap_or_default();
+                // Native msg is opaque (it can contain the encoded model reply).
+                // Do not interpret its suffix, or any extra semicolon params.
+                let kind = fields
+                    .take_while(|f| !f.starts_with(b"msg=") && !f.starts_with(b"message="))
+                    .find_map(|f| f.strip_prefix(b"kind="));
+                if let Some(event) = status_event(raw, kind, None) {
+                    self.events.push(event);
+                }
+                return;
+            }
+            let mut state = None;
+            let mut kind = None;
             let mut message: Option<String> = None;
             let mut title: Option<String> = None;
 
@@ -143,7 +163,9 @@ impl Perform for OscPerformer {
                     let key = k.trim();
                     let val = v.trim();
                     if key.eq_ignore_ascii_case("state") {
-                        state = parse_session_state(val);
+                        state = Some(val.to_ascii_lowercase());
+                    } else if key.eq_ignore_ascii_case("kind") {
+                        kind = Some(val.to_ascii_lowercase());
                     } else if (key.eq_ignore_ascii_case("msg")
                         || key.eq_ignore_ascii_case("message"))
                         && !val.is_empty()
@@ -163,21 +185,30 @@ impl Perform for OscPerformer {
                     explicit: true,
                 });
             }
-            if let Some(state) = state {
-                self.events.push(OscEvent::State { state, message });
+            if let Some(event) = state.and_then(|raw| {
+                status_event(raw.as_bytes(), kind.as_ref().map(String::as_bytes), message)
+            }) {
+                self.events.push(event);
             }
         }
     }
 }
 
-fn parse_session_state(raw: &str) -> Option<SessionState> {
-    match raw.to_ascii_lowercase().as_str() {
-        "working" => Some(SessionState::Working),
-        "waiting_approval" | "waiting-approval" | "approval" => Some(SessionState::WaitingApproval),
-        "idle" => Some(SessionState::Idle),
-        "done" | "completed" => Some(SessionState::Done),
-        _ => None,
-    }
+fn status_event(raw: &[u8], kind: Option<&[u8]>, message: Option<String>) -> Option<OscEvent> {
+    let state = match raw {
+        b"working" => SessionState::Working,
+        b"waiting_approval" | b"waiting-approval" | b"approval" => SessionState::WaitingApproval,
+        b"idle" => SessionState::Idle,
+        b"done" | b"completed" => SessionState::Done,
+        b"blocked" => match kind {
+            Some(b"approval") => SessionState::WaitingApproval,
+            Some(b"question") => return Some(OscEvent::Signal(OscSignal::NeedsInput)),
+            _ => return Some(OscEvent::Signal(OscSignal::Blocked)),
+        },
+        b"clear" => return Some(OscEvent::Signal(OscSignal::Clear)),
+        _ => return None,
+    };
+    Some(OscEvent::State { state, message })
 }
 
 fn truncate_title(text: &str, max_chars: usize) -> String {
@@ -210,7 +241,10 @@ fn sanitize_osc_title(raw: &str) -> Option<String> {
     // Strip leading transient TUI spinner / Braille characters (e.g., "⠋ Task", "✳ Claude Code")
     while let Some(first) = s.chars().next() {
         let is_spinner = ('\u{2800}'..='\u{28FF}').contains(&first)
-            || matches!(first, '✳' | '✻' | '⠂' | '⠄' | '·' | '•' | '◐' | '◓' | '◑' | '◒');
+            || matches!(
+                first,
+                '✳' | '✻' | '⠂' | '⠄' | '·' | '•' | '◐' | '◓' | '◑' | '◒'
+            );
         if is_spinner {
             s = s[first.len_utf8()..].trim_start();
         } else {
@@ -246,25 +280,92 @@ fn looks_like_shell_prompt_title(s: &str) -> bool {
     false
 }
 
-fn infer_state_from_text(text: &str) -> Option<SessionState> {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("approval")
-        || lower.contains("permission")
-        || lower.contains("confirm")
-        || lower.contains("waiting")
-        || lower.contains("input")
-    {
-        return Some(SessionState::WaitingApproval);
-    }
-    if lower.contains("done") || lower.contains("finished") || lower.contains("complete") {
-        return Some(SessionState::Done);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_turn_signals_survive_arbitrary_chunks_and_omit_reply_content() {
+        let mut scanner = OscScanner::new();
+        let stream = b"\x1b]7501;state=idle:app=codex\x07\x1b]7501;state=working:app=codex\x1b\\\x1b]7501;state=done:extra=x:app=antigravity:msg=c2VjcmV0%3A%3B:state=working;title=private;msg=private\x07\x1b]7501;state=clear\x07";
+        let events: Vec<_> = stream
+            .chunks(1)
+            .flat_map(|part| scanner.advance(part))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                OscEvent::State {
+                    state: SessionState::Idle,
+                    message: None
+                },
+                OscEvent::State {
+                    state: SessionState::Working,
+                    message: None
+                },
+                OscEvent::State {
+                    state: SessionState::Done,
+                    message: None
+                },
+                OscEvent::Signal(OscSignal::Clear),
+            ]
+        );
+    }
+
+    #[test]
+    fn native_blocked_kinds_require_explicit_fields() {
+        let mut scanner = OscScanner::new();
+        for (fields, event) in [
+            (
+                "kind=auth:app=antigravity",
+                OscEvent::Signal(OscSignal::Blocked),
+            ),
+            ("app=antigravity", OscEvent::Signal(OscSignal::Blocked)),
+            (
+                "kind=other:msg=approval",
+                OscEvent::Signal(OscSignal::Blocked),
+            ),
+            (
+                "msg=opaque:kind=approval",
+                OscEvent::Signal(OscSignal::Blocked),
+            ),
+            (
+                "ignored=x:kind=question",
+                OscEvent::Signal(OscSignal::NeedsInput),
+            ),
+            (
+                "kind=approval:msg=opaque",
+                OscEvent::State {
+                    state: SessionState::WaitingApproval,
+                    message: None,
+                },
+            ),
+        ] {
+            assert_eq!(
+                scanner.advance(format!("\x1b]7501;state=blocked:{fields}\x07").as_bytes()),
+                vec![event]
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_probes_unknown_states_and_progress_but_preserves_harbor_fields() {
+        let mut scanner = OscScanner::new();
+        assert!(scanner.advance(b"\x1b]7501;?\x07\x1b]7501;state=unknown:app=codex:msg=done\x07\x1b]9;4;1;50\x07").is_empty());
+        assert_eq!(
+            scanner.advance(b"\x1b]7501;state=completed;title=a:b;msg=key:state=idle\x07"),
+            vec![
+                OscEvent::Title {
+                    title: "a:b".into(),
+                    explicit: true
+                },
+                OscEvent::State {
+                    state: SessionState::Done,
+                    message: Some("key:state=idle".into())
+                },
+            ]
+        );
+    }
 
     #[test]
     fn parses_osc_9_777_and_7501_across_chunks() {
@@ -281,13 +382,13 @@ mod tests {
             }]
         );
 
-        let events = scanner.advance(b"\x1b]9;Waiting for permission to write\x07");
+        let events = scanner.advance(b"\x1b]9;Waiting for permission to write;input incomplete\x07");
         assert_eq!(
             events,
             vec![OscEvent::Notify {
                 title: None,
-                body: "Waiting for permission to write".into(),
-                inferred_state: Some(SessionState::WaitingApproval),
+                body: "Waiting for permission to write;input incomplete".into(),
+                inferred_state: None,
             }]
         );
 
@@ -297,7 +398,7 @@ mod tests {
             vec![OscEvent::Notify {
                 title: Some("Claude Code".into()),
                 body: "Task completed".into(),
-                inferred_state: Some(SessionState::Done),
+                inferred_state: None,
             }]
         );
 
@@ -311,8 +412,16 @@ mod tests {
         );
 
         // Default shell prompt user@host:~/dir (or with space after colon) should be ignored
-        assert!(scanner.advance(b"\x1b]0;zhaoth@DF1339A:~/ws/harbor\x07").is_empty());
-        assert!(scanner.advance(b"\x1b]0;harbor@046e: ~/workspace\x07").is_empty());
+        assert!(
+            scanner
+                .advance(b"\x1b]0;zhaoth@DF1339A:~/ws/harbor\x07")
+                .is_empty()
+        );
+        assert!(
+            scanner
+                .advance(b"\x1b]0;harbor@046e: ~/workspace\x07")
+                .is_empty()
+        );
 
         let events = scanner.advance(b"\x1b]7501;state=working;title=Codex Review\x07");
         assert_eq!(
