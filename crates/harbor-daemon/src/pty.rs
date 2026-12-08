@@ -733,6 +733,8 @@ fn dispatch_osc_event(
     osc_evt: OscEvent,
 ) {
     match osc_evt {
+        // Richer OSC signals have no faithful legacy SessionState equivalent.
+        OscEvent::Signal(_) => {}
         OscEvent::State { state, message } => {
             let (project_id, session_title, changed) = {
                 let mut m = session.meta.lock().expect("meta lock");
