@@ -280,6 +280,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             client
                 .post(format!("{base}/api/hooks/agent"))
                 .json(&AgentHookRequest {
+                    generation: std::env::var("HARBOR_SESSION_ID")
+                        .ok()
+                        .filter(|id| id == &session)
+                        .and_then(|_| std::env::var("HARBOR_GENERATION").ok()),
+                    turn_id: None,
+                    request_id: None,
+                    result: None,
                     session_id: session,
                     state: parsed_state,
                     message,

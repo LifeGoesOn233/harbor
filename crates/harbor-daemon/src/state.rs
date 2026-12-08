@@ -29,6 +29,18 @@ pub struct AppState {
     pub nodes: NodeManager,
 }
 
+fn persist_exit(db: &Mutex<Connection>, id: &str, facts: &harbor_protocol::SessionFacts) {
+    let conn = db.lock().expect("session database lock");
+    if let Err(error) = conn.execute(
+        "UPDATE sessions SET terminal_facts = ?1
+         WHERE id = ?2 AND json_extract(terminal_facts, '$.generation') = ?3
+           AND json_extract(terminal_facts, '$.seq') <= json_extract(?1, '$.seq')",
+        params![serde_json::to_string(facts).expect("serialize facts"), id, facts.generation],
+    ) {
+        tracing::warn!(%error, "failed to persist process exit");
+    }
+}
+
 impl AppState {
     pub fn open(data_dir: PathBuf, daemon_url: String) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&data_dir)?;
@@ -38,10 +50,14 @@ impl AppState {
         init_and_migrate_db(&conn)?;
 
         let (events_tx, _) = broadcast::channel(256);
-        let pty = PtyManager::new(events_tx.clone(), daemon_url);
+        let db = Arc::new(Mutex::new(conn));
+        let exit_db = db.clone();
+        let mut pty = PtyManager::new(events_tx.clone(), daemon_url);
+        pty.on_exit = Some(Arc::new(move |id, facts| {
+            persist_exit(&exit_db, &id.to_string(), facts);
+        }));
         let ssh = SshManager::new(events_tx.clone());
         let nodes = NodeManager::new(events_tx.clone());
-        let db = Arc::new(Mutex::new(conn));
 
         if tokio::runtime::Handle::try_current().is_ok() {
             let db_bg = db.clone();
@@ -56,6 +72,13 @@ impl AppState {
                                     params![title, session_id],
                                 );
                             }
+                        }
+                        Ok(WsServerEvent::SessionStateChanged {
+                            session_id,
+                            facts: Some(f),
+                            ..
+                        }) if f.process != harbor_protocol::ProcessState::Running => {
+                            persist_exit(&db_bg, &session_id, &f);
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -384,14 +407,22 @@ impl AppState {
         }
 
         if req.archived == Some(true) {
-            self.pty.kill_project_sessions(id);
+            for stopped in self.pty.kill_project_sessions(id) {
+                self.upsert_session(&stopped).map_err(|msg| (500, msg))?;
+            }
             if let Ok(stored) = self.list_stored_sessions(Some(id)) {
                 for s in stored {
                     if let (NodeRef::RemoteDaemon { endpoint }, Ok(uuid)) =
                         (&s.node, Uuid::parse_str(&s.id))
                     {
                         let client = self.nodes.client_for(endpoint);
-                        let _ = client.kill_session(uuid).await;
+                        if let Ok((_, Some(stopped))) = client.kill_session(uuid).await {
+                            let mut summary = s.clone();
+                            summary.state = stopped.state;
+                            summary.facts = stopped.facts;
+                            summary.exit_code = stopped.exit_code;
+                            self.upsert_session(&summary).map_err(|msg| (500, msg))?;
+                        }
                         self.nodes.unregister_session(uuid);
                     }
                 }
@@ -486,6 +517,10 @@ impl AppState {
         let _ = insert_or_update_location_conn(&conn, project_id, &loc, &now);
     }
 
+    pub fn persist_terminal_facts(&self, id: &str, facts: &harbor_protocol::SessionFacts) {
+        persist_exit(&self.db, id, facts);
+    }
+
     pub fn upsert_session(&self, summary: &SessionSummary) -> Result<(), String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let (node_kind, node_target) = encode_node_ref(&summary.node);
@@ -495,8 +530,8 @@ impl AppState {
         let fwds_json = serde_json::to_string(&summary.forwards).unwrap_or_else(|_| "[]".into());
 
         conn.execute(
-            "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at, terminal_facts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
                title = excluded.title,
                kind = excluded.kind,
@@ -509,7 +544,11 @@ impl AppState {
                args_json = excluded.args_json,
                commands_json = excluded.commands_json,
                forwards_json = excluded.forwards_json,
-               archived = excluded.archived",
+               archived = excluded.archived,
+               terminal_facts = CASE
+                 WHEN json_extract(sessions.terminal_facts, '$.generation') = json_extract(excluded.terminal_facts, '$.generation')
+                   AND json_extract(sessions.terminal_facts, '$.seq') > json_extract(excluded.terminal_facts, '$.seq')
+                 THEN sessions.terminal_facts ELSE excluded.terminal_facts END",
             params![
                 &summary.id,
                 &summary.project_id,
@@ -525,7 +564,8 @@ impl AppState {
                 &cmds_json,
                 &fwds_json,
                 i64::from(summary.archived),
-                &summary.created_at
+                &summary.created_at,
+                summary.facts.as_ref().map(|f| serde_json::to_string(f).expect("serialize facts"))
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -535,10 +575,10 @@ impl AppState {
     pub fn list_stored_sessions(&self, project_id: Option<&str>) -> Result<Vec<SessionSummary>, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let sql = if project_id.is_some() {
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts
              FROM sessions WHERE project_id = ?1 ORDER BY created_at ASC"
         } else {
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts
              FROM sessions ORDER BY created_at ASC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -556,7 +596,7 @@ impl AppState {
     pub fn get_stored_session(&self, id: &str) -> Result<Option<SessionSummary>, String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived
+            "SELECT id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts
              FROM sessions WHERE id = ?1",
             params![id],
             map_stored_session_row,
@@ -687,6 +727,14 @@ impl AppState {
     }
 
     pub async fn shutdown(&self) {
+        for session in self.pty.list_sessions(None) {
+            if let Ok(id) = Uuid::parse_str(&session.id)
+                && let Ok(Some(stopped)) = self.pty.kill_session(id)
+                && let Some(facts) = &stopped.facts
+            {
+                self.persist_terminal_facts(&session.id, facts);
+            }
+        }
         self.pty.kill_all_sessions();
         self.ssh.shutdown_all().await;
         self.nodes.shutdown_all().await;
@@ -876,6 +924,9 @@ fn init_and_migrate_db(conn: &Connection) -> Result<(), Box<dyn std::error::Erro
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;")?;
     }
 
+    if !table_has_column(conn, "sessions", "terminal_facts")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN terminal_facts TEXT;")?;
+    }
     if !table_has_column(conn, "sessions", "archived")? {
         conn.execute_batch("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?;
     }
@@ -936,6 +987,12 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
     let cmds_json: String = row.get(11)?;
     let fwds_json: String = row.get(12)?;
     let archived: i64 = row.get(14)?;
+    let facts: Option<harbor_protocol::SessionFacts> = row
+        .get::<_, Option<String>>(15)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|f: &harbor_protocol::SessionFacts| {
+            f.process != harbor_protocol::ProcessState::Running
+        });
     Ok(SessionSummary {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -947,8 +1004,16 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
         preset_id: row.get(8)?,
         command: row.get(9)?,
         args: serde_json::from_str(&args_json).unwrap_or_default(),
-        state: SessionState::Stopped,
-        exit_code: None,
+        state: if facts
+            .as_ref()
+            .is_some_and(|f| f.process == harbor_protocol::ProcessState::Exited)
+        {
+            SessionState::Exited
+        } else {
+            SessionState::Stopped
+        },
+        exit_code: facts.as_ref().and_then(|f| f.exit_code),
+        facts,
         repos: Vec::new(),
         commands: serde_json::from_str(&cmds_json).unwrap_or_default(),
         forwards: serde_json::from_str(&fwds_json).unwrap_or_default(),
@@ -1195,6 +1260,7 @@ mod tests {
         let sid = Uuid::new_v4().to_string();
         state
             .upsert_session(&SessionSummary {
+                facts: None,
                 id: sid.clone(),
                 project_id: p1.id.clone(),
                 title: "Shell".into(),

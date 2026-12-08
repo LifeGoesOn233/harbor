@@ -10,19 +10,20 @@ use chrono::Utc;
 use harbor_core::preset::builtin_presets;
 use harbor_core::ssh_config::{parse_ssh_target, ssh_target_cli_args};
 use harbor_protocol::{
-    CommandSpec, CreateSessionRequest, GitRepoRef, NodeRef, PortForwardSpec, SessionKind,
-    SessionState, SessionSummary, WsServerEvent,
+    AgentHookRequest, CommandSpec, CreateSessionRequest, GitRepoRef, NodeRef, PortForwardSpec,
+    ProcessState, SessionKind, SessionState, SessionSummary, TurnResult, TurnSource, TurnState,
+    WsServerEvent,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::osc::{OscEvent, OscScanner};
+use crate::osc::{OscEvent, OscScanner, OscSignal};
 use crate::ssh::{shell_single_quote, ssh_control_args};
+use crate::turn::{TurnTracker, legacy};
 
 const MAX_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
 const IDLE_AFTER: Duration = Duration::from_secs(3);
-const HOOK_PIN_DURATION: Duration = Duration::from_millis(1500);
 
 /// Execution target resolved for spawning a local, SSH, or Harbor Node PTY session.
 pub struct SpawnSessionTarget {
@@ -54,7 +55,9 @@ struct SessionMeta {
     forwards: Vec<PortForwardSpec>,
     created_at: String,
     last_output_at: Instant,
-    hook_pinned_until: Option<Instant>,
+    tracker: TurnTracker,
+    published_seq: u64,
+    primary_seen: bool,
     last_size: (u16, u16),
     in_alt_screen: bool,
 }
@@ -85,6 +88,7 @@ impl ManagedSession {
             args: m.args.clone(),
             cwd: m.cwd.clone(),
             state: m.state,
+            facts: Some(m.tracker.facts.clone()),
             exit_code: m.exit_code,
             repos: m.repos.clone(),
             commands: m.commands.clone(),
@@ -95,11 +99,14 @@ impl ManagedSession {
     }
 }
 
+type ExitCallback = Arc<dyn Fn(Uuid, &harbor_protocol::SessionFacts) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<Uuid, Arc<ManagedSession>>>>,
     events_tx: broadcast::Sender<WsServerEvent>,
     daemon_url: String,
+    pub on_exit: Option<ExitCallback>,
 }
 
 impl PtyManager {
@@ -108,6 +115,7 @@ impl PtyManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             daemon_url,
+            on_exit: None,
         };
         mgr.spawn_idle_watchdog();
         mgr
@@ -125,27 +133,31 @@ impl PtyManager {
                     map.values().cloned().collect()
                 };
                 for s in snapshot {
-                    let changed = {
-                        let mut m = s.meta.lock().expect("session meta lock");
-                        if m.state == SessionState::Working
-                            && m.last_output_at.elapsed() >= IDLE_AFTER
-                        {
-                            m.state = SessionState::Idle;
-                            Some((m.state, m.exit_code))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((state, exit_code)) = changed {
-                        let _ = events_tx.send(WsServerEvent::SessionStateChanged {
-                            session_id: s.id.to_string(),
-                            state,
-                            exit_code,
-                        });
+                    let mut m = s.meta.lock().expect("meta lock");
+                    if m.tracker.facts.process != ProcessState::Running {
+                        continue;
+                    }
+                    if m.tracker.facts.source == TurnSource::None
+                        && m.state == SessionState::Working
+                        && m.last_output_at.elapsed() >= IDLE_AFTER
+                    {
+                        m.state = SessionState::Idle;
+                        m.tracker.facts.seq += 1;
+                    }
+                    if m.published_seq != m.tracker.facts.seq {
+                        publish(&mut m, s.id, &events_tx);
                     }
                 }
             }
         });
+    }
+
+    pub fn session_summary(&self, id: Uuid) -> Option<SessionSummary> {
+        self.sessions
+            .lock()
+            .expect("sessions map lock")
+            .get(&id)
+            .map(|s| s.summary())
     }
 
     pub fn list_sessions(&self, project_id: Option<&str>) -> Vec<SessionSummary> {
@@ -306,6 +318,7 @@ impl PtyManager {
             .map_err(|e| format!("failed to open PTY: {e}"))?;
 
         let id = target.forced_session_id.unwrap_or_else(Uuid::new_v4);
+        let generation = Uuid::new_v4().to_string();
         let mut cmd_builder = CommandBuilder::new(&command);
         for arg in &args {
             cmd_builder.arg(arg);
@@ -313,7 +326,11 @@ impl PtyManager {
         cmd_builder.cwd(&spawn_cwd);
         cmd_builder.env("TERM", "xterm-256color");
         cmd_builder.env("COLORTERM", "truecolor");
+        if !has_ssh_remote && effective_preset.as_deref() == Some("agy") {
+            cmd_builder.env("AGY_CLI_OSC7501", "on");
+        }
         if !has_ssh_remote {
+            cmd_builder.env("HARBOR_GENERATION", &generation);
             cmd_builder.env("HARBOR_SESSION_ID", id.to_string());
             cmd_builder.env("HARBOR_PROJECT_ID", &req.project_id);
             cmd_builder.env("HARBOR_DAEMON_URL", &self.daemon_url);
@@ -363,7 +380,9 @@ impl PtyManager {
                 forwards: target.forwards,
                 created_at,
                 last_output_at: Instant::now(),
-                hook_pinned_until: None,
+                tracker: TurnTracker::new(generation),
+                published_seq: 0,
+                primary_seen: false,
                 last_size: (cols, rows),
                 in_alt_screen: false,
             }),
@@ -385,6 +404,7 @@ impl PtyManager {
         });
 
         // Dedicated OS thread for blocking PTY reads -> non-blocking Tokio broadcast + L2 OSC scan
+        let on_exit = self.on_exit.clone();
         let reader_session = session.clone();
         let events_tx = self.events_tx.clone();
         std::thread::Builder::new()
@@ -414,33 +434,13 @@ impl PtyManager {
                             let alt_transition = detect_alt_screen_transition(&buf[..n]);
 
                             if !reader_session.killed_explicitly.load(Ordering::SeqCst) {
-                                let became_working = {
+                                {
                                     let mut m = reader_session.meta.lock().expect("meta lock");
                                     if let Some(in_alt) = alt_transition {
                                         m.in_alt_screen = in_alt;
                                     }
-                                    let now = Instant::now();
-                                    m.last_output_at = now;
-                                    let pinned = m.hook_pinned_until.is_some_and(|until| now < until);
-                                    if !pinned
-                                        && m.state != SessionState::Working
-                                        && m.state != SessionState::Exited
-                                    {
-                                        m.state = SessionState::Working;
-                                        m.hook_pinned_until = None;
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if became_working {
-                                    let _ = events_tx.send(WsServerEvent::SessionStateChanged {
-                                        session_id: reader_session.id.to_string(),
-                                        state: SessionState::Working,
-                                        exit_code: None,
-                                    });
+                                    activity(&mut m, false);
                                 }
-
                                 for osc_evt in osc_events {
                                     dispatch_osc_event(&reader_session, &events_tx, osc_evt);
                                 }
@@ -452,17 +452,16 @@ impl PtyManager {
 
                 let exit_code = child.wait().ok().map(|s| s.exit_code() as i32);
                 if !reader_session.killed_explicitly.load(Ordering::SeqCst) {
-                    {
-                        let mut m = reader_session.meta.lock().expect("meta lock");
+                    let mut m = reader_session.meta.lock().expect("meta lock");
+                    if m.tracker.facts.process == ProcessState::Running {
                         m.state = SessionState::Exited;
                         m.exit_code = exit_code;
-                        m.hook_pinned_until = None;
+                        m.tracker.terminate(ProcessState::Exited, exit_code);
+                        if let Some(save) = on_exit {
+                            save(id, &m.tracker.facts);
+                        }
+                        publish(&mut m, reader_session.id, &events_tx);
                     }
-                    let _ = events_tx.send(WsServerEvent::SessionStateChanged {
-                        session_id: reader_session.id.to_string(),
-                        state: SessionState::Exited,
-                        exit_code,
-                    });
                 }
             })
             .map_err(|e| format!("failed to spawn PTY reader thread: {e}"))?;
@@ -471,13 +470,7 @@ impl PtyManager {
     }
 
     /// Applies an explicit L1 CLI hook state transition (`working`, `waiting_approval`, `done`, `idle`).
-    pub fn apply_hook_state(
-        &self,
-        id: Uuid,
-        state: SessionState,
-        message: Option<String>,
-        title: Option<String>,
-    ) -> Result<(), String> {
+    pub fn apply_hook_state(&self, id: Uuid, req: &AgentHookRequest) -> Result<(), String> {
         let session = {
             let map = self.sessions.lock().expect("sessions map lock");
             map.get(&id)
@@ -485,48 +478,47 @@ impl PtyManager {
                 .ok_or_else(|| format!("session '{id}' not found"))?
         };
 
-        let (project_id, session_title, state_changed, title_changed) = {
-            let mut m = session.meta.lock().expect("meta lock");
-            if m.state == SessionState::Exited {
-                return Ok(());
-            }
-            let changed = apply_pinned_state(&mut m, state);
-            let mut title_updated = None;
-            if let Some(raw_title) = title {
-                let clean = raw_title.trim().to_string();
-                if !clean.is_empty() && !m.title_locked && m.title != clean {
-                    m.title = clean.clone();
-                    title_updated = Some(clean);
-                }
-            }
-            (m.project_id.clone(), m.title.clone(), changed, title_updated)
+        let mut m = session.meta.lock().expect("meta lock");
+        if m.tracker.facts.process != ProcessState::Running
+            || req
+                .generation
+                .as_ref()
+                .is_some_and(|g| g != &m.tracker.facts.generation)
+        {
+            return Ok(());
+        }
+        let Some(turn) = turn_for(req.state) else {
+            return Ok(());
         };
-
-        if let Some(new_title) = title_changed {
+        if !m
+            .tracker
+            .accepts(turn, req.turn_id.as_deref(), req.request_id.as_deref())
+        {
+            return Ok(());
+        }
+        if let Some(title) = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            && !m.title_locked
+            && m.title != title
+        {
+            m.title = title.to_owned();
             let _ = self.events_tx.send(WsServerEvent::SessionTitleChanged {
                 session_id: id.to_string(),
-                title: new_title,
+                title: title.to_owned(),
             });
         }
-
-        if state_changed {
-            let _ = self.events_tx.send(WsServerEvent::SessionStateChanged {
-                session_id: id.to_string(),
-                state,
-                exit_code: None,
-            });
-        }
-
-        if matches!(state, SessionState::WaitingApproval | SessionState::Done) {
-            let default_body = match state {
-                SessionState::WaitingApproval => "Agent is waiting for approval".to_string(),
-                SessionState::Done => "Agent finished current task".to_string(),
-                _ => String::new(),
-            };
-            let body = message.filter(|s| !s.trim().is_empty()).unwrap_or(default_body);
-            emit_session_notification(&self.events_tx, id, project_id, session_title, body, state);
-        }
-
+        semantic(
+            &mut m,
+            id,
+            &self.events_tx,
+            turn,
+            TurnSource::Hook,
+            Some(req),
+            req.message.as_deref(),
+        );
         Ok(())
     }
 
@@ -560,26 +552,8 @@ impl PtyManager {
                 .and_then(|_| writer.flush())
                 .map_err(|e| format!("PTY write failed: {e}"))?;
         }
-        let became_working = {
-            let mut m = session.meta.lock().expect("meta lock");
-            m.hook_pinned_until = None;
-            if matches!(
-                m.state,
-                SessionState::WaitingApproval | SessionState::Done | SessionState::Idle
-            ) {
-                m.state = SessionState::Working;
-                m.last_output_at = Instant::now();
-                true
-            } else {
-                false
-            }
-        };
-        if became_working {
-            let _ = self.events_tx.send(WsServerEvent::SessionStateChanged {
-                session_id: id.to_string(),
-                state: SessionState::Working,
-                exit_code: None,
-            });
+        if !data.is_empty() {
+            activity(&mut session.meta.lock().expect("meta lock"), true);
         }
         Ok(())
     }
@@ -656,24 +630,34 @@ impl PtyManager {
         Some(session.summary())
     }
 
-    pub fn kill_session(&self, id: Uuid) -> Result<bool, String> {
-        let removed = {
-            let mut map = self.sessions.lock().expect("sessions map lock");
-            map.remove(&id)
+    pub fn kill_session(&self, id: Uuid) -> Result<Option<SessionSummary>, String> {
+        let mut map = self.sessions.lock().expect("sessions map lock");
+        let Some(session) = map.get(&id).cloned() else {
+            return Ok(None);
         };
-        let Some(session) = removed else {
-            return Ok(false);
+        let project_id = {
+            let mut m = session.meta.lock().expect("meta lock");
+            if m.tracker.facts.process == ProcessState::Running {
+                session
+                    .killer
+                    .lock()
+                    .expect("killer lock")
+                    .kill()
+                    .map_err(|e| format!("PTY stop failed: {e}"))?;
+                session.killed_explicitly.store(true, Ordering::SeqCst);
+                m.state = SessionState::Stopped;
+                m.tracker.terminate(ProcessState::Stopped, None);
+                publish(&mut m, id, &self.events_tx);
+            }
+            m.project_id.clone()
         };
-        let project_id = session.meta.lock().expect("meta lock").project_id.clone();
-        session.killed_explicitly.store(true, Ordering::SeqCst);
-        if let Ok(mut killer) = session.killer.lock() {
-            let _ = killer.kill();
-        }
+        map.remove(&id);
+        drop(map);
         let _ = self.events_tx.send(WsServerEvent::SessionsChanged { project_id });
-        Ok(true)
+        Ok(Some(session.summary()))
     }
 
-    pub fn kill_project_sessions(&self, project_id: &str) {
+    pub fn kill_project_sessions(&self, project_id: &str) -> Vec<SessionSummary> {
         let ids: Vec<Uuid> = {
             let map = self.sessions.lock().expect("sessions map lock");
             map.iter()
@@ -681,9 +665,9 @@ impl PtyManager {
                 .map(|(id, _)| *id)
                 .collect()
         };
-        for id in ids {
-            let _ = self.kill_session(id);
-        }
+        ids.into_iter()
+            .filter_map(|id| self.kill_session(id).ok().flatten())
+            .collect()
     }
 
     /// Terminates all active PTY sessions on daemon shutdown.
@@ -701,13 +685,104 @@ impl PtyManager {
     }
 }
 
-fn apply_pinned_state(m: &mut SessionMeta, state: SessionState) -> bool {
-    let changed = m.state != state;
-    m.state = state;
+fn activity(m: &mut SessionMeta, input: bool) {
+    if m.tracker.facts.process != ProcessState::Running {
+        return;
+    }
+    m.tracker.activity(input, Utc::now().timestamp_millis());
     m.last_output_at = Instant::now();
-    m.hook_pinned_until = matches!(state, SessionState::WaitingApproval | SessionState::Done)
-        .then(|| Instant::now() + HOOK_PIN_DURATION);
-    changed
+    if m.tracker.facts.source == TurnSource::None {
+        m.state = SessionState::Working;
+    }
+}
+
+fn publish(m: &mut SessionMeta, id: Uuid, tx: &broadcast::Sender<WsServerEvent>) {
+    m.published_seq = m.tracker.facts.seq;
+    let _ = tx.send(WsServerEvent::SessionStateChanged {
+        session_id: id.to_string(),
+        state: m.state,
+        exit_code: m.exit_code,
+        facts: Some(m.tracker.facts.clone()),
+    });
+}
+
+fn turn_for(state: SessionState) -> Option<TurnState> {
+    Some(match state {
+        SessionState::Working => TurnState::Working,
+        SessionState::WaitingApproval => TurnState::Approval,
+        SessionState::Done => TurnState::Ended,
+        SessionState::Idle => TurnState::Idle,
+        _ => return None,
+    })
+}
+
+fn semantic(
+    m: &mut SessionMeta,
+    id: Uuid,
+    tx: &broadcast::Sender<WsServerEvent>,
+    turn: TurnState,
+    source: TurnSource,
+    hook: Option<&AgentHookRequest>,
+    message: Option<&str>,
+) {
+    if m.tracker.facts.process != ProcessState::Running {
+        return;
+    }
+    let primary = match m.preset_id.as_deref() {
+        Some("claude-code") => TurnSource::Hook,
+        Some("codex" | "agy") => TurnSource::Osc7501,
+        _ => TurnSource::None,
+    };
+    if source == primary {
+        m.primary_seen = true;
+    } else if m.primary_seen
+        && (matches!(turn, TurnState::Ended | TurnState::Working)
+            || (matches!(turn, TurnState::Idle | TurnState::Unknown)
+                && matches!(
+                    m.tracker.facts.turn,
+                    TurnState::Working
+                        | TurnState::Approval
+                        | TurnState::NeedsInput
+                        | TurnState::Blocked
+                )))
+    {
+        return;
+    }
+    let before = m.tracker.facts.seq;
+    let notify = m.tracker.observe(
+        turn,
+        source,
+        hook.and_then(|r| r.turn_id.as_deref()),
+        hook.and_then(|r| r.request_id.as_deref()),
+        hook.and_then(|r| r.result),
+        Utc::now().timestamp_millis(),
+    );
+    if before == m.tracker.facts.seq {
+        return;
+    }
+    m.state = legacy(turn);
+    publish(m, id, tx);
+    if notify {
+        let body = message
+            .filter(|v| !v.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                match turn {
+                    TurnState::Ended => {
+                        match m.tracker.facts.last_turn_outcome.as_ref().map(|o| o.result) {
+                            Some(TurnResult::Failed) => "Turn failed",
+                            Some(TurnResult::Interrupted) => "Turn interrupted",
+                            _ => "Turn finished",
+                        }
+                    }
+                    TurnState::Approval => "Waiting for approval",
+                    TurnState::NeedsInput => "Waiting for input",
+                    _ => "Agent blocked",
+                }
+                .into()
+            });
+        emit_session_notification(tx, id, m.project_id.clone(), m.title.clone(), body, m.state);
+    }
 }
 
 fn emit_session_notification(
@@ -733,68 +808,47 @@ fn dispatch_osc_event(
     osc_evt: OscEvent,
 ) {
     match osc_evt {
-        // Richer OSC signals have no faithful legacy SessionState equivalent.
-        OscEvent::Signal(_) => {}
-        OscEvent::State { state, message } => {
-            let (project_id, session_title, changed) = {
-                let mut m = session.meta.lock().expect("meta lock");
-                if m.state == SessionState::Exited {
-                    return;
-                }
-                let changed = apply_pinned_state(&mut m, state);
-                (m.project_id.clone(), m.title.clone(), changed)
+        OscEvent::Signal(signal) => {
+            let turn = match signal {
+                OscSignal::Blocked => TurnState::Blocked,
+                OscSignal::NeedsInput => TurnState::NeedsInput,
+                OscSignal::Clear => TurnState::Unknown,
             };
-            if changed {
-                let _ = events_tx.send(WsServerEvent::SessionStateChanged {
-                    session_id: session.id.to_string(),
-                    state,
-                    exit_code: None,
-                });
-            }
-            if matches!(state, SessionState::WaitingApproval | SessionState::Done) {
-                let body = message.unwrap_or_else(|| match state {
-                    SessionState::WaitingApproval => "Waiting for approval".into(),
-                    SessionState::Done => "Task finished".into(),
-                    _ => String::new(),
-                });
-                emit_session_notification(
-                    events_tx,
+            semantic(
+                &mut session.meta.lock().expect("meta lock"),
+                session.id,
+                events_tx,
+                turn,
+                TurnSource::Osc7501,
+                None,
+                None,
+            );
+        }
+        OscEvent::State { state, message } => {
+            if let Some(turn) = turn_for(state) {
+                semantic(
+                    &mut session.meta.lock().expect("meta lock"),
                     session.id,
-                    project_id,
-                    session_title,
-                    body,
-                    state,
+                    events_tx,
+                    turn,
+                    TurnSource::Osc7501,
+                    None,
+                    message.as_deref(),
                 );
             }
         }
-        OscEvent::Notify {
-            title,
-            body,
-            inferred_state,
-        } => {
-            let (project_id, session_title, effective_state, state_changed) = {
-                let mut m = session.meta.lock().expect("meta lock");
-                if m.state == SessionState::Exited {
-                    return;
-                }
-                let changed = inferred_state.is_some_and(|st| apply_pinned_state(&mut m, st));
-                (m.project_id.clone(), m.title.clone(), m.state, changed)
-            };
-            if state_changed {
-                let _ = events_tx.send(WsServerEvent::SessionStateChanged {
-                    session_id: session.id.to_string(),
-                    state: effective_state,
-                    exit_code: None,
-                });
+        OscEvent::Notify { title, body, .. } => {
+            let m = session.meta.lock().expect("meta lock");
+            if m.tracker.facts.process == ProcessState::Running {
+                emit_session_notification(
+                    events_tx,
+                    session.id,
+                    m.project_id.clone(),
+                    title.unwrap_or_else(|| m.title.clone()),
+                    body,
+                    m.state,
+                );
             }
-            emit_session_notification(
-                events_tx,
-                session.id,
-                project_id,
-                title.unwrap_or(session_title),
-                body,
-                effective_state,
-            );
         }
         OscEvent::Title {
             title: new_title,
@@ -805,7 +859,7 @@ fn dispatch_osc_event(
                 let allowed_source =
                     osc_title_allowed(m.kind, m.preset_id.as_deref(), explicit);
                 if !allowed_source
-                    || m.state == SessionState::Exited
+                    || m.tracker.facts.process != ProcessState::Running
                     || m.title_locked
                     || m.title == new_title
                 {
@@ -887,6 +941,116 @@ mod tests {
     use harbor_protocol::SessionKind;
 
     use super::{detect_alt_screen_transition, osc_title_allowed};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn redraw_watchdog_input_and_stale_hook_do_not_change_a_turn() {
+        use super::*;
+        let (tx, mut rx) = broadcast::channel(64);
+        let manager = PtyManager::new(tx, String::new());
+        let id = Uuid::new_v4();
+        let spawn = |command: &str, args: &[&str]| {
+            manager
+                .spawn_session(
+                    SpawnSessionTarget {
+                        forced_session_id: Some(id),
+                        node: NodeRef::Local,
+                        root_path: "/tmp".into(),
+                        is_node_runtime: false,
+                        title_locked: false,
+                        repos: vec![],
+                        commands: vec![],
+                        forwards: vec![],
+                    },
+                    serde_json::from_value(
+                        serde_json::json!({"project_id":"p", "command":command,"args":args, "preset_id": (command == "/bin/cat").then_some("claude-code")}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+        };
+        let first = spawn("/bin/cat", &[]).facts.unwrap();
+        let mut hook: AgentHookRequest = serde_json::from_value(serde_json::json!({"session_id":id.to_string(),"state":"working","generation":first.generation})).unwrap();
+        manager.apply_hook_state(id, &hook).unwrap();
+        hook.state = SessionState::WaitingApproval;
+        manager.apply_hook_state(id, &hook).unwrap();
+        let live = manager.sessions.lock().unwrap().get(&id).unwrap().clone();
+        dispatch_osc_event(
+            &live,
+            &manager.events_tx,
+            OscEvent::Signal(OscSignal::Clear),
+        );
+        dispatch_osc_event(
+            &live,
+            &manager.events_tx,
+            OscEvent::State {
+                state: SessionState::Idle,
+                message: None,
+            },
+        );
+        manager.write_input(id, b"\x1b[A\x1b\r").unwrap();
+        manager.bracketed_paste(id, "draft", false).unwrap();
+        tokio::time::sleep(IDLE_AFTER + Duration::from_secs(1)).await;
+        let snapshot = manager.list_sessions(None).remove(0);
+        assert_eq!(snapshot.state, SessionState::WaitingApproval);
+        let f = snapshot.facts.unwrap();
+        assert_eq!(f.turn, TurnState::Approval);
+        let activity = f.activity.unwrap();
+        assert!(activity.last_input_ms.is_some() && activity.last_output_ms.is_some());
+        hook.state = SessionState::Done;
+        manager.apply_hook_state(id, &hook).unwrap();
+        manager.apply_hook_state(id, &hook).unwrap();
+        let mut ends = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(
+                event,
+                WsServerEvent::SessionNotification {
+                    state: SessionState::Done,
+                    ..
+                }
+            ) {
+                ends += 1;
+            }
+        }
+        assert_eq!(ends, 1);
+        let stopped = manager.kill_session(id).unwrap().unwrap().facts.unwrap();
+        assert_eq!(stopped.process, ProcessState::Stopped);
+        assert!(stopped.last_turn_outcome.is_some());
+        let second = spawn("/bin/sh", &["-c", "read line; exit 7"])
+            .facts
+            .unwrap();
+        assert_ne!(first.generation, second.generation);
+        manager.apply_hook_state(id, &hook).unwrap();
+        assert_eq!(
+            manager.list_sessions(None)[0].facts.as_ref().unwrap().turn,
+            TurnState::Unknown
+        );
+        manager.write_input(id, b"exit\r").unwrap();
+        let exited = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let WsServerEvent::SessionStateChanged {
+                    state: SessionState::Exited,
+                    facts: Some(f),
+                    ..
+                } = rx.recv().await.unwrap()
+                {
+                    break f;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(exited.process, ProcessState::Exited);
+        assert_eq!(exited.exit_code, Some(7));
+        assert_eq!(exited.turn, TurnState::Unknown);
+        assert!(exited.last_turn_outcome.is_none());
+        hook.generation = Some(second.generation);
+        manager.apply_hook_state(id, &hook).unwrap();
+        assert_eq!(
+            manager.list_sessions(None)[0].facts.as_ref().unwrap(),
+            &exited
+        );
+    }
 
     #[test]
     fn detects_alt_screen_enter_and_leave() {
