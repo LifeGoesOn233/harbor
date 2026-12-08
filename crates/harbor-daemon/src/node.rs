@@ -538,12 +538,12 @@ async fn node_create_session(
 async fn node_delete_session(
     State(state): State<NodeRuntime>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+) -> Result<Json<SessionSummary>, (StatusCode, Json<ApiError>)> {
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| node_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     match state.pty.kill_session(uuid) {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err(node_err(
+        Ok(Some(summary)) => Ok(Json(summary)),
+        Ok(None) => Err(node_err(
             StatusCode::NOT_FOUND,
             "not_found",
             format!("Session '{id}' not found"),
@@ -574,7 +574,7 @@ async fn node_agent_hook(
         .map_err(|_| node_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     state
         .pty
-        .apply_hook_state(uuid, req.state, req.message, req.title)
+        .apply_hook_state(uuid, &req)
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|msg| node_err(StatusCode::NOT_FOUND, "not_found", msg))
 }
@@ -616,6 +616,7 @@ pub struct RemoteNodeClient {
     connected: Arc<AtomicBool>,
     last_error: Arc<StdMutex<Option<String>>>,
     control_task: Mutex<Option<JoinHandle<()>>>,
+    snapshots: Arc<StdMutex<HashMap<String, SessionSummary>>>,
 }
 
 impl RemoteNodeClient {
@@ -630,6 +631,8 @@ impl RemoteNodeClient {
         let ws_url = http_to_ws_url(&endpoint, "/node/ws");
         let connected = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(StdMutex::new(None::<String>));
+        let snapshots = Arc::new(StdMutex::new(HashMap::<String, SessionSummary>::new()));
+        let snapshots_task = snapshots.clone();
         let connected_task = Arc::clone(&connected);
         let last_error_task = Arc::clone(&last_error);
 
@@ -677,6 +680,11 @@ impl RemoteNodeClient {
                             match incoming {
                                 Some(Ok(TungsteniteMsg::Text(txt))) => {
                                     if let Ok(evt) = serde_json::from_str::<WsServerEvent>(&txt) {
+                                        if let WsServerEvent::SessionStateChanged { session_id, state, exit_code, facts } = &evt
+                                            && let Some(s) = snapshots_task.lock().expect("node snapshots").get_mut(session_id) {
+                                            if let (Some(old), Some(new)) = (&s.facts, facts) && old.generation == new.generation && old.seq > new.seq { continue; }
+                                            s.state = *state; s.exit_code = *exit_code; s.facts = facts.clone();
+                                        }
                                         match evt {
                                             WsServerEvent::SessionsChanged { .. }
                                             | WsServerEvent::SessionStateChanged { .. }
@@ -718,6 +726,7 @@ impl RemoteNodeClient {
             out_tx,
             connected,
             last_error,
+            snapshots,
             control_task: Mutex::new(Some(task)),
         }
     }
@@ -1139,6 +1148,13 @@ impl RemoteNodeClient {
                 endpoint: self.endpoint.clone(),
             };
         }
+        let mut cache = self.snapshots.lock().expect("node snapshots");
+        for s in &mut sessions {
+            if let Some(prev) = cache.get(&s.id) && let (Some(a), Some(b)) = (&prev.facts, &s.facts) && a.generation == b.generation && a.seq > b.seq {
+                s.state = prev.state; s.exit_code = prev.exit_code; s.facts = prev.facts.clone();
+            }
+        }
+        *cache = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
         Ok(sessions)
     }
 
@@ -1163,10 +1179,11 @@ impl RemoteNodeClient {
         summary.node = NodeRef::RemoteDaemon {
             endpoint: self.endpoint.clone(),
         };
+        self.snapshots.lock().expect("node snapshots").insert(summary.id.clone(), summary.clone());
         Ok(summary)
     }
 
-    pub async fn kill_session(&self, id: Uuid) -> Result<bool, String> {
+    pub async fn kill_session(&self, id: Uuid) -> Result<(bool, Option<SessionSummary>), String> {
         let res = self
             .http
             .delete(format!("{}/node/sessions/{id}", self.endpoint))
@@ -1174,12 +1191,15 @@ impl RemoteNodeClient {
             .await
             .map_err(|e| format!("Node delete session failed: {e}"))?;
         if res.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
+            return Ok((false, None));
         }
         if !res.status().is_success() {
             return Err(Self::decode_api_error(res).await);
         }
-        Ok(true)
+        self.snapshots.lock().expect("node snapshots").remove(&id.to_string());
+        if res.status() == StatusCode::NO_CONTENT { return Ok((true, None)); } // legacy node
+        let summary = res.json().await.map_err(|e| format!("Invalid stopped session: {e}"))?;
+        Ok((true, Some(summary)))
     }
 
     pub async fn paste_session(&self, id: Uuid, req: &PasteSessionRequest) -> Result<(), String> {
@@ -1326,6 +1346,9 @@ impl NodeManager {
                     }
                 }
                 all.extend(sessions);
+            } else {
+                // Losing observability is not a process exit. NodesChanged carries connectivity.
+                all.extend(client.snapshots.lock().expect("node snapshots").values().cloned());
             }
         }
         all
