@@ -1,9 +1,8 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, shell } from "electron";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, shell } from "electron";
+import { ensureDaemonRunning } from "./daemonBootstrap.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -12,60 +11,20 @@ const DAEMON_HOST = process.env.HARBOR_HOST || "127.0.0.1";
 const DAEMON_PORT = Number(process.env.HARBOR_PORT || 4747);
 const DEV_URL = process.env.HARBOR_DEV_URL;
 
-function probePort(host, port, timeoutMs = 150) {
-  return new Promise((resolve) => {
-    const socket = net.createConnection({ host, port });
-    const done = (ok) => {
-      socket.removeAllListeners();
-      socket.destroy();
-      resolve(ok);
-    };
-    socket.setTimeout(timeoutMs);
-    socket.once("connect", () => done(true));
-    socket.once("timeout", () => done(false));
-    socket.once("error", () => done(false));
+let lastDaemonStatus = null;
+
+async function refreshDaemonBootstrap() {
+  lastDaemonStatus = await ensureDaemonRunning({
+    host: DAEMON_HOST,
+    port: DAEMON_PORT,
+    devUrl: DEV_URL,
+    repoRoot,
+    resourcesPath: process.resourcesPath || "",
   });
-}
-
-function findDaemonBinary() {
-  const exeSuffix = process.platform === "win32" ? ".exe" : "";
-  const binName = `harbor-daemon${exeSuffix}`;
-  const candidates = [
-    path.join(repoRoot, "target", "release", binName),
-    path.join(repoRoot, "target", "debug", binName),
-    path.join(process.resourcesPath || "", binName),
-  ];
-  for (const candidate of candidates) {
-    if (candidate && fs.existsSync(candidate)) {
-      return candidate;
-    }
+  if (!lastDaemonStatus.ok) {
+    console.warn(`[harbor-desktop] ${lastDaemonStatus.message}`);
   }
-  return binName;
-}
-
-async function ensureDaemonRunning() {
-  if (await probePort(DAEMON_HOST, DAEMON_PORT)) {
-    return;
-  }
-
-  const bin = findDaemonBinary();
-  try {
-    const child = spawn(bin, [], {
-      detached: true,
-      stdio: "ignore",
-      env: process.env,
-    });
-    child.unref();
-  } catch {
-    return;
-  }
-
-  for (let i = 0; i < 20; i++) {
-    await new Promise((r) => setTimeout(r, 50));
-    if (await probePort(DAEMON_HOST, DAEMON_PORT)) {
-      return;
-    }
-  }
+  return lastDaemonStatus;
 }
 
 function configureMenu() {
@@ -83,6 +42,14 @@ function configureMenu() {
 }
 
 let mainWindow = null;
+
+function isMainFrameEvent(event) {
+  return Boolean(
+    mainWindow &&
+      event?.senderFrame &&
+      event.senderFrame === mainWindow.webContents.mainFrame,
+  );
+}
 
 function createWindow() {
   const icon256 = path.resolve(__dirname, "../icons/icon.png");
@@ -115,6 +82,25 @@ function createWindow() {
     win.webContents.send("harbor:win-maximized", false);
   });
 
+  const prodHtmlPath = path.resolve(__dirname, "../../web/dist/index.html");
+  const allowedEntryUrl = DEV_URL ? new URL(DEV_URL) : pathToFileURL(prodHtmlPath);
+
+  win.webContents.on("will-navigate", (event, url) => {
+    try {
+      const target = new URL(url);
+      const isAllowed = DEV_URL
+        ? target.origin === allowedEntryUrl.origin
+        : target.protocol === "file:" && target.pathname === allowedEntryUrl.pathname;
+      if (isAllowed) return;
+      event.preventDefault();
+      if (target.protocol === "http:" || target.protocol === "https:") {
+        void shell.openExternal(url);
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("http://") || url.startsWith("https://")) {
       void shell.openExternal(url);
@@ -136,7 +122,7 @@ function createWindow() {
   if (DEV_URL) {
     void win.loadURL(DEV_URL);
   } else {
-    void win.loadFile(path.resolve(__dirname, "../../web/dist/index.html"));
+    void win.loadFile(prodHtmlPath);
   }
 
   win.on("closed", () => {
@@ -152,6 +138,13 @@ app.setName("Harbor");
 if (process.platform === "linux" && typeof app.setDesktopName === "function") {
   app.setDesktopName("harbor.desktop");
 }
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "harbor-renderer",
+    privileges: { standard: true, supportFetchAPI: false, corsEnabled: false },
+  },
+]);
 
 const userDataDir = process.env.HARBOR_USER_DATA_DIR?.trim();
 if (userDataDir) {
@@ -173,8 +166,55 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    const rendererAssets = new Map([
+      [
+        "/index.html",
+        [
+          path.resolve(__dirname, "../../web/dist/sequence-renderer/index.html"),
+          "text/html; charset=utf-8",
+        ],
+      ],
+      [
+        "/mermaid.tiny.js",
+        [
+          path.resolve(__dirname, "../../web/dist/sequence-renderer/mermaid.tiny.js"),
+          "application/javascript; charset=utf-8",
+        ],
+      ],
+      [
+        "/bootstrap.js",
+        [
+          path.resolve(__dirname, "../../web/dist/sequence-renderer/bootstrap.js"),
+          "application/javascript; charset=utf-8",
+        ],
+      ],
+    ]);
+
+    protocol.handle("harbor-renderer", (request) => {
+      try {
+        const url = new URL(request.url);
+        if (url.hostname !== "sequence") {
+          return new Response("Not found", { status: 404 });
+        }
+        const entry = rendererAssets.get(url.pathname);
+        if (!entry) {
+          return new Response("Not found", { status: 404 });
+        }
+        const [filePath, contentType] = entry;
+        return new Response(fs.readFileSync(filePath), {
+          status: 200,
+          headers: {
+            "Content-Type": contentType,
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      } catch {
+        return new Response("Not found", { status: 404 });
+      }
+    });
+
     ipcMain.on("harbor:notify", (event, payload) => {
-      if (!mainWindow || event.senderFrame !== mainWindow.webContents.mainFrame) return;
+      if (!isMainFrameEvent(event)) return;
       if (!payload || !Notification.isSupported()) return;
       const notification = new Notification({
         title: String(payload.title || "Harbor"),
@@ -196,23 +236,29 @@ if (!gotLock) {
       notification.show();
     });
 
-    ipcMain.on("harbor:win-minimize", () => {
+    ipcMain.on("harbor:win-minimize", (event) => {
+      if (!isMainFrameEvent(event)) return;
       mainWindow?.minimize();
     });
-    ipcMain.on("harbor:win-toggle-maximize", () => {
-      if (!mainWindow) return;
+    ipcMain.on("harbor:win-toggle-maximize", (event) => {
+      if (!isMainFrameEvent(event)) return;
       if (mainWindow.isMaximized()) {
         mainWindow.unmaximize();
       } else {
         mainWindow.maximize();
       }
     });
-    ipcMain.on("harbor:win-close", () => {
+    ipcMain.on("harbor:win-close", (event) => {
+      if (!isMainFrameEvent(event)) return;
       mainWindow?.close();
     });
-    ipcMain.handle("harbor:win-is-maximized", () => Boolean(mainWindow?.isMaximized()));
+    ipcMain.handle("harbor:win-is-maximized", (event) => {
+      if (!isMainFrameEvent(event)) return false;
+      return Boolean(mainWindow?.isMaximized());
+    });
 
-    ipcMain.handle("harbor:pick-directory", async (_event, defaultPath) => {
+    ipcMain.handle("harbor:pick-directory", async (event, defaultPath) => {
+      if (!isMainFrameEvent(event)) return null;
       const candidate =
         typeof defaultPath === "string" && defaultPath.trim().length > 0 ? defaultPath.trim() : "";
       const startPath = candidate && fs.existsSync(candidate) ? candidate : undefined;
@@ -223,7 +269,8 @@ if (!gotLock) {
       return res.canceled ? null : (res.filePaths[0] ?? null);
     });
 
-    ipcMain.handle("harbor:show-item-in-folder", (_event, targetPath) => {
+    ipcMain.handle("harbor:show-item-in-folder", (event, targetPath) => {
+      if (!isMainFrameEvent(event)) return "Unauthorized IPC sender";
       if (typeof targetPath !== "string" || !path.isAbsolute(targetPath) || !fs.existsSync(targetPath)) {
         return "File does not exist";
       }
@@ -231,7 +278,8 @@ if (!gotLock) {
       return null;
     });
 
-    ipcMain.handle("harbor:open-path", async (_event, targetPath) => {
+    ipcMain.handle("harbor:open-path", async (event, targetPath) => {
+      if (!isMainFrameEvent(event)) return "Unauthorized IPC sender";
       const candidate =
         typeof targetPath === "string" && path.isAbsolute(targetPath) ? targetPath : "";
       if (!candidate || !fs.existsSync(candidate)) {
@@ -241,8 +289,18 @@ if (!gotLock) {
       return err || null;
     });
 
+    ipcMain.handle("harbor:get-daemon-status", (event) => {
+      if (!isMainFrameEvent(event)) return null;
+      return lastDaemonStatus;
+    });
+
+    ipcMain.handle("harbor:retry-daemon", async (event) => {
+      if (!isMainFrameEvent(event)) return null;
+      return refreshDaemonBootstrap();
+    });
+
     configureMenu();
-    await ensureDaemonRunning();
+    await refreshDaemonBootstrap();
     createWindow();
 
     app.on("activate", () => {

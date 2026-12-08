@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use harbor_protocol::{
     AgentHookRequest, AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry,
@@ -18,12 +20,8 @@ use harbor_protocol::{
 };
 use ts_rs::{Config, TS};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let out_dir = manifest_dir.join("../..").join("apps/web/src/generated");
-
-    fs::create_dir_all(&out_dir)?;
-    let cfg = Config::default().with_out_dir(&out_dir);
+fn export_all_types(staging_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = Config::default().with_out_dir(staging_dir);
 
     HealthResponse::export_all(&cfg)?;
     NodeRef::export_all(&cfg)?;
@@ -85,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     WsServerEvent::export_all(&cfg)?;
     WsClientEvent::export_all(&cfg)?;
 
-    let mut exports: Vec<String> = fs::read_dir(&out_dir)?
+    let mut exports: Vec<String> = fs::read_dir(staging_dir)?
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
@@ -104,12 +102,316 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for stem in &exports {
         barrel.push_str(&format!("export type {{ {stem} }} from \"./{stem}\";\n"));
     }
-    fs::write(out_dir.join("index.ts"), barrel)?;
+    fs::write(staging_dir.join("index.ts"), barrel)?;
+    Ok(())
+}
+
+/// Reads and validates that `staging_dir` has a consistent, non-empty `index.ts`
+/// whose `export type { <Stem> } from "./<Stem>";` entries match every `.ts` file in `staging_dir`.
+fn validate_staging_dir(staging_dir: &Path) -> io::Result<BTreeMap<String, Vec<u8>>> {
+    let mut staged_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for entry in fs::read_dir(staging_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.ends_with(".ts") {
+            let bytes = fs::read(entry.path())?;
+            if bytes.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("staged binding file `{name}` is empty"),
+                ));
+            }
+            staged_files.insert(name, bytes);
+        }
+    }
+
+    let index_bytes = staged_files.get("index.ts").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "staged directory is missing index.ts")
+    })?;
+    let index_str = std::str::from_utf8(index_bytes).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "staged index.ts is not valid UTF-8")
+    })?;
+
+    let mut index_stems = BTreeSet::new();
+    for line in index_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("export type { ")
+            && let Some((stem, after)) = rest.split_once(" } from \"./")
+            && after == format!("{stem}\";")
+            && !stem.is_empty()
+        {
+            index_stems.insert(stem.to_string());
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected export line in staged index.ts: {trimmed}"),
+        ));
+    }
+
+    let file_stems: BTreeSet<String> = staged_files
+        .keys()
+        .filter(|name| name.as_str() != "index.ts")
+        .map(|name| name.trim_end_matches(".ts").to_string())
+        .collect();
+
+    if file_stems.is_empty() || index_stems != file_stems {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "staged index.ts entries ({}) do not match staged .ts files ({})",
+                index_stems.len(),
+                file_stems.len()
+            ),
+        ));
+    }
+
+    Ok(staged_files)
+}
+
+fn dir_matches_staged(out_dir: &Path, staged: &BTreeMap<String, Vec<u8>>) -> io::Result<bool> {
+    if !out_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut existing_names = BTreeSet::new();
+    for entry in fs::read_dir(out_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            return Ok(false);
+        };
+        if !name.ends_with(".ts") {
+            return Ok(false);
+        }
+        let Some(expected) = staged.get(&name) else {
+            return Ok(false);
+        };
+        if fs::read(entry.path())? != *expected {
+            return Ok(false);
+        }
+        existing_names.insert(name);
+    }
+    Ok(existing_names.len() == staged.len())
+}
+
+fn replace_dir_with_rollback<F>(
+    staging_dir: &Path,
+    out_dir: &Path,
+    backup_dir: &Path,
+    mut rename_fn: F,
+) -> io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    if !out_dir.exists() {
+        if let Some(parent) = out_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        return rename_fn(staging_dir, out_dir);
+    }
+
+    if backup_dir.exists() {
+        fs::remove_dir_all(backup_dir)?;
+    }
+
+    rename_fn(out_dir, backup_dir)?;
+    if let Err(err) = rename_fn(staging_dir, out_dir) {
+        if let Err(rollback_err) = rename_fn(backup_dir, out_dir) {
+            return Err(io::Error::other(format!(
+                "directory swap failed ({err}) and rollback failed ({rollback_err})"
+            )));
+        }
+        return Err(err);
+    }
+
+    fs::remove_dir_all(backup_dir)?;
+    Ok(())
+}
+
+/// Validates staged `.ts` files and atomically swaps `staging_dir` into `out_dir` with rollback on
+/// rename failure. Returns the count of exported definition files (excluding `index.ts`).
+fn sync_generated_dir(staging_dir: &Path, out_dir: &Path) -> io::Result<usize> {
+    let staged_files = validate_staging_dir(staging_dir)?;
+    let count = staged_files.len().saturating_sub(1);
+
+    if dir_matches_staged(out_dir, &staged_files)? {
+        fs::remove_dir_all(staging_dir)?;
+        return Ok(count);
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let backup_dir = out_dir.with_file_name(format!(
+        ".generated.bak.{}.{}",
+        std::process::id(),
+        nanos
+    ));
+    let _backup_guard = TempDirGuard(backup_dir.clone());
+    replace_dir_with_rollback(staging_dir, out_dir, &backup_dir, |from, to| {
+        fs::rename(from, to)
+    })?;
+
+    Ok(count)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let out_dir = manifest_dir.join("../..").join("apps/web/src/generated");
+    let staging_dir = out_dir.with_file_name(format!(".generated.tmp.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging_dir);
+    fs::create_dir_all(&staging_dir)?;
+    let _guard = TempDirGuard(staging_dir.clone());
+
+    export_all_types(&staging_dir)?;
+    let exported_count = sync_generated_dir(&staging_dir, &out_dir)?;
 
     println!(
         "Exported {} TypeScript protocol definitions to {}",
-        exports.len(),
+        exported_count,
         out_dir.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{replace_dir_with_rollback, sync_generated_dir};
+    use std::fs;
+    use std::io;
+    use std::path::PathBuf;
+
+    fn unique_temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "harbor-export-ts-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sync_generated_dir_prunes_stale_files_and_updates_changed_files() {
+        let root = unique_temp_root("prune");
+        let staging = root.join("staging");
+        let out = root.join("generated");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        fs::write(out.join("StaleType.ts"), "export type StaleType = string;\n").unwrap();
+        fs::write(out.join("KeepSame.ts"), "export type KeepSame = number;\n").unwrap();
+        fs::write(out.join("UpdateMe.ts"), "export type UpdateMe = string;\n").unwrap();
+
+        fs::write(staging.join("KeepSame.ts"), "export type KeepSame = number;\n").unwrap();
+        fs::write(staging.join("UpdateMe.ts"), "export type UpdateMe = boolean;\n").unwrap();
+        fs::write(staging.join("NewType.ts"), "export type NewType = null;\n").unwrap();
+        fs::write(
+            staging.join("index.ts"),
+            "// Auto-generated\n\n\
+export type { KeepSame } from \"./KeepSame\";\n\
+export type { NewType } from \"./NewType\";\n\
+export type { UpdateMe } from \"./UpdateMe\";\n",
+        )
+        .unwrap();
+
+        let count = sync_generated_dir(&staging, &out).unwrap();
+        assert_eq!(count, 3);
+        assert!(!staging.exists(), "staging directory should be removed after sync");
+        assert!(!out.join("StaleType.ts").exists(), "stale .ts file should be pruned");
+        assert_eq!(
+            fs::read_to_string(out.join("UpdateMe.ts")).unwrap(),
+            "export type UpdateMe = boolean;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(out.join("NewType.ts")).unwrap(),
+            "export type NewType = null;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(out.join("KeepSame.ts")).unwrap(),
+            "export type KeepSame = number;\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_dir_with_rollback_restores_previous_dir_if_swap_fails() {
+        let root = unique_temp_root("rollback");
+        let staging = root.join("staging");
+        let out = root.join("generated");
+        let backup = root.join("backup");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        fs::write(out.join("OldType.ts"), "export type OldType = string;\n").unwrap();
+        fs::write(out.join("index.ts"), "export type { OldType } from \"./OldType\";\n").unwrap();
+        fs::write(staging.join("RenamedType.ts"), "export type RenamedType = string;\n").unwrap();
+        fs::write(staging.join("index.ts"), "export type { RenamedType } from \"./RenamedType\";\n").unwrap();
+
+        let err = replace_dir_with_rollback(&staging, &out, &backup, |from, to| {
+            if from == staging && to == out {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "simulated rename failure"))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!backup.exists(), "backup directory should be rolled back");
+        assert!(out.join("OldType.ts").exists(), "previous type file must stay intact");
+        assert_eq!(
+            fs::read_to_string(out.join("index.ts")).unwrap(),
+            "export type { OldType } from \"./OldType\";\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_generated_dir_rejects_incomplete_staging_without_touching_out_dir() {
+        let root = unique_temp_root("invalid-staging");
+        let staging = root.join("staging");
+        let out = root.join("generated");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        fs::write(out.join("Existing.ts"), "export type Existing = string;\n").unwrap();
+        fs::write(out.join("index.ts"), "export type { Existing } from \"./Existing\";\n").unwrap();
+        fs::write(staging.join("index.ts"), "export type { Missing } from \"./Missing\";\n").unwrap();
+
+        let err = sync_generated_dir(&staging, &out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(out.join("Existing.ts").exists(), "existing bindings must stay untouched");
+        assert_eq!(
+            fs::read_to_string(out.join("index.ts")).unwrap(),
+            "export type { Existing } from \"./Existing\";\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

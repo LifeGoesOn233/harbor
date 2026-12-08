@@ -48,10 +48,24 @@ export interface DesktopNotificationPayload extends Required<NotificationTarget>
   body: string;
 }
 
+export const SUPPORTED_PROTOCOL_VERSION = 3;
+
+export interface DesktopDaemonStatus {
+  ok: boolean;
+  kind?: string;
+  portOccupied?: boolean;
+  message?: string;
+  health?: HealthResponse;
+}
+
 interface HarborDesktopBridge {
   runtime?: string;
   platform?: string;
   daemonUrl?: string;
+  daemon?: {
+    getStatus?: () => Promise<DesktopDaemonStatus | null>;
+    retry?: () => Promise<DesktopDaemonStatus | null>;
+  };
   notify?: (payload: DesktopNotificationPayload) => void;
   onNotificationClick?: (
     cb: (payload: NotificationTarget) => void,
@@ -203,6 +217,51 @@ export function getDesktopDaemonUrl(): string | undefined {
   return getDesktopBridge()?.daemonUrl;
 }
 
+export async function getDesktopDaemonStatus(): Promise<DesktopDaemonStatus | null> {
+  try {
+    return (await getDesktopBridge()?.daemon?.getStatus?.()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function retryDesktopDaemon(): Promise<DesktopDaemonStatus | null> {
+  try {
+    return (await getDesktopBridge()?.daemon?.retry?.()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateHubHealth(
+  health: Partial<HealthResponse> | null | undefined,
+  endpointLabel?: string,
+): { ok: true; health: HealthResponse } | { ok: false; message: string } {
+  const target = endpointLabel || "active Hub";
+  if (!health || typeof health !== "object") {
+    return { ok: false, message: `Invalid /api/health payload from ${target}` };
+  }
+  if (health.status !== "ok") {
+    return {
+      ok: false,
+      message: `Daemon at ${target} reported status "${String(health.status ?? "unknown")}"`,
+    };
+  }
+  if (health.mode !== "hub") {
+    return {
+      ok: false,
+      message: `Endpoint ${target} is running in "${String(health.mode ?? "unknown")}" mode; Workbench requires a Harbor Hub ("hub")`,
+    };
+  }
+  if (health.protocol_version !== SUPPORTED_PROTOCOL_VERSION) {
+    return {
+      ok: false,
+      message: `Incompatible protocol v${String(health.protocol_version ?? "?")} at ${target}; Web UI supports protocol v${SUPPORTED_PROTOCOL_VERSION}`,
+    };
+  }
+  return { ok: true, health: health as HealthResponse };
+}
+
 function resolveDefaultDaemonBase(): string {
   const envUrl = import.meta.env.VITE_HARBOR_DAEMON_URL as string | undefined;
   if (envUrl && envUrl.trim().length > 0) {
@@ -346,7 +405,9 @@ function activateProfile(target: DaemonProfile): DaemonProfile {
       // ignore
     }
   }
-  harborWs.reconnect(switchingHub);
+  if (switchingHub) {
+    harborWs.disconnect(true);
+  }
   return target;
 }
 
@@ -373,7 +434,12 @@ export async function probeDaemonHealth(rawUrl: string, timeoutMs = 2500): Promi
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
-    return (await res.json()) as HealthResponse;
+    const payload = (await res.json()) as Partial<HealthResponse>;
+    const checked = validateHubHealth(payload, base || window.location.origin);
+    if (!checked.ok) {
+      throw new Error(checked.message);
+    }
+    return checked.health;
   } finally {
     window.clearTimeout(timer);
   }
@@ -522,7 +588,7 @@ class HarborWsManager {
     };
   }
 
-  reconnect(switchingHub = false) {
+  disconnect(switchingHub = false) {
     if (switchingHub) {
       // Only a reconnect to the same hub may replay terminal subscriptions.
       this.ptyListeners.clear();
@@ -541,8 +607,14 @@ class HarborWsManager {
       prev.onclose = null;
       prev.close();
     }
-    this.connected = false;
-    for (const cb of this.statusListeners) cb(false);
+    if (this.connected) {
+      this.connected = false;
+      for (const cb of this.statusListeners) cb(false);
+    }
+  }
+
+  reconnect(switchingHub = false) {
+    this.disconnect(switchingHub);
     this.ensureConnected();
   }
 
@@ -553,13 +625,11 @@ class HarborWsManager {
   }
 
   onControl(cb: ControlListener): () => void {
-    this.ensureConnected();
     this.controlListeners.add(cb);
     return () => this.controlListeners.delete(cb);
   }
 
   onStatus(cb: StatusListener): () => void {
-    this.ensureConnected();
     this.statusListeners.add(cb);
     cb(this.connected);
     return () => this.statusListeners.delete(cb);
@@ -631,7 +701,10 @@ export const harborApi = {
     return getActiveDaemonBase();
   },
 
-  health: () => requestJson<HealthResponse>("/api/health"),
+  health: (timeoutMs = 2500) =>
+    requestJson<HealthResponse>("/api/health", {
+      signal: AbortSignal.timeout(timeoutMs),
+    }),
 
   runtimeStatus: () => requestJson<RuntimeStatusResponse>("/api/runtime/status"),
 

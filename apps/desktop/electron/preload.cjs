@@ -7,6 +7,10 @@ contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
   runtime: "electron",
   platform: process.platform,
   daemonUrl: `http://${host}:${port}`,
+  daemon: {
+    getStatus: () => ipcRenderer.invoke("harbor:get-daemon-status"),
+    retry: () => ipcRenderer.invoke("harbor:retry-daemon"),
+  },
   notify: (payload) => {
     ipcRenderer.send("harbor:notify", payload);
   },

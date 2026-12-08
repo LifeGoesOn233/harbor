@@ -1,22 +1,6 @@
-import mermaidBundle from "@mermaid-js/tiny/dist/mermaid.tiny.js?raw";
-
-// Only trusted code enters srcdoc. Project text travels separately over a private port.
-// The renderer gets neither Harbor's origin nor network access. Its SVG is displayed
-// in image mode (never inserted as markup, navigated to, or bound to event handlers).
-const bootstrap = `
-mermaid.initialize({startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true,
-  theme: 'neutral', sequence: {useMaxWidth: false}});
-window.addEventListener('message', async ({data, ports}) => {
-  const port = ports[0];
-  for (const [index, source] of data.entries()) {
-    try {
-      const {svg} = await mermaid.render('sequence' + index, source);
-      if (svg.length < 2000000) port.postMessage({index, svg});
-    } catch { /* A failed block stays as code; continue with its siblings. */ }
-  }
-  port.postMessage('done');
-}, {once: true});`;
-
+// The renderer loads from a sandboxed standalone document (`sandbox="allow-scripts"`)
+// with an opaque origin and strict CSP blocking network access. Only the parsed SVG is
+// displayed in image mode (never inserted as DOM markup or bound to event handlers).
 export function renderSequences(root: HTMLElement, markers: string[], signal: AbortSignal, restoreTop: number) {
   const blocks = markers.flatMap(marker => {
     const pre = root.querySelector<HTMLPreElement>(`pre[data-sequence="${marker}"]`);
@@ -29,8 +13,14 @@ export function renderSequences(root: HTMLElement, markers: string[], signal: Ab
   frame.setAttribute("aria-hidden", "true");
   frame.tabIndex = -1;
   frame.style.cssText = "position:fixed;top:0;left:-10000px;visibility:hidden;pointer-events:none";
-  const nonce = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("");
-  frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><body><script nonce="${nonce}">${mermaidBundle.replace(/<\/script/gi, "<\\/script")}\n${bootstrap}</script>`;
+  const isElectronFile =
+    typeof window !== "undefined" &&
+    window.location.protocol === "file:" &&
+    (window as Window & { __HARBOR_DESKTOP__?: { runtime?: string } }).__HARBOR_DESKTOP__
+      ?.runtime === "electron";
+  frame.src = isElectronFile
+    ? "harbor-renderer://sequence/index.html"
+    : new URL("./sequence-renderer/index.html", window.location.href).href;
   const { port1, port2 } = new MessageChannel();
   const timeout = window.setTimeout(stop, 15_000);
   function stop() {

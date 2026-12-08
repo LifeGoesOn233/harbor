@@ -33,3 +33,7 @@ artifacts/
 
 # Dev-remote local secrets & host binary paths
 docker/dev-remote/.env
+
+# Local agent directories
+.agents/
+.claude/

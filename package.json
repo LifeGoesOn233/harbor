@@ -10,6 +10,9 @@
     "start:desktop": "pnpm --filter @harbor/desktop start",
     "build:web": "pnpm --filter @harbor/web build",
     "check:web": "pnpm --filter @harbor/web typecheck",
+    "check:e2e": "pnpm --filter @harbor/web exec tsc -p ../../tsconfig.e2e.json",
+    "test:unit": "pnpm --filter @harbor/web test:unit",
+    "test:desktop": "node --test apps/desktop/electron/daemonBootstrap.test.mjs",
     "check:rust": "cargo check",
     "test:rust": "cargo test",
     "test:e2e": "playwright test --project=web",
@@ -22,6 +25,7 @@
     "capture:ui": "playwright test --project=capture"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1"
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^26.6.11"
   }
 }

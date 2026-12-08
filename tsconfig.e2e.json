@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "strict": true,
+    "noFallthroughCasesInSwitch": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "/src/*": ["./apps/web/src/*"]
+    }
+  },
+  "include": [
+    "playwright.config.ts",
+    "apps/web/src/vite-env.d.ts",
+    "apps/web/vite.config.ts",
+    "apps/web/vitePlugins.ts",
+    "apps/web/vitePlugins.test.ts",
+    "apps/web/vitest.config.ts",
+    "tests/e2e/**/*.ts"
+  ]
+}

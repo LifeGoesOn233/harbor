@@ -14,6 +14,7 @@ interface DaemonSwitcherPopoverProps {
   open: boolean;
   activeProfile: DaemonProfile;
   health: HealthResponse | null;
+  errorMessage?: string | null;
   wsConnected: boolean;
   onSelectProfile: (profile: DaemonProfile) => void;
   onReconnect: () => void;
@@ -24,6 +25,7 @@ export function DaemonSwitcherPopover({
   open,
   activeProfile,
   health,
+  errorMessage,
   wsConnected,
   onSelectProfile,
   onReconnect,
@@ -168,6 +170,9 @@ export function DaemonSwitcherPopover({
           )}
         </div>
         <div className="daemon-summary-url">{displayUrl}</div>
+        {errorMessage && !health && (
+          <div className="status-popover-hint err">{errorMessage}</div>
+        )}
       </div>
 
       <div className="status-popover-section">

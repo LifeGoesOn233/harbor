@@ -31,7 +31,7 @@ for (const mode of ["browser", "owned desktop", "custom desktop profile", "deskt
         return "";
       });
       await page.addInitScript(({ endpoint, custom }) => {
-        const record = (window as Window & { recordShellCall(method: string, file: string): Promise<string> }).recordShellCall;
+        const record = (window as unknown as Window & { recordShellCall(method: string, file: string): Promise<string> }).recordShellCall;
         Object.assign(window, { __HARBOR_DESKTOP__: {
           runtime: "electron", platform: "linux", daemonUrl: endpoint,
           shell: {

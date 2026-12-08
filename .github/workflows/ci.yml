@@ -29,14 +29,20 @@ jobs:
       - name: Verify ts-rs generated bindings are up to date
         run: |
           cargo run -p harbor-protocol --bin export-ts
-          git diff --exit-code apps/web/src/generated
+          if [ -n "$(git status --porcelain -- apps/web/src/generated)" ]; then
+            git status --short -- apps/web/src/generated
+            git diff -- apps/web/src/generated
+            exit 1
+          fi
 
-      - name: Typecheck, build @harbor/web, and check Electron shell
+      - name: Typecheck, test, build @harbor/web, and check Electron shell
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter @harbor/web typecheck
+          pnpm test:unit
+          pnpm test:desktop
+          pnpm check:e2e
           pnpm --filter @harbor/web build
-          node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs
+          node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs apps/desktop/electron/daemonBootstrap.mjs
 
       - name: Build daemon & CLI binaries and run Web E2E suite
         run: |

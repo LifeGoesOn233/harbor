@@ -25,9 +25,11 @@ check:
     cargo test
     cargo clippy --workspace --all-targets -- -D warnings
     just typegen
-    pnpm --filter @harbor/web typecheck
+    pnpm test:unit
+    pnpm test:desktop
+    pnpm check:e2e
     pnpm --filter @harbor/web build
-    node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs
+    node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs apps/desktop/electron/daemonBootstrap.mjs
 
 # Alias for full workspace verification
 check-all: check

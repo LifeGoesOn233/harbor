@@ -14,14 +14,17 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   getActiveDaemonProfile,
+  getDesktopDaemonStatus,
   getDesktopPlatform,
   getDesktopRuntime,
   getDesktopWindowControls,
   harborApi,
   harborWs,
   onDesktopNotificationClick,
+  retryDesktopDaemon,
   sendDesktopNotification,
   selectNotificationHub,
+  validateHubHealth,
   type NotificationTarget,
   type DaemonProfile,
 } from "./api/client";
@@ -137,6 +140,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
 }) {
   const storageScope = activeDaemonProfile.id === "default" ? "" : `:${activeDaemonProfile.url}`;
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [daemonError, setDaemonError] = useState<string | null>(null);
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeStatusResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -312,9 +316,23 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
 
   const refreshData = useCallback(async () => {
     const hub = getActiveDaemonProfile();
+    const endpointLabel = hub.url || (typeof window !== "undefined" ? window.location.origin : "default Hub");
     try {
-      const [h, ps, prs, , hosts, fonts, rt] = await Promise.all([
-        harborApi.health(),
+      const h = await harborApi.health();
+      if (hub !== getActiveDaemonProfile()) return;
+      const checked = validateHubHealth(h, endpointLabel);
+      if (!checked.ok) {
+        setHealth(null);
+        setRuntimeStatus(null);
+        setDaemonError(checked.message);
+        harborWs.disconnect(true);
+        return;
+      }
+      setHealth(checked.health);
+      setDaemonError(null);
+      harborWs.ensureConnected();
+
+      const [ps, prs, , hosts, fonts, rt] = await Promise.all([
         harborApi.listProjects(),
         harborApi.listPresets(),
         refreshSessionList(),
@@ -323,7 +341,6 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         harborApi.runtimeStatus().catch(() => null),
       ]);
       if (hub !== getActiveDaemonProfile()) return;
-      setHealth(h);
       setProjects(ps);
       setPresets(prs);
       setSshHosts(hosts);
@@ -333,12 +350,34 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         if (curr && ps.some((p) => p.id === curr && !p.archived)) return curr;
         return ps.find((p) => !p.archived)?.id ?? null;
       });
-    } catch {
+    } catch (err) {
       if (hub !== getActiveDaemonProfile()) return;
       setHealth(null);
       setRuntimeStatus(null);
+      harborWs.disconnect();
+      let message = err instanceof Error && err.message ? err.message : `Unable to reach Harbor Hub at ${endpointLabel}`;
+      if (hub.id === "default") {
+        const desktopStatus = await getDesktopDaemonStatus();
+        if (hub !== getActiveDaemonProfile()) return;
+        if (desktopStatus && !desktopStatus.ok && desktopStatus.message) {
+          message = desktopStatus.message;
+        }
+      }
+      setDaemonError(message);
     }
   }, [refreshSessionList]);
+
+  const handleRetryConnection = useCallback(async () => {
+    const hub = getActiveDaemonProfile();
+    if (hub.id === "default") {
+      const restarted = await retryDesktopDaemon();
+      if (restarted && !restarted.ok && restarted.message) {
+        setDaemonError(restarted.message);
+        return;
+      }
+    }
+    await refreshData();
+  }, [refreshData]);
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -1755,6 +1794,29 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         </div>
       </header>
 
+      {daemonError && (
+        <div className="hub-error-banner" role="alert" data-testid="hub-connection-error">
+          <span className="dot dot-err" />
+          <span className="hub-error-message">{daemonError}</span>
+          <div className="hub-error-actions">
+            <button
+              type="button"
+              className="mini-btn primary"
+              onClick={() => void handleRetryConnection()}
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              className="mini-btn"
+              onClick={() => setShowDaemonPopover(true)}
+            >
+              Switch Hub
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="panes">
         <nav className="activity-rail" aria-label="Workspace Rail">
           <button
@@ -2104,12 +2166,10 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
               open={showDaemonPopover}
               activeProfile={activeDaemonProfile}
               health={health}
+              errorMessage={daemonError}
               wsConnected={wsConnected}
               onSelectProfile={onSelectProfile}
-              onReconnect={() => {
-                harborWs.reconnect();
-                void refreshData();
-              }}
+              onReconnect={() => void handleRetryConnection()}
               onClose={closeDaemonPopover}
             />
           </div>

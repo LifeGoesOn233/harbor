@@ -33,7 +33,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', () =
         notificationCalls: calls,
       });
     });
-    const desktopCalls = () => page.evaluate(() => (window as Window & { notificationCalls: string[] }).notificationCalls);
+    const desktopCalls = () => page.evaluate(() => (window as unknown as Window & { notificationCalls: string[] }).notificationCalls);
     const notifications: string[] = [];
     page.on("websocket", ws => {
       if (new URL(ws.url()).pathname !== "/ws") return;

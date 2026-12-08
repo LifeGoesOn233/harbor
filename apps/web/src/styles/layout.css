@@ -8,6 +8,33 @@
   background: var(--bg-trough);
 }
 
+.hub-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg-chrome));
+  border-bottom: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border-subtle));
+  color: var(--text-primary);
+  font-size: var(--ui-text-12);
+}
+
+.hub-error-message {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* Frameless Integrated Top Bar */
 .topbar {
   height: 38px;

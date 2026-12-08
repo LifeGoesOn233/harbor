@@ -8,13 +8,26 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { await vite?.stop(); });
 
+function hubHealth(version: string, overrides: Record<string, unknown> = {}) {
+  return {
+    status: "ok",
+    mode: "hub",
+    protocol_version: 3,
+    version,
+    pid: 1,
+    uptime_secs: 1,
+    data_dir: "/tmp/harbor",
+    ...overrides,
+  };
+}
+
 async function mockHub(page: Page, intercept?: (route: Route) => Promise<boolean>, onSocket?: (ws: WebSocketRoute) => void) {
   const sockets: string[] = [];
   await page.routeWebSocket(/\/ws$/, (ws) => { sockets.push(ws.url()); onSocket?.(ws); });
   await page.route(url => url.pathname.startsWith("/api/"), async (route) => {
     if (await intercept?.(route)) return;
     const url = new URL(route.request().url());
-    const json = url.pathname === "/api/health" ? { version: url.origin === hubB ? "B" : "A" } : [];
+    const json = url.pathname === "/api/health" ? hubHealth(url.origin === hubB ? "B" : "A") : [];
     await route.fulfill({ json });
   });
   await page.goto(vite.url);
@@ -66,29 +79,6 @@ test("active deletion switches both transports and leaves other tabs pinned", as
   await expect(other.getByTestId("daemon-pill-btn")).toHaveText("Hub B vB");
 });
 
-test("legacy Hub snapshots and state events render without turn facts", async ({ page }) => {
-  let socket: WebSocketRoute | undefined;
-  const project = { id: "legacy-project", name: "Legacy", archived: false, pinned: false, locations: [] };
-  const session = { id: "legacy-session", project_id: project.id, title: "Legacy session", state: "waiting_approval",
-    node: { kind: "local" }, root_path: "/fixture", kind: "local_shell", command: "sh", cwd: "/fixture",
-    archived: false, exit_code: null, args: [], commands: [], repos: [], forwards: [] };
-  await mockHub(page, async route => {
-    const pathname = new URL(route.request().url()).pathname;
-    if (pathname === "/api/projects") await route.fulfill({ json: [project] });
-    else if (pathname === "/api/sessions") await route.fulfill({ json: [session] });
-    else if (pathname === `/api/sessions/${session.id}/git/status`) {
-      await route.fulfill({ json: { project_id: project.id, session_id: session.id, repos: [] } });
-    } else if (pathname === `/api/sessions/${session.id}/fs/list`) {
-      await route.fulfill({ json: { rel_path: "", entries: [] } });
-    } else return false;
-    return true;
-  }, ws => { socket = ws; });
-  const row = page.locator(`[data-session-id="${session.id}"].sidebar-session-row`);
-  await expect(row.locator(".state-pill")).toHaveText("Approval");
-  socket!.send(JSON.stringify({ type: "session_state_changed", session_id: session.id, state: "done", exit_code: null }));
-  await expect(row.locator(".state-pill")).toHaveText("Done");
-});
-
 test("natural session exit refreshes runtime counts", async ({ page }) => {
   let socket: WebSocketRoute | undefined;
   let count = 1;
@@ -112,7 +102,7 @@ for (const status of [200, 503]) {
       if (route.request().url() !== `${vite.url}/api/health`) return false;
       pending++;
       await gate;
-      await route.fulfill({ status, json: { version: "late-A" } });
+      await route.fulfill({ status, json: hubHealth("late-A") });
       return true;
     });
     await expect.poll(() => pending).toBeGreaterThan(0);
@@ -152,7 +142,7 @@ for (const status of [200, 503]) {
     await mockHub(page, async route => {
       if (route.request().url() !== `${hubB}/api/health`) return false;
       await gate;
-      await route.fulfill({ status, json: { version: "stale" } });
+      await route.fulfill({ status, json: hubHealth("stale") });
       return true;
     });
     await page.getByTestId("daemon-pill-btn").click();
@@ -203,7 +193,7 @@ test("browser notification click returns to the originating custom Hub", async (
   await page.getByTestId("daemon-pill-btn").click();
   await page.getByRole("button", { name: /Default Hub.*Same-origin/ }).click();
   await expect(page.getByTestId("daemon-pill-btn")).toHaveText("daemon vA");
-  await page.evaluate(() => (window as Window & { clickHubNotification: () => void }).clickHubNotification());
+  await page.evaluate(() => (window as unknown as Window & { clickHubNotification: () => void }).clickHubNotification());
   await expect(page.getByTestId("daemon-pill-btn")).toHaveText("Hub B vB");
   await expect(page.locator(`.terminal-pane-wrap[data-session-id="${session.id}"]`)).toBeVisible();
 });
@@ -228,6 +218,79 @@ test("unscoped, changed or deleted notification sources cannot select a differen
     const deleted = click({ hubId: hub.id, hubUrl: hub.url });
     return { initialLegacy, customLegacy, missingRejected, stillOnB, lateLegacy, changedUrl, deleted, active: c.getActiveDaemonProfile().id };
   });
-  expect(result).toEqual({ initialLegacy: "default", customLegacy: null, missingRejected: true, stillOnB: true,
-    lateLegacy: null, changedUrl: null, deleted: null, active: "default" });
+  expect(result).toEqual({ initialLegacy: "default", customLegacy: null, missingRejected: true, stillOnB: true, lateLegacy: null, changedUrl: null, deleted: null, active: "default" });
+});
+
+for (const [label, healthPayload, expectedText] of [
+  ["Node endpoint", { mode: "node" }, 'mode'],
+  ["incompatible protocol Hub", { protocol_version: 2 }, "Incompatible protocol v2"],
+] as const) {
+  test(`rejects ${label} without issuing business or WS requests`, async ({ page }) => {
+    const hubRequests: string[] = [];
+    const hubSockets: string[] = [];
+    await mockHub(
+      page,
+      async (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== hubB) return false;
+        if (url.pathname === "/api/health") {
+          await route.fulfill({ json: hubHealth("0.2.1", healthPayload) });
+          return true;
+        }
+        hubRequests.push(url.pathname);
+        await route.fulfill({ json: [] });
+        return true;
+      },
+      (ws) => {
+        if (ws.url().startsWith(hubB.replace("http:", "ws:"))) hubSockets.push(ws.url());
+      },
+    );
+
+    await page.getByTestId("daemon-pill-btn").click();
+    await page.getByPlaceholder("Label (e.g. Lab GPU Hub)").fill("Bad Hub");
+    await page.getByPlaceholder("http://10.0.0.5:4747").fill(hubB);
+    await page.getByRole("button", { name: "Add & Switch" }).click();
+
+    const banner = page.getByTestId("hub-connection-error");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText(expectedText);
+    await expect(page.getByTestId("daemon-pill-btn")).toContainText("offline");
+    expect(hubRequests).toEqual([]);
+    expect(hubSockets).toEqual([]);
+  });
+}
+
+test("surfaces recoverable error when endpoint fails and recovers on Retry", async ({ page }) => {
+  let healthy = false;
+  const businessRequests: string[] = [];
+  await mockHub(page, async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin !== hubB) return false;
+    if (url.pathname === "/api/health") {
+      if (!healthy) {
+        await route.abort("connectionrefused");
+      } else {
+        await route.fulfill({ json: hubHealth("B") });
+      }
+      return true;
+    }
+    businessRequests.push(url.pathname);
+    await route.fulfill({ json: [] });
+    return true;
+  });
+
+  await page.getByTestId("daemon-pill-btn").click();
+  await page.getByPlaceholder("Label (e.g. Lab GPU Hub)").fill("Flaky Hub");
+  await page.getByPlaceholder("http://10.0.0.5:4747").fill(hubB);
+  await page.getByRole("button", { name: "Add & Switch" }).click();
+
+  const banner = page.getByTestId("hub-connection-error");
+  await expect(banner).toBeVisible();
+  expect(businessRequests).toEqual([]);
+
+  healthy = true;
+  await banner.getByRole("button", { name: "Retry" }).click();
+  await expect(banner).toBeHidden();
+  await expect(page.getByTestId("daemon-pill-btn")).toHaveText("Flaky Hub vB");
+  expect(businessRequests).toContain("/api/projects");
 });

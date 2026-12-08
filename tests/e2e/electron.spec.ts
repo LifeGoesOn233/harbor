@@ -1,5 +1,7 @@
 import { expect, test } from "@playwright/test";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import { launchTestElectron } from "./helpers/electron";
 import path from "node:path";
 import {
@@ -115,9 +117,15 @@ test.describe("Harbor Electron Desktop Shell", () => {
     const electronApp = await launchTestElectron(daemon.port, userDataDir);
 
     const pageErrors: string[] = [];
+    const cspViolations: string[] = [];
     try {
       const win = await electronApp.firstWindow();
       win.on("pageerror", (err) => pageErrors.push(err.message));
+      win.on("console", (msg) => {
+        if (msg.type() === "error" && /Content Security Policy|Refused to/i.test(msg.text())) {
+          cspViolations.push(msg.text());
+        }
+      });
       await win.waitForLoadState("domcontentloaded");
       await expect(win).toHaveTitle(/Harbor/);
 
@@ -224,6 +232,25 @@ test.describe("Harbor Electron Desktop Shell", () => {
         win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`),
       ).toBeVisible();
       await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
+
+      // Verify production dist Mermaid sequence diagram preview inside Electron file:// shell
+      const invalidSeq = "sequenceDiagram\nnot a valid message";
+      const validSeq = "sequenceDiagram\nClient->>Server: Request\nServer-->>Client: Response";
+      fs.writeFileSync(
+        path.join(fixtures.alphaPath, "electron-seq.md"),
+        `\`\`\`mermaid\n${invalidSeq}\n\`\`\`\n\n\`\`\`mermaid\n${validSeq}\n\`\`\`\n`,
+      );
+      await win.getByRole("button", { name: "Refresh Explorer" }).click();
+      await win.locator('.tree-row', { hasText: "electron-seq.md" }).click();
+      const preview = win.locator(".pane-preview");
+      const seqImg = preview.getByRole("img", { name: "Mermaid sequence diagram" });
+      await expect(seqImg).toBeVisible();
+      const seqInfo = await seqImg.evaluate((img: HTMLImageElement) => ({
+        width: img.naturalWidth,
+      }));
+      expect(seqInfo.width).toBeGreaterThan(0);
+      await expect(preview.locator("pre code")).toHaveText([invalidSeq]);
+
       await win.locator(`.sidebar-session-row[data-session-id="${secondSessionId}"]`).click();
       await expect(win.locator(`.terminal-pane-wrap[data-session-id="${secondSessionId}"]`)).toBeVisible();
       await win.getByTestId("daemon-pill-btn").click();
@@ -235,8 +262,77 @@ test.describe("Harbor Electron Desktop Shell", () => {
       await expect(win.getByTestId("daemon-pill-btn")).toContainText("daemon v");
       await expect(win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`)).toBeVisible();
       expect(pageErrors).toEqual([]);
+      expect(cspViolations).toEqual([]);
     } finally {
       await electronApp.close();
+    }
+  });
+
+  for (const [label, healthPayload, expectedFragment] of [
+    [
+      "rejects a Harbor Node endpoint without issuing business requests",
+      { status: "ok", mode: "node", protocol_version: 3, version: "0.2.1", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
+      "mode",
+    ],
+    [
+      "rejects an incompatible protocol Hub without issuing business requests",
+      { status: "ok", mode: "hub", protocol_version: 2, version: "0.1.0", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
+      "Incompatible",
+    ],
+  ] as const) {
+    test(label, async () => {
+      const port = await findFreePort();
+      const businessRequests: string[] = [];
+      const server = http.createServer((req, res) => {
+        const reqPath = (req.url ?? "/").split("?", 1)[0];
+        if (reqPath === "/api/health") {
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify(healthPayload));
+          return;
+        }
+        businessRequests.push(reqPath);
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      const electronApp = await launchTestElectron(port, path.join(fixtures.rootDir, `bad-hub-${port}`));
+      try {
+        const win = await electronApp.firstWindow();
+        const banner = win.getByTestId("hub-connection-error");
+        await expect(banner).toBeVisible();
+        await expect(banner).toContainText(expectedFragment);
+        await expect(banner.getByRole("button", { name: "Retry" })).toBeVisible();
+        expect(businessRequests).toEqual([]);
+      } finally {
+        await electronApp.close();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+  }
+
+  test("bounds unresponsive daemon wait and shows recoverable error UI", async () => {
+    const port = await findFreePort();
+    const openSockets = new Set<net.Socket>();
+    const server = net.createServer((sock) => {
+      openSockets.add(sock);
+      sock.on("close", () => openSockets.delete(sock));
+    });
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+
+    const started = Date.now();
+    const electronApp = await launchTestElectron(port, path.join(fixtures.rootDir, `hang-hub-${port}`));
+    try {
+      const win = await electronApp.firstWindow();
+      const banner = win.getByTestId("hub-connection-error");
+      await expect(banner).toBeVisible({ timeout: 10_000 });
+      const elapsed = Date.now() - started;
+      expect(elapsed).toBeLessThan(12_000);
+      await expect(banner.getByRole("button", { name: "Retry" })).toBeVisible();
+      await expect(banner.getByRole("button", { name: "Switch Hub" })).toBeVisible();
+    } finally {
+      for (const s of openSockets) s.destroy();
+      await electronApp.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });
