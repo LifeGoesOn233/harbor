@@ -13,9 +13,9 @@ use harbor_protocol::{
     GitRepoRef, GitStageRequest, GitStructuredDiffResponse, GitSyncAction,
     GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse, NodeRef,
     NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
-    ProjectGitStatusResponse, ProjectLayoutKind, RegisterProjectRequest, RemoteTarget,
-    ReorderProjectsRequest, RepoGitStatus, RestartSessionRequest, RuntimeStatusResponse,
-    SaveSshHostRequest, SessionKind, SessionLocation, SessionState, SessionSummary, SshHostEntry,
+    ProjectGitStatusResponse, RegisterProjectRequest, ReorderProjectsRequest, RepoGitStatus,
+    RestartSessionRequest, RuntimeStatusResponse, SaveSshHostRequest, SessionCapabilities,
+    SessionLocation, SessionState, SessionSummary, SessionWorkload, SshHostEntry,
     UpdateProjectRequest, UpdateSessionRequest, WsClientEvent, WsServerEvent,
 };
 use ts_rs::{Config, TS};
@@ -29,16 +29,15 @@ fn export_all_types(staging_dir: &Path) -> Result<(), Box<dyn std::error::Error>
     PortForwardSpec::export_all(&cfg)?;
     PortForwardStatus::export_all(&cfg)?;
     CommandSpec::export_all(&cfg)?;
-    RemoteTarget::export_all(&cfg)?;
     SshHostEntry::export_all(&cfg)?;
     SaveSshHostRequest::export_all(&cfg)?;
-    ProjectLayoutKind::export_all(&cfg)?;
     SessionLocation::export_all(&cfg)?;
     Project::export_all(&cfg)?;
     RegisterProjectRequest::export_all(&cfg)?;
     UpdateProjectRequest::export_all(&cfg)?;
     ReorderProjectsRequest::export_all(&cfg)?;
-    SessionKind::export_all(&cfg)?;
+    SessionCapabilities::export_all(&cfg)?;
+    SessionWorkload::export_all(&cfg)?;
     SessionState::export_all(&cfg)?;
     SessionSummary::export_all(&cfg)?;
     CreateSessionRequest::export_all(&cfg)?;

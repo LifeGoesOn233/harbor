@@ -56,7 +56,6 @@ impl TurnTracker {
         } else {
             activity.last_output_ms = Some(now);
         }
-        self.facts.seq += 1;
     }
 
     pub fn terminate(&mut self, process: ProcessState, code: Option<i32>) {
@@ -259,6 +258,18 @@ mod tests {
         let current = t.facts.clone();
         assert!(!t.observe(Approval, Hook, Some("turn"), Some("a"), None, 7));
         assert_eq!(current, t.facts);
+    }
+
+    #[test]
+    fn activity_updates_timestamps_without_bumping_seq() {
+        let mut t = TurnTracker::new("gen-act".into());
+        let initial_seq = t.facts.seq;
+        t.activity(true, 100);
+        t.activity(false, 200);
+        assert_eq!(t.facts.seq, initial_seq);
+        let act = t.facts.activity.as_ref().unwrap();
+        assert_eq!(act.last_input_ms, Some(100));
+        assert_eq!(act.last_output_ms, Some(200));
     }
 
     #[test]

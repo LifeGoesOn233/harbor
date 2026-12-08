@@ -1,29 +1,17 @@
 import { describe, expect, it } from "vitest";
-import type { SessionFacts, SessionSummary } from "../generated";
-import { displayState, needsAttention } from "./sessionStatus";
+import type { SessionCapabilities, SessionFacts, SessionSummary } from "../generated";
+import { displayState, isSessionLive, isSessionStopped, needsAttention, sessionExitCode } from "./sessionStatus";
 
-function makeSession(overrides: Partial<SessionSummary> = {}): SessionSummary {
-  return {
-    id: "sess-1",
-    project_id: "proj-1",
-    title: "Shell",
-    kind: "local_shell",
-    node: { kind: "local" },
-    root_path: "/repo",
-    preset_id: null,
-    command: "bash",
-    args: [],
-    cwd: "/repo",
-    state: "idle",
-    exit_code: null,
-    repos: [],
-    commands: [],
-    forwards: [],
-    archived: false,
-    created_at: "2026-01-01T00:00:00Z",
-    ...overrides,
-  };
-}
+const LOCAL_CAPS: SessionCapabilities = {
+  fs_list: true,
+  fs_read: true,
+  fs_write: true,
+  fs_raw: true,
+  fs_search: true,
+  paste_image: true,
+  git: true,
+  forwards: false,
+};
 
 function makeFacts(overrides: Partial<SessionFacts> = {}): SessionFacts {
   return {
@@ -32,6 +20,29 @@ function makeFacts(overrides: Partial<SessionFacts> = {}): SessionFacts {
     process: "running",
     turn: "idle",
     source: "hook",
+    ...overrides,
+  };
+}
+
+function makeSession(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: "sess-1",
+    project_id: "proj-1",
+    title: "Shell",
+    workload: "shell",
+    capabilities: LOCAL_CAPS,
+    node: { kind: "local" },
+    root_path: "/repo",
+    preset_id: null,
+    command: "bash",
+    args: [],
+    cwd: "/repo",
+    facts: makeFacts(),
+    repos: [],
+    commands: [],
+    forwards: [],
+    archived: false,
+    created_at: "2026-01-01T00:00:00Z",
     ...overrides,
   };
 }
@@ -52,6 +63,24 @@ describe("sessionStatus", () => {
         }),
       ),
     ).toBe("exited");
+  });
+
+  it("derives isSessionLive, isSessionStopped, and sessionExitCode from facts", () => {
+    const running = makeSession({ facts: makeFacts({ process: "running" }) });
+    const stopped = makeSession({ facts: makeFacts({ process: "stopped" }) });
+    const exited = makeSession({ facts: makeFacts({ process: "exited", exit_code: 7 }) });
+
+    expect(isSessionLive(running)).toBe(true);
+    expect(isSessionStopped(running)).toBe(false);
+    expect(sessionExitCode(running)).toBeNull();
+
+    expect(isSessionLive(stopped)).toBe(false);
+    expect(isSessionStopped(stopped)).toBe(true);
+    expect(sessionExitCode(stopped)).toBeNull();
+
+    expect(isSessionLive(exited)).toBe(false);
+    expect(isSessionStopped(exited)).toBe(true);
+    expect(sessionExitCode(exited)).toBe(7);
   });
 
   it("maps active turn states accurately", () => {

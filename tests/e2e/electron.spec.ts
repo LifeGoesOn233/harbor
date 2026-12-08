@@ -268,15 +268,106 @@ test.describe("Harbor Electron Desktop Shell", () => {
     }
   });
 
+  test("grants real local-fonts and clipboard permissions to packaged main frame while denying child frames", async () => {
+    const electronApp = await launchTestElectron(
+      daemon.port,
+      path.join(fixtures.rootDir, "perm-user-data"),
+    );
+    try {
+      const win = await electronApp.firstWindow();
+      await expect(win.locator(".daemon-pill .dot-ok")).toBeVisible();
+
+      // 1. Real Settings modal click -> local-fonts enumerates >0 installed system fonts cleanly.
+      await win.getByRole("button", { name: "Settings" }).click();
+      await expect(win.getByTestId("settings-font-source")).toHaveText("Installed local fonts");
+      const optionCount = await win.locator("#harbor-system-fonts option").count();
+      expect(optionCount).toBeGreaterThan(0);
+
+      const realFontCount = await win.evaluate(async () => {
+        const fn = (window as Window & { queryLocalFonts?: () => Promise<Array<{ family: string }>> })
+          .queryLocalFonts;
+        if (typeof fn !== "function") return -1;
+        const list = await fn();
+        return list.length;
+      });
+      expect(realFontCount).toBeGreaterThan(0);
+      await win.keyboard.press("Escape");
+
+      // 2. Real clipboard write & read succeed in the packaged main frame.
+      const clipboardResult = await win.evaluate(async () => {
+        const token = "HARBOR_CLIPBOARD_OK_42";
+        await navigator.clipboard.writeText(token);
+        return await navigator.clipboard.readText();
+      });
+      expect(clipboardResult).toBe("HARBOR_CLIPBOARD_OK_42");
+
+      // 3. Child iframe permission boundary: a subframe in the same window must NOT inherit local-fonts or clipboard access.
+      const childProbe = await win.evaluate(async () => {
+        const iframe = document.createElement("iframe");
+        iframe.setAttribute("sandbox", "allow-scripts allow-same-origin");
+        iframe.setAttribute("allow", "local-fonts *; clipboard-read *; clipboard-write *");
+        document.body.appendChild(iframe);
+        const childWin = iframe.contentWindow as
+          | (Window & {
+              queryLocalFonts?: () => Promise<unknown[]>;
+              navigator: Navigator;
+            })
+          | null;
+        if (!childWin) {
+          iframe.remove();
+          throw new Error("Missing childWindow");
+        }
+        const results: Record<string, string> = {};
+        try {
+          const st = await childWin.navigator.permissions.query({
+            name: "local-fonts" as PermissionName,
+          });
+          results.localFontsPerm = st.state;
+        } catch (err) {
+          results.localFontsPerm = `err:${err instanceof Error ? err.name : String(err)}`;
+        }
+        try {
+          const fonts = (await childWin.queryLocalFonts?.()) ?? [];
+          results.localFontsCall = `ok:${fonts.length}`;
+        } catch (err) {
+          results.localFontsCall = `err:${err instanceof Error ? err.name : String(err)}`;
+        }
+        try {
+          const st = await childWin.navigator.permissions.query({
+            name: "clipboard-read" as PermissionName,
+          });
+          results.clipboardPerm = st.state;
+        } catch (err) {
+          results.clipboardPerm = `err:${err instanceof Error ? err.name : String(err)}`;
+        }
+        try {
+          await childWin.navigator.clipboard.readText();
+          results.clipboardRead = "ok";
+        } catch (err) {
+          results.clipboardRead = `err:${err instanceof Error ? err.name : String(err)}`;
+        }
+        iframe.remove();
+        return results;
+      });
+      expect(childProbe.localFontsPerm).toBe("denied");
+      // Chromium resolves queryLocalFonts() to [] when local-fonts permission is denied.
+      expect(childProbe.localFontsCall).toBe("ok:0");
+      expect(childProbe.clipboardPerm).toBe("denied");
+      expect(childProbe.clipboardRead).toMatch(/^err:/);
+    } finally {
+      await electronApp.close();
+    }
+  });
+
   for (const [label, healthPayload, expectedFragment] of [
     [
       "rejects a Harbor Node endpoint without issuing business requests",
-      { status: "ok", mode: "node", protocol_version: 3, version: "0.2.1", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
+      { status: "ok", mode: "node", protocol_version: 4, version: "0.2.1", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
       "mode",
     ],
     [
       "rejects an incompatible protocol Hub without issuing business requests",
-      { status: "ok", mode: "hub", protocol_version: 2, version: "0.1.0", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
+      { status: "ok", mode: "hub", protocol_version: 3, version: "0.1.0", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
       "Incompatible",
     ],
   ] as const) {

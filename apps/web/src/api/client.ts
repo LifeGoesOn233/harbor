@@ -48,7 +48,7 @@ export interface DesktopNotificationPayload extends Required<NotificationTarget>
   body: string;
 }
 
-export const SUPPORTED_PROTOCOL_VERSION = 3;
+export const SUPPORTED_PROTOCOL_VERSION = 4;
 
 export interface DesktopDaemonStatus {
   ok: boolean;
@@ -505,16 +505,74 @@ const textEncoder = new TextEncoder();
 
 type ControlListener = (evt: WsServerEvent) => void;
 type StatusListener = (connected: boolean) => void;
+type ProtocolErrorListener = (message: string) => void;
 type PtyOutputListener = (chunk: Uint8Array) => void;
+
+const WS_HANDSHAKE_TIMEOUT_MS = 5000;
 
 class HarborWsManager {
   private socket: WebSocket | null = null;
   private reconnectTimer: number | null = null;
+  private handshakeTimer: number | null = null;
   private connected = false;
   private controlListeners = new Set<ControlListener>();
   private statusListeners = new Set<StatusListener>();
+  private protocolErrorListeners = new Set<ProtocolErrorListener>();
+  private readyWaiters = new Set<(ready: boolean) => void>();
   private ptyListeners = new Map<string, Set<PtyOutputListener>>();
   private lastPtySize = new Map<string, { cols: number; rows: number }>();
+
+  private clearHandshakeTimer() {
+    if (this.handshakeTimer !== null) {
+      window.clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
+  private resolveReadyWaiters(ready: boolean) {
+    if (this.readyWaiters.size === 0) return;
+    const waiters = Array.from(this.readyWaiters);
+    this.readyWaiters.clear();
+    for (const resolve of waiters) {
+      resolve(ready);
+    }
+  }
+
+  private replayPtySubscriptions() {
+    for (const sessionId of this.ptyListeners.keys()) {
+      const size = this.lastPtySize.get(sessionId);
+      if (size) {
+        this.sendPtyResizeFrame(sessionId, size.cols, size.rows);
+      }
+      this.sendControl({ type: "subscribe_session", session_id: sessionId });
+    }
+  }
+
+  isConnected(): boolean {
+    return this.connected && this.socket?.readyState === WebSocket.OPEN;
+  }
+
+  waitForReady(timeoutMs = 2000): Promise<boolean> {
+    if (this.isConnected()) {
+      return Promise.resolve(true);
+    }
+    this.ensureConnected();
+    if (!this.socket) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        this.readyWaiters.delete(done);
+        resolve(ready);
+      };
+      const timer = window.setTimeout(() => done(false), Math.max(1, timeoutMs));
+      this.readyWaiters.add(done);
+    });
+  }
 
   ensureConnected() {
     if (
@@ -535,23 +593,51 @@ class HarborWsManager {
     }
     ws.binaryType = "arraybuffer";
     this.socket = ws;
+    this.connected = false;
 
     ws.onopen = () => {
       if (this.socket !== ws) return;
-      this.connected = true;
-      for (const cb of this.statusListeners) cb(true);
-      // Re-subscribe all mounted terminals after reconnect (flush latest dimensions first)
-      for (const sessionId of this.ptyListeners.keys()) {
-        const size = this.lastPtySize.get(sessionId);
-        if (size) {
-          this.sendPtyResizeFrame(sessionId, size.cols, size.rows);
+      this.clearHandshakeTimer();
+      this.handshakeTimer = window.setTimeout(() => {
+        if (this.socket === ws && !this.connected) {
+          ws.close();
         }
-        this.sendControl({ type: "subscribe_session", session_id: sessionId });
-      }
+      }, WS_HANDSHAKE_TIMEOUT_MS);
     };
 
     ws.onmessage = (ev) => {
       if (this.socket !== ws) return;
+      if (!this.connected) {
+        if (typeof ev.data !== "string") {
+          ws.close();
+          return;
+        }
+        let parsed: WsServerEvent;
+        try {
+          parsed = JSON.parse(ev.data) as WsServerEvent;
+        } catch {
+          ws.close();
+          return;
+        }
+        if (parsed.type !== "hello") {
+          ws.close();
+          return;
+        }
+        this.clearHandshakeTimer();
+        if (parsed.protocol_version !== SUPPORTED_PROTOCOL_VERSION) {
+          const message = `Incompatible Hub protocol v${String(parsed.protocol_version ?? "?")} over WebSocket; Web UI supports protocol v${SUPPORTED_PROTOCOL_VERSION}.`;
+          this.disconnect(true);
+          for (const cb of this.protocolErrorListeners) cb(message);
+          return;
+        }
+        this.connected = true;
+        this.resolveReadyWaiters(true);
+        for (const cb of this.statusListeners) cb(true);
+        this.replayPtySubscriptions();
+        for (const cb of this.controlListeners) cb(parsed);
+        return;
+      }
+
       if (typeof ev.data === "string") {
         try {
           const parsed = JSON.parse(ev.data) as WsServerEvent;
@@ -580,9 +666,14 @@ class HarborWsManager {
 
     ws.onclose = () => {
       if (this.socket !== ws) return;
+      const wasConnected = this.connected;
+      this.clearHandshakeTimer();
       this.connected = false;
       this.socket = null;
-      for (const cb of this.statusListeners) cb(false);
+      this.resolveReadyWaiters(false);
+      if (wasConnected) {
+        for (const cb of this.statusListeners) cb(false);
+      }
       if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = window.setTimeout(() => this.ensureConnected(), 1800);
     };
@@ -594,6 +685,7 @@ class HarborWsManager {
       this.ptyListeners.clear();
       this.lastPtySize.clear();
     }
+    this.clearHandshakeTimer();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -607,6 +699,7 @@ class HarborWsManager {
       prev.onclose = null;
       prev.close();
     }
+    this.resolveReadyWaiters(false);
     if (this.connected) {
       this.connected = false;
       for (const cb of this.statusListeners) cb(false);
@@ -619,7 +712,7 @@ class HarborWsManager {
   }
 
   private sendControl(evt: WsClientEvent) {
-    if (this.socket?.readyState === WebSocket.OPEN) {
+    if (this.connected && this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify(evt));
     }
   }
@@ -635,6 +728,11 @@ class HarborWsManager {
     return () => this.statusListeners.delete(cb);
   }
 
+  onProtocolError(cb: ProtocolErrorListener): () => void {
+    this.protocolErrorListeners.add(cb);
+    return () => this.protocolErrorListeners.delete(cb);
+  }
+
   subscribeSession(sessionId: string, cb: PtyOutputListener): () => void {
     this.ensureConnected();
     let set = this.ptyListeners.get(sessionId);
@@ -644,7 +742,7 @@ class HarborWsManager {
       this.ptyListeners.set(sessionId, set);
     }
     set.add(cb);
-    if (isFirst) {
+    if (isFirst && this.connected) {
       this.sendControl({ type: "subscribe_session", session_id: sessionId });
     }
     return () => {
@@ -662,13 +760,13 @@ class HarborWsManager {
   resubscribeSession(sessionId: string) {
     this.ensureConnected();
     const current = this.ptyListeners.get(sessionId);
-    if (current && current.size > 0) {
+    if (current && current.size > 0 && this.connected) {
       this.sendControl({ type: "subscribe_session", session_id: sessionId });
     }
   }
 
   sendPtyInput(sessionId: string, text: string) {
-    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    if (!this.connected || this.socket?.readyState !== WebSocket.OPEN) return;
     const payload = textEncoder.encode(text);
     const frame = new Uint8Array(1 + 16 + payload.length);
     frame[0] = FRAME_PTY_INPUT;
@@ -678,7 +776,7 @@ class HarborWsManager {
   }
 
   private sendPtyResizeFrame(sessionId: string, cols: number, rows: number) {
-    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    if (!this.connected || this.socket?.readyState !== WebSocket.OPEN) return;
     const frame = new Uint8Array(1 + 16 + 4);
     frame[0] = FRAME_PTY_RESIZE;
     frame.set(uuidToBytes(sessionId), 1);
@@ -707,8 +805,6 @@ export const harborApi = {
     }),
 
   runtimeStatus: () => requestJson<RuntimeStatusResponse>("/api/runtime/status"),
-
-  listFonts: () => requestJson<string[]>("/api/fonts"),
 
   listPresets: () => requestJson<AgentPreset[]>("/api/presets"),
 

@@ -110,4 +110,91 @@ describe("api client daemon profiles", () => {
     });
     expect(client.validateHubHealth({ ...valid, status: "starting" }, "http://bad").ok).toBe(false);
   });
+
+  it("gates WS readiness, waiters, and PTY replay behind valid v4 Hello", async () => {
+    class MockWebSocket {
+      static instances: MockWebSocket[] = [];
+      static OPEN = 1;
+      static CONNECTING = 0;
+      static CLOSED = 3;
+      readyState = MockWebSocket.CONNECTING;
+      binaryType = "blob";
+      sent: Array<string | ArrayBuffer> = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        MockWebSocket.instances.push(this);
+      }
+      send(data: string | ArrayBuffer) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+        this.onclose?.();
+      }
+    }
+
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    try {
+      const client = await import("./client");
+      const statuses: boolean[] = [];
+      const protoErrors: string[] = [];
+      const unsubStatus = client.harborWs.onStatus((s) => statuses.push(s));
+      const unsubErr = client.harborWs.onProtocolError((m) => protoErrors.push(m));
+      const unsubPty = client.harborWs.subscribeSession("00000000-0000-0000-0000-000000000001", () => {});
+
+      const readyPromise = client.harborWs.waitForReady(500);
+      const ws1 = MockWebSocket.instances[0]!;
+      ws1.readyState = MockWebSocket.OPEN;
+      ws1.onopen?.();
+
+      // Open alone must NOT mark connected or send subscribe_session.
+      expect(statuses).toEqual([false]);
+      expect(ws1.sent).toEqual([]);
+
+      // Sending a valid v4 Hello transitions to connected, resolves waitForReady, and replays PTY sub.
+      ws1.onmessage?.({
+        data: JSON.stringify({
+          type: "hello",
+          version: "0.2.1",
+          protocol_version: client.SUPPORTED_PROTOCOL_VERSION,
+        }),
+      });
+      expect(await readyPromise).toBe(true);
+      expect(statuses).toEqual([false, true]);
+      expect(ws1.sent).toEqual([
+        JSON.stringify({
+          type: "subscribe_session",
+          session_id: "00000000-0000-0000-0000-000000000001",
+        }),
+      ]);
+
+      // Incompatible protocol in Hello disconnects immediately and notifies onProtocolError.
+      client.harborWs.disconnect(true);
+      client.harborWs.subscribeSession("00000000-0000-0000-0000-000000000002", () => {});
+      const ready2 = client.harborWs.waitForReady(500);
+      const ws2 = MockWebSocket.instances[1]!;
+      ws2.readyState = MockWebSocket.OPEN;
+      ws2.onopen?.();
+      ws2.onmessage?.({
+        data: JSON.stringify({
+          type: "hello",
+          version: "0.1.0",
+          protocol_version: client.SUPPORTED_PROTOCOL_VERSION - 1,
+        }),
+      });
+      expect(await ready2).toBe(false);
+      expect(protoErrors.length).toBe(1);
+      expect(protoErrors[0]).toContain("Incompatible Hub protocol");
+      expect(ws2.sent).toEqual([]);
+
+      unsubStatus();
+      unsubErr();
+      unsubPty();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

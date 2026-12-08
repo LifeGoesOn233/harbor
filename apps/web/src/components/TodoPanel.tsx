@@ -65,15 +65,22 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
   const [error, setError] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
 
-  const canWrite = session.node.kind !== "ssh";
-  const isStopped = session.state === "stopped" || session.state === "exited";
+  const canWrite = session.capabilities.fs_write;
+  const isStopped = session.facts.process !== "running";
 
   const discoverAndLoad = useCallback(async () => {
+    if (!session.capabilities.fs_list) {
+      setTodoFiles([]);
+      setSelectedFile("");
+      setContent("");
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
       let candidates: string[] = [];
-      if (session.node.kind === "ssh") {
+      if (!session.capabilities.fs_search) {
         const root = await harborApi.listSessionFiles(session.id);
         candidates = root.entries.filter(entry => !entry.is_dir && entry.name === "TODO.md")
           .map(entry => entry.rel_path);
@@ -106,7 +113,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
     } finally {
       setLoading(false);
     }
-  }, [session.id, session.node.kind, selectedFile]);
+  }, [session.id, session.capabilities.fs_list, session.capabilities.fs_search, selectedFile]);
 
   useEffect(() => {
     void discoverAndLoad();

@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::state::AppState;
 
 use super::sessions::resolve_session_summary;
-use super::{ApiErr, api_err};
+use super::{ApiErr, api_err, require_capability};
 
 const RAW_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -34,6 +34,7 @@ pub(super) async fn list_session_files(
     Query(query): Query<FsPathQuery>,
 ) -> Result<Json<FsListResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.fs_list, "fs_list")?;
     match &session.node {
         NodeRef::Local => {
             let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&session.root_path));
@@ -66,6 +67,7 @@ pub(super) async fn read_session_file(
     Query(query): Query<FsPathQuery>,
 ) -> Result<Json<FsReadResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.fs_read, "fs_read")?;
     match &session.node {
         NodeRef::Local => {
             let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&session.root_path));
@@ -173,6 +175,7 @@ pub(super) async fn read_session_raw_file(
 ) -> Result<Response, ApiErr> {
     let gallery = route.as_str().ends_with("/gallery-asset");
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.fs_raw, "fs_raw")?;
     match &session.node {
         NodeRef::Local => {
             serve_local_raw_file(Path::new(&session.root_path), &query.path, &headers, gallery).await
@@ -234,11 +237,7 @@ pub(super) async fn read_session_raw_file(
                 .body(Body::from_stream(stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
         }
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "raw_fs_unavailable",
-            "Raw file preview is unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "fs_raw").unwrap_err()),
     }
 }
 
@@ -249,6 +248,7 @@ pub(super) async fn paste_session_image(
     body: Bytes,
 ) -> Result<Json<FsPasteImageResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.paste_image, "paste_image")?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -270,11 +270,7 @@ pub(super) async fn paste_session_image(
                 .map(Json)
                 .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_paste_image_error", msg))
         }
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "paste_image_unavailable",
-            "Screenshot upload is unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "paste_image").unwrap_err()),
     }
 }
 
@@ -291,6 +287,7 @@ pub(super) async fn quick_open_session_files(
     Query(query): Query<FsQuickOpenQuery>,
 ) -> Result<Json<FsQuickOpenResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.fs_search, "fs_search")?;
     let limit = query.limit.unwrap_or(80);
     match &session.node {
         NodeRef::Local => quick_open_files(Path::new(&session.root_path), &query.q, limit)
@@ -304,11 +301,7 @@ pub(super) async fn quick_open_session_files(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "fs_search_unavailable",
-            "Quick Open across workspace requires Local or Harbor Node",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "fs_search").unwrap_err()),
     }
 }
 
@@ -329,6 +322,7 @@ pub(super) async fn search_session_files(
     Query(query): Query<FsSearchQuery>,
 ) -> Result<Json<FsSearchResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.fs_search, "fs_search")?;
     let limit = query.limit.unwrap_or(100);
     match &session.node {
         NodeRef::Local => search_workspace_text(
@@ -354,11 +348,7 @@ pub(super) async fn search_session_files(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "fs_search_unavailable",
-            "Full-text workspace search requires Local or Harbor Node",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "fs_search").unwrap_err()),
     }
 }
 
@@ -368,6 +358,7 @@ pub(super) async fn write_session_file(
     Json(req): Json<FsWriteRequest>,
 ) -> Result<Json<FsWriteResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.fs_write, "fs_write")?;
     match &session.node {
         NodeRef::Local => {
             let fs_driver = LocalWorkspaceFs::new(PathBuf::from(&session.root_path));
@@ -384,10 +375,6 @@ pub(super) async fn write_session_file(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_fs_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "fs_write_unavailable",
-            "Inline file editing is available on Local and Harbor Node sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "fs_write").unwrap_err()),
     }
 }

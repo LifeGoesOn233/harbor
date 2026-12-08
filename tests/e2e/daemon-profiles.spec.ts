@@ -12,7 +12,7 @@ function hubHealth(version: string, overrides: Record<string, unknown> = {}) {
   return {
     status: "ok",
     mode: "hub",
-    protocol_version: 3,
+    protocol_version: 4,
     version,
     pid: 1,
     uptime_secs: 1,
@@ -23,7 +23,11 @@ function hubHealth(version: string, overrides: Record<string, unknown> = {}) {
 
 async function mockHub(page: Page, intercept?: (route: Route) => Promise<boolean>, onSocket?: (ws: WebSocketRoute) => void) {
   const sockets: string[] = [];
-  await page.routeWebSocket(/\/ws$/, (ws) => { sockets.push(ws.url()); onSocket?.(ws); });
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    sockets.push(ws.url());
+    ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+    onSocket?.(ws);
+  });
   await page.route(url => url.pathname.startsWith("/api/"), async (route) => {
     if (await intercept?.(route)) return;
     const url = new URL(route.request().url());
@@ -89,7 +93,11 @@ test("natural session exit refreshes runtime counts", async ({ page }) => {
   }, ws => { socket = ws; });
   await expect(page.getByTestId("nodes-status-btn")).toContainText("1 fwd");
   count = 0;
-  socket!.send(JSON.stringify({ type: "session_state_changed", session_id: "ended", state: "exited", exit_code: 0 }));
+  socket!.send(JSON.stringify({
+    type: "session_state_changed",
+    session_id: "ended",
+    facts: { generation: "g1", seq: 2, process: "exited", turn: "unknown", source: "none", exit_code: 0 },
+  }));
   await expect(page.getByTestId("nodes-status-btn")).toHaveText("Nodes");
 });
 
@@ -174,7 +182,13 @@ test("browser notification click returns to the originating custom Hub", async (
   let socket: WebSocketRoute | undefined;
   const project = { id: "original", name: "Original", archived: false, locations: [] };
   const session = { id: "session", title: "Source session", project_id: project.id, archived: false,
-    state: "running", node: { kind: "local" }, root_path: "/fixture", kind: "local_shell", cwd: "/fixture",
+    workload: "shell",
+    capabilities: {
+      fs_list: true, fs_read: true, fs_write: true, fs_raw: true,
+      fs_search: true, paste_image: true, git: true, forwards: false,
+    },
+    facts: { generation: "g1", seq: 1, process: "running", turn: "unknown", source: "none" },
+    node: { kind: "local" }, root_path: "/fixture", cwd: "/fixture",
     command: "sh", args: [], commands: [], repos: [], forwards: [] };
   await mockHub(page, async route => {
     const url = new URL(route.request().url());
@@ -223,7 +237,7 @@ test("unscoped, changed or deleted notification sources cannot select a differen
 
 for (const [label, healthPayload, expectedText] of [
   ["Node endpoint", { mode: "node" }, 'mode'],
-  ["incompatible protocol Hub", { protocol_version: 2 }, "Incompatible protocol v2"],
+  ["incompatible protocol Hub", { protocol_version: 3 }, "Incompatible protocol v3"],
 ] as const) {
   test(`rejects ${label} without issuing business or WS requests`, async ({ page }) => {
     const hubRequests: string[] = [];

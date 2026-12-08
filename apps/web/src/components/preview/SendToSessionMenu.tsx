@@ -1,7 +1,7 @@
 import { ClipboardCopy, Code2, MessageSquarePlus, Send } from "lucide-react";
 import { useEffect } from "react";
 import type { SessionSummary } from "../../generated";
-import { useDisplayState } from "../../utils/sessionStatus";
+import { sessionExitCode, useDisplayState } from "../../utils/sessionStatus";
 import { SessionStateGlyph } from "../SessionStateBadge";
 
 export interface SendToSessionContextMenuState {
@@ -156,12 +156,12 @@ export function SendToSessionMenu({
                 }}
               >
                 <span className="ctx-item-label">
-                  <SessionStateGlyph state={statusFor(sess)} exitCode={sess.exit_code} />
+                  <SessionStateGlyph state={statusFor(sess)} exitCode={sessionExitCode(sess)} />
                   <span>{sess.title}</span>
                 </span>
                 <span className="ctx-item-tags">
-                  {sess.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
-                  {sess.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
+                  {sess.node.kind === "ssh" && <span className="kbd">SSH</span>}
+                  {sess.node.kind === "remote_daemon" && <span className="kbd">NODE</span>}
                   {isDefault && <span className="kbd">active</span>}
                 </span>
               </button>

@@ -9,8 +9,8 @@ use harbor_core::discovery::discover_project_repos;
 use harbor_core::preset::builtin_presets;
 use harbor_protocol::{
     AgentHookRequest, CreateSessionRequest, NodeCreateSessionRequest, NodeRef,
-    PasteSessionRequest, Project, RestartSessionRequest, SessionState, SessionSummary,
-    UpdateSessionRequest, WsServerEvent,
+    PasteSessionRequest, ProcessState, Project, RestartSessionRequest, SessionCapabilities,
+    SessionSummary, UpdateSessionRequest, WsServerEvent,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -215,9 +215,7 @@ async fn spawn_resolved_session(
                 api_err(status, "invalid_path", msg)
             })?;
             let canonical_str = canonical.to_string_lossy().into_owned();
-            let repos = discover_project_repos(&canonical)
-                .map(|(_, r)| r)
-                .unwrap_or_default();
+            let repos = discover_project_repos(&canonical).unwrap_or_default();
             if commands.is_empty()
                 && let Ok(Some(cfg)) = load_project_config(&canonical)
             {
@@ -227,7 +225,6 @@ async fn spawn_resolved_session(
                 forced_session_id: forced_id,
                 node: NodeRef::Local,
                 root_path: canonical_str.clone(),
-                is_node_runtime: false,
                 title_locked: forced_id
                     .map(|id| state.is_session_title_locked(&id.to_string()))
                     .unwrap_or(false),
@@ -256,7 +253,6 @@ async fn spawn_resolved_session(
                 forced_session_id: forced_id,
                 node: ssh_node.clone(),
                 root_path: raw_path.clone(),
-                is_node_runtime: false,
                 title_locked: forced_id
                     .map(|id| state.is_session_title_locked(&id.to_string()))
                     .unwrap_or(false),
@@ -299,6 +295,8 @@ async fn spawn_resolved_session(
                 .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_spawn_error", msg))?;
             summary.commands = commands.clone();
             summary.forwards = forwards.clone();
+            summary.node = NodeRef::RemoteDaemon { endpoint: norm.clone() };
+            summary.capabilities = SessionCapabilities::for_node(&summary.node);
             state.nodes.register_session(global_id, &norm);
             summary
         }
@@ -310,7 +308,7 @@ async fn spawn_resolved_session(
         .filter(|s| !s.is_empty())
         .unwrap_or("location")
         .to_string();
-    state.record_project_location(
+    let location_changed = state.record_project_location(
         &project.id,
         &loc_label,
         &summary.node,
@@ -324,16 +322,14 @@ async fn spawn_resolved_session(
     // The PTY may already have exited before the initial database insert.
     if let Ok(id) = Uuid::parse_str(&summary.id)
         && let Some(live) = state.pty.session_summary(id)
-        && let Some(f) = live.facts
-        && f.process != harbor_protocol::ProcessState::Running
-        && summary
-            .facts
-            .as_ref()
-            .is_some_and(|initial| initial.generation == f.generation)
+        && live.facts.process != ProcessState::Running
+        && summary.facts.generation == live.facts.generation
     {
-        state.persist_terminal_facts(&summary.id, &f);
+        state.persist_terminal_facts(&summary.id, &live.facts);
     }
-    let _ = state.events_tx.send(WsServerEvent::ProjectsChanged);
+    if location_changed {
+        let _ = state.events_tx.send(WsServerEvent::ProjectsChanged);
+    }
     let _ = state.events_tx.send(WsServerEvent::SessionsChanged {
         project_id: project.id.clone(),
     });
@@ -371,18 +367,8 @@ async fn kill_live_session(
     }
     // A restarted Hub may know the owner from storage before its first successful list.
     let remote = state.nodes.client_for_session(uuid).or_else(|| {
-        let stored = state.get_stored_session(&uuid.to_string()).ok().flatten()?;
-        if stored
-            .facts
-            .as_ref()
-            .is_some_and(|f| f.process == harbor_protocol::ProcessState::Stopped)
-        {
-            return None;
-        }
-        match stored.node {
-            NodeRef::RemoteDaemon { endpoint } => Some(state.nodes.client_for(&endpoint)),
-            _ => None,
-        }
+        let endpoint = state.remote_owner_for_kill(&uuid.to_string())?;
+        Some(state.nodes.client_for(&endpoint))
     });
     if let Some(client) = remote {
         let killed = client
@@ -401,25 +387,20 @@ fn record_stopped(
     final_snapshot: Option<SessionSummary>,
 ) -> Result<(), ApiErr> {
     if let Some(final_snapshot) = final_snapshot {
-        summary.state = final_snapshot.state;
-        summary.exit_code = final_snapshot.exit_code;
         summary.facts = final_snapshot.facts;
-    } else if summary
-        .facts
-        .as_ref()
-        .is_none_or(|f| f.process == harbor_protocol::ProcessState::Running)
-    {
-        summary.state = SessionState::Stopped;
-        summary.exit_code = None;
-        summary.facts = None; // Legacy owner cannot supply a sequenced terminal fact.
+    } else if summary.facts.process == ProcessState::Running {
+        summary.facts.process = ProcessState::Stopped;
+        summary.facts.exit_code = None;
+        summary.facts.turn = harbor_protocol::TurnState::Unknown;
+        summary.facts.turn_id = None;
+        summary.facts.request_id = None;
+        summary.facts.seq += 1;
     }
     state
         .upsert_session(summary)
         .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
     let _ = state.events_tx.send(WsServerEvent::SessionStateChanged {
         session_id: summary.id.clone(),
-        state: summary.state,
-        exit_code: summary.exit_code,
         facts: summary.facts.clone(),
     });
     Ok(())
@@ -554,10 +535,11 @@ pub(super) async fn update_session(
     }
 
     if let Some(archived) = req.archived {
-        let _ = state.upsert_session(&summary);
         if archived && let Ok(uuid) = Uuid::parse_str(&id) {
             let (_, final_snapshot) = kill_live_session(&state, uuid).await?;
             record_stopped(&state, &mut summary, final_snapshot)?;
+        } else if state.get_stored_session(&id).ok().flatten().is_none() {
+            let _ = state.upsert_session(&summary);
         }
         let _ = state
             .set_session_archived(&id, archived)

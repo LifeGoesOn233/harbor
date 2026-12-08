@@ -247,7 +247,7 @@ export const PreviewStage = memo(function PreviewStage({
     target?.kind === "file" && !fileIsBinary && !fileTruncated && isCsvPath(fileRelPath),
   );
 
-  const canStreamRaw = Boolean(target?.kind === "file" && session && session.node.kind !== "ssh");
+  const canStreamRaw = Boolean(target?.kind === "file" && session?.capabilities.fs_raw);
   const isPdf = Boolean(canStreamRaw && isPdfPath(fileRelPath));
   const isVideo = Boolean(canStreamRaw && isVideoPath(fileRelPath));
   const isAudio = Boolean(canStreamRaw && isAudioPath(fileRelPath));
@@ -280,13 +280,12 @@ export const PreviewStage = memo(function PreviewStage({
       !isPdf &&
       !isVideo &&
       !isAudio &&
-      session &&
-      session.node.kind !== "ssh",
+      session?.capabilities.fs_write,
   );
 
   const liveSessionsList = useMemo(() => {
     if (targetSessions) return targetSessions;
-    if (session && session.state !== "stopped" && session.state !== "exited") {
+    if (session && session.facts.process === "running") {
       return [session];
     }
     return [];
@@ -305,7 +304,7 @@ export const PreviewStage = memo(function PreviewStage({
       fileIsBinary ||
       !fileRelPath ||
       !session?.id ||
-      session.node.kind === "ssh"
+      !session.capabilities.git
     ) {
       setLineChanges(null);
       return;
@@ -322,7 +321,7 @@ export const PreviewStage = memo(function PreviewStage({
     return () => {
       cancelled = true;
     };
-  }, [target?.kind, fileIsBinary, fileRelPath, session?.id, session?.node.kind, lineChangesRev]);
+  }, [target?.kind, fileIsBinary, fileRelPath, session?.id, session?.capabilities.git, lineChangesRev]);
 
   useEffect(() => {
     if (!lightbox) return;
@@ -357,14 +356,14 @@ export const PreviewStage = memo(function PreviewStage({
         }
         if (!session) return null;
         const resolved = resolveMarkdownHref(trimmed, fileRelPath, session);
-        if (resolved?.kind === "workspace" && session.node.kind !== "ssh") {
+        if (resolved?.kind === "workspace" && session.capabilities.fs_raw) {
           return harborApi.sessionRawFileUrl(session.id, resolved.relPath);
         }
         return null;
       },
     });
     return { __html, diagrams };
-  }, [isMarkdown, markdownMode, fileContent, fileRelPath, session?.id, session?.root_path, session?.cwd, session?.node.kind]);
+  }, [isMarkdown, markdownMode, fileContent, fileRelPath, session?.id, session?.root_path, session?.cwd, session?.capabilities.fs_raw]);
 
   useEffect(() => {
     const root = viewerRef.current;

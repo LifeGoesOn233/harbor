@@ -1,11 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, session, shell } from "electron";
 import { ensureDaemonRunning } from "./daemonBootstrap.mjs";
+import {
+  isAllowedMainWindowUrl,
+  isAllowedPermissionCheck,
+  isAllowedPermissionRequest,
+} from "./permissions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../..");
+const PROD_HTML_PATH = path.resolve(__dirname, "../../web/dist/index.html");
 
 const DAEMON_HOST = process.env.HARBOR_HOST || "127.0.0.1";
 const DAEMON_PORT = Number(process.env.HARBOR_PORT || 4747);
@@ -82,16 +88,13 @@ function createWindow() {
     win.webContents.send("harbor:win-maximized", false);
   });
 
-  const prodHtmlPath = path.resolve(__dirname, "../../web/dist/index.html");
+  const prodHtmlPath = PROD_HTML_PATH;
   const allowedEntryUrl = DEV_URL ? new URL(DEV_URL) : pathToFileURL(prodHtmlPath);
 
   win.webContents.on("will-navigate", (event, url) => {
     try {
       const target = new URL(url);
-      const isAllowed = DEV_URL
-        ? target.origin === allowedEntryUrl.origin
-        : target.protocol === "file:" && target.pathname === allowedEntryUrl.pathname;
-      if (isAllowed) return;
+      if (isAllowedMainWindowUrl(url, { devUrl: DEV_URL, prodHtmlPath })) return;
       event.preventDefault();
       if (target.protocol === "http:" || target.protocol === "https:") {
         void shell.openExternal(url);
@@ -166,6 +169,33 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    session.defaultSession.setPermissionCheckHandler(
+      (webContents, permission, requestingOrigin, details) =>
+        isAllowedPermissionCheck({
+          permission,
+          isMainWindow: Boolean(mainWindow && webContents === mainWindow.webContents),
+          mainFrameUrl: webContents?.getURL?.() || "",
+          requestingOrigin,
+          details,
+          devUrl: DEV_URL,
+          prodHtmlPath: PROD_HTML_PATH,
+        }),
+    );
+    session.defaultSession.setPermissionRequestHandler(
+      (webContents, permission, callback, details) => {
+        callback(
+          isAllowedPermissionRequest({
+            permission,
+            isMainWindow: Boolean(mainWindow && webContents === mainWindow.webContents),
+            mainFrameUrl: webContents?.getURL?.() || "",
+            details,
+            devUrl: DEV_URL,
+            prodHtmlPath: PROD_HTML_PATH,
+          }),
+        );
+      },
+    );
+
     const rendererAssets = new Map([
       [
         "/index.html",

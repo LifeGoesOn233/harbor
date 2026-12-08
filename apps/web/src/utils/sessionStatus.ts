@@ -1,19 +1,42 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import type { SessionSummary } from "../generated";
 
-export type DisplayState = SessionSummary["state"] | "needs_input" | "blocked" | "running" | "failed" | "interrupted" | "offline";
+export type DisplayState =
+  | "working"
+  | "waiting_approval"
+  | "idle"
+  | "done"
+  | "stopped"
+  | "exited"
+  | "needs_input"
+  | "blocked"
+  | "running"
+  | "failed"
+  | "interrupted"
+  | "offline";
 
 type ReadResults = Record<string, string>;
 export const SessionStatusContext = createContext<(s: SessionSummary) => DisplayState>(displayState);
 
 function resultKey(session: SessionSummary) {
-  const facts = session.facts;
-  return facts?.last_turn_outcome && `${facts.generation}/${facts.last_turn_outcome.id}`;
+  const outcome = session.facts.last_turn_outcome;
+  return outcome && `${session.facts.generation}/${outcome.id}`;
+}
+
+export function isSessionStopped(session: SessionSummary): boolean {
+  return session.facts.process !== "running";
+}
+
+export function isSessionLive(session: SessionSummary): boolean {
+  return session.facts.process === "running";
+}
+
+export function sessionExitCode(session: SessionSummary): number | null {
+  return session.facts.exit_code ?? null;
 }
 
 export function displayState(session: SessionSummary, readResults: ReadResults = {}): DisplayState {
   const facts = session.facts;
-  if (!facts) return session.state;
   if (facts.process !== "running") return facts.process;
   const result = facts.last_turn_outcome;
   switch (facts.turn) {

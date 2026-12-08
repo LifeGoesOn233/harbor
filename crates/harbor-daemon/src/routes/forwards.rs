@@ -6,13 +6,14 @@ use harbor_protocol::{NodeRef, PortForwardStatus};
 use crate::state::AppState;
 
 use super::sessions::resolve_session_summary;
-use super::{ApiErr, api_err};
+use super::{ApiErr, api_err, require_capability};
 
 pub(super) async fn list_session_forwards(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Vec<PortForwardStatus>>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.forwards, "forwards")?;
     match &session.node {
         NodeRef::Ssh { ssh_host } => {
             let list = state
@@ -27,7 +28,7 @@ pub(super) async fn list_session_forwards(
                 .await;
             Ok(Json(list))
         }
-        _ => Ok(Json(Vec::new())),
+        _ => Err(require_capability(false, "forwards").unwrap_err()),
     }
 }
 
@@ -36,12 +37,9 @@ pub(super) async fn start_session_forward(
     AxumPath((id, name)): AxumPath<(String, String)>,
 ) -> Result<Json<PortForwardStatus>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.forwards, "forwards")?;
     let NodeRef::Ssh { ssh_host } = &session.node else {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "not_ssh_session",
-            "Port forwarding requires an SSH session",
-        ));
+        return Err(require_capability(false, "forwards").unwrap_err());
     };
     let forward = session
         .forwards
@@ -73,12 +71,9 @@ pub(super) async fn stop_session_forward(
     AxumPath((id, name)): AxumPath<(String, String)>,
 ) -> Result<Json<PortForwardStatus>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.forwards, "forwards")?;
     let NodeRef::Ssh { ssh_host } = &session.node else {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "not_ssh_session",
-            "Port forwarding requires an SSH session",
-        ));
+        return Err(require_capability(false, "forwards").unwrap_err());
     };
     state
         .ssh

@@ -3,7 +3,6 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -11,8 +10,8 @@ use harbor_core::preset::builtin_presets;
 use harbor_core::ssh_config::{parse_ssh_target, ssh_target_cli_args};
 use harbor_protocol::{
     AgentHookRequest, CommandSpec, CreateSessionRequest, GitRepoRef, NodeRef, PortForwardSpec,
-    ProcessState, SessionKind, SessionState, SessionSummary, TurnResult, TurnSource, TurnState,
-    WsServerEvent,
+    ProcessState, SessionCapabilities, SessionState, SessionSummary, SessionWorkload, TurnResult,
+    TurnSource, TurnState, WsServerEvent,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::broadcast;
@@ -23,14 +22,12 @@ use crate::ssh::{shell_single_quote, ssh_control_args};
 use crate::turn::{TurnTracker, legacy};
 
 const MAX_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
-const IDLE_AFTER: Duration = Duration::from_secs(3);
 
 /// Execution target resolved for spawning a local, SSH, or Harbor Node PTY session.
 pub struct SpawnSessionTarget {
     pub forced_session_id: Option<Uuid>,
     pub node: NodeRef,
     pub root_path: String,
-    pub is_node_runtime: bool,
     pub title_locked: bool,
     pub repos: Vec<GitRepoRef>,
     pub commands: Vec<CommandSpec>,
@@ -41,22 +38,18 @@ struct SessionMeta {
     project_id: String,
     title: String,
     title_locked: bool,
-    kind: SessionKind,
+    workload: SessionWorkload,
     node: NodeRef,
     root_path: String,
     preset_id: Option<String>,
     command: String,
     args: Vec<String>,
     cwd: String,
-    state: SessionState,
-    exit_code: Option<i32>,
     repos: Vec<GitRepoRef>,
     commands: Vec<CommandSpec>,
     forwards: Vec<PortForwardSpec>,
     created_at: String,
-    last_output_at: Instant,
     tracker: TurnTracker,
-    published_seq: u64,
     primary_seen: bool,
     last_size: (u16, u16),
     in_alt_screen: bool,
@@ -80,16 +73,15 @@ impl ManagedSession {
             id: self.id.to_string(),
             project_id: m.project_id.clone(),
             title: m.title.clone(),
-            kind: m.kind,
+            workload: m.workload,
+            capabilities: SessionCapabilities::for_node(&m.node),
             node: m.node.clone(),
             root_path: m.root_path.clone(),
             preset_id: m.preset_id.clone(),
             command: m.command.clone(),
             args: m.args.clone(),
             cwd: m.cwd.clone(),
-            state: m.state,
-            facts: Some(m.tracker.facts.clone()),
-            exit_code: m.exit_code,
+            facts: m.tracker.facts.clone(),
             repos: m.repos.clone(),
             commands: m.commands.clone(),
             forwards: m.forwards.clone(),
@@ -111,45 +103,12 @@ pub struct PtyManager {
 
 impl PtyManager {
     pub fn new(events_tx: broadcast::Sender<WsServerEvent>, daemon_url: String) -> Self {
-        let mgr = Self {
+        Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             daemon_url,
             on_exit: None,
-        };
-        mgr.spawn_idle_watchdog();
-        mgr
-    }
-
-    fn spawn_idle_watchdog(&self) {
-        let sessions = self.sessions.clone();
-        let events_tx = self.events_tx.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                ticker.tick().await;
-                let snapshot: Vec<Arc<ManagedSession>> = {
-                    let map = sessions.lock().expect("sessions map lock");
-                    map.values().cloned().collect()
-                };
-                for s in snapshot {
-                    let mut m = s.meta.lock().expect("meta lock");
-                    if m.tracker.facts.process != ProcessState::Running {
-                        continue;
-                    }
-                    if m.tracker.facts.source == TurnSource::None
-                        && m.state == SessionState::Working
-                        && m.last_output_at.elapsed() >= IDLE_AFTER
-                    {
-                        m.state = SessionState::Idle;
-                        m.tracker.facts.seq += 1;
-                    }
-                    if m.published_seq != m.tracker.facts.seq {
-                        publish(&mut m, s.id, &events_tx);
-                    }
-                }
-            }
-        });
+        }
     }
 
     pub fn session_summary(&self, id: Uuid) -> Option<SessionSummary> {
@@ -182,7 +141,7 @@ impl PtyManager {
         };
         let has_ssh_remote = ssh_host_opt.is_some();
 
-        let (command, args, default_title, kind, spawn_cwd, display_cwd, stored_cmd, stored_args, effective_preset) =
+        let (command, args, default_title, workload, spawn_cwd, display_cwd, stored_cmd, stored_args, effective_preset) =
             if let Some(ssh_host) = ssh_host_opt {
                 let raw_cmd_opt = req
                     .command
@@ -227,9 +186,9 @@ impl PtyManager {
                     })
                     .unwrap_or_else(|_| ssh_host.clone());
 
-                let (summary_cmd, summary_preset) = match raw_cmd_opt {
-                    Some(raw) => (raw, None),
-                    None => (format!("ssh {ssh_host}"), Some("shell".to_string())),
+                let (summary_cmd, summary_preset, ssh_workload) = match raw_cmd_opt {
+                    Some(raw) => (raw, None, SessionWorkload::AgentCli),
+                    None => (format!("ssh {ssh_host}"), Some("shell".to_string()), SessionWorkload::Shell),
                 };
                 let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
 
@@ -237,7 +196,7 @@ impl PtyManager {
                     "ssh".to_string(),
                     ssh_args,
                     format!("SSH · {short_host}"),
-                    SessionKind::RemoteSshShell,
+                    ssh_workload,
                     fallback_cwd,
                     format!("{ssh_host}:{}", target.root_path),
                     summary_cmd,
@@ -251,23 +210,28 @@ impl PtyManager {
                     .as_deref()
                     .and_then(|id| presets.iter().find(|p| p.id == id));
 
-                let (command, args, default_title, local_kind, preset_id) =
+                let (command, args, default_title, workload, preset_id) =
                     if let Some(cmd) = req.command {
                         let args = req.args.unwrap_or_default();
                         let title = req.title.clone().unwrap_or_else(|| cmd.clone());
-                        (cmd, args, title, SessionKind::LocalAgentTui, req.preset_id)
+                        let wl = if req.preset_id.as_deref() == Some("shell") {
+                            SessionWorkload::Shell
+                        } else {
+                            SessionWorkload::AgentCli
+                        };
+                        (cmd, args, title, wl, req.preset_id)
                     } else if let Some(preset) = matched_preset {
                         let args = req.args.unwrap_or_else(|| preset.args.clone());
-                        let k = if preset.id == "shell" {
-                            SessionKind::LocalShell
+                        let wl = if preset.id == "shell" {
+                            SessionWorkload::Shell
                         } else {
-                            SessionKind::LocalAgentTui
+                            SessionWorkload::AgentCli
                         };
                         (
                             preset.command.clone(),
                             args,
                             preset.name.clone(),
-                            k,
+                            wl,
                             Some(preset.id.clone()),
                         )
                     } else {
@@ -276,16 +240,10 @@ impl PtyManager {
                             shell,
                             vec!["-l".into()],
                             "Shell".to_string(),
-                            SessionKind::LocalShell,
+                            SessionWorkload::Shell,
                             Some("shell".to_string()),
                         )
                     };
-
-                let kind = if target.is_node_runtime {
-                    SessionKind::RemoteNodePty
-                } else {
-                    local_kind
-                };
 
                 let root_dir = PathBuf::from(&target.root_path);
                 let cwd = resolve_cwd(&root_dir, req.cwd_rel.as_deref())?;
@@ -295,7 +253,7 @@ impl PtyManager {
                     command.clone(),
                     args.clone(),
                     default_title,
-                    kind,
+                    workload,
                     cwd,
                     display_cwd,
                     command,
@@ -366,22 +324,18 @@ impl PtyManager {
                 project_id: req.project_id.clone(),
                 title,
                 title_locked: target.title_locked,
-                kind,
+                workload,
                 node: target.node,
                 root_path: target.root_path,
                 preset_id: effective_preset,
                 command: stored_cmd,
                 args: stored_args,
                 cwd: display_cwd,
-                state: SessionState::Working,
-                exit_code: None,
                 repos: target.repos,
                 commands: target.commands,
                 forwards: target.forwards,
                 created_at,
-                last_output_at: Instant::now(),
                 tracker: TurnTracker::new(generation),
-                published_seq: 0,
                 primary_seen: false,
                 last_size: (cols, rows),
                 in_alt_screen: false,
@@ -399,9 +353,6 @@ impl PtyManager {
             let mut map = self.sessions.lock().expect("sessions map lock");
             map.insert(id, session.clone());
         }
-        let _ = self.events_tx.send(WsServerEvent::SessionsChanged {
-            project_id: req.project_id,
-        });
 
         // Dedicated OS thread for blocking PTY reads -> non-blocking Tokio broadcast + L2 OSC scan
         let on_exit = self.on_exit.clone();
@@ -454,8 +405,6 @@ impl PtyManager {
                 if !reader_session.killed_explicitly.load(Ordering::SeqCst) {
                     let mut m = reader_session.meta.lock().expect("meta lock");
                     if m.tracker.facts.process == ProcessState::Running {
-                        m.state = SessionState::Exited;
-                        m.exit_code = exit_code;
                         m.tracker.terminate(ProcessState::Exited, exit_code);
                         if let Some(save) = on_exit {
                             save(id, &m.tracker.facts);
@@ -635,7 +584,7 @@ impl PtyManager {
         let Some(session) = map.get(&id).cloned() else {
             return Ok(None);
         };
-        let project_id = {
+        {
             let mut m = session.meta.lock().expect("meta lock");
             if m.tracker.facts.process == ProcessState::Running {
                 session
@@ -645,15 +594,10 @@ impl PtyManager {
                     .kill()
                     .map_err(|e| format!("PTY stop failed: {e}"))?;
                 session.killed_explicitly.store(true, Ordering::SeqCst);
-                m.state = SessionState::Stopped;
                 m.tracker.terminate(ProcessState::Stopped, None);
-                publish(&mut m, id, &self.events_tx);
             }
-            m.project_id.clone()
-        };
+        }
         map.remove(&id);
-        drop(map);
-        let _ = self.events_tx.send(WsServerEvent::SessionsChanged { project_id });
         Ok(Some(session.summary()))
     }
 
@@ -690,19 +634,12 @@ fn activity(m: &mut SessionMeta, input: bool) {
         return;
     }
     m.tracker.activity(input, Utc::now().timestamp_millis());
-    m.last_output_at = Instant::now();
-    if m.tracker.facts.source == TurnSource::None {
-        m.state = SessionState::Working;
-    }
 }
 
 fn publish(m: &mut SessionMeta, id: Uuid, tx: &broadcast::Sender<WsServerEvent>) {
-    m.published_seq = m.tracker.facts.seq;
     let _ = tx.send(WsServerEvent::SessionStateChanged {
         session_id: id.to_string(),
-        state: m.state,
-        exit_code: m.exit_code,
-        facts: Some(m.tracker.facts.clone()),
+        facts: m.tracker.facts.clone(),
     });
 }
 
@@ -760,7 +697,6 @@ fn semantic(
     if before == m.tracker.facts.seq {
         return;
     }
-    m.state = legacy(turn);
     publish(m, id, tx);
     if notify {
         let body = message
@@ -781,7 +717,14 @@ fn semantic(
                 }
                 .into()
             });
-        emit_session_notification(tx, id, m.project_id.clone(), m.title.clone(), body, m.state);
+        emit_session_notification(
+            tx,
+            id,
+            m.project_id.clone(),
+            m.title.clone(),
+            body,
+            legacy(turn),
+        );
     }
 }
 
@@ -846,7 +789,7 @@ fn dispatch_osc_event(
                     m.project_id.clone(),
                     title.unwrap_or_else(|| m.title.clone()),
                     body,
-                    m.state,
+                    legacy(m.tracker.facts.turn),
                 );
             }
         }
@@ -856,8 +799,7 @@ fn dispatch_osc_event(
         } => {
             let changed = {
                 let mut m = session.meta.lock().expect("meta lock");
-                let allowed_source =
-                    osc_title_allowed(m.kind, m.preset_id.as_deref(), explicit);
+                let allowed_source = osc_title_allowed(m.workload, explicit);
                 if !allowed_source
                     || m.tracker.facts.process != ProcessState::Running
                     || m.title_locked
@@ -879,13 +821,8 @@ fn dispatch_osc_event(
     }
 }
 
-fn osc_title_allowed(kind: SessionKind, preset_id: Option<&str>, explicit: bool) -> bool {
-    explicit
-        || kind == SessionKind::LocalAgentTui
-        || (matches!(
-            kind,
-            SessionKind::RemoteNodePty | SessionKind::RemoteSshShell
-        ) && preset_id != Some("shell"))
+fn osc_title_allowed(workload: SessionWorkload, explicit: bool) -> bool {
+    explicit || workload == SessionWorkload::AgentCli
 }
 
 fn resolve_cwd(project_root: &Path, cwd_rel: Option<&str>) -> Result<PathBuf, String> {
@@ -938,13 +875,15 @@ fn detect_alt_screen_transition(bytes: &[u8]) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use harbor_protocol::SessionKind;
+    use std::time::Duration;
+
+    use harbor_protocol::SessionWorkload;
 
     use super::{detect_alt_screen_transition, osc_title_allowed};
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn redraw_watchdog_input_and_stale_hook_do_not_change_a_turn() {
+    async fn io_activity_and_stale_hook_do_not_corrupt_a_turn_or_flood_ws() {
         use super::*;
         let (tx, mut rx) = broadcast::channel(64);
         let manager = PtyManager::new(tx, String::new());
@@ -956,7 +895,6 @@ mod tests {
                         forced_session_id: Some(id),
                         node: NodeRef::Local,
                         root_path: "/tmp".into(),
-                        is_node_runtime: false,
                         title_locked: false,
                         repos: vec![],
                         commands: vec![],
@@ -969,7 +907,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        let first = spawn("/bin/cat", &[]).facts.unwrap();
+        let first = spawn("/bin/cat", &[]).facts;
         let mut hook: AgentHookRequest = serde_json::from_value(serde_json::json!({"session_id":id.to_string(),"state":"working","generation":first.generation})).unwrap();
         manager.apply_hook_state(id, &hook).unwrap();
         hook.state = SessionState::WaitingApproval;
@@ -988,12 +926,17 @@ mod tests {
                 message: None,
             },
         );
+        // Drain semantic events produced by hooks above.
+        while rx.try_recv().is_ok() {}
+        let seq_before_io = manager.list_sessions(None).remove(0).facts.seq;
         manager.write_input(id, b"\x1b[A\x1b\r").unwrap();
         manager.bracketed_paste(id, "draft", false).unwrap();
-        tokio::time::sleep(IDLE_AFTER + Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Raw PTY I/O must NOT increment facts.seq or broadcast SessionStateChanged!
+        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
         let snapshot = manager.list_sessions(None).remove(0);
-        assert_eq!(snapshot.state, SessionState::WaitingApproval);
-        let f = snapshot.facts.unwrap();
+        let f = snapshot.facts;
+        assert_eq!(f.seq, seq_before_io);
         assert_eq!(f.turn, TurnState::Approval);
         let activity = f.activity.unwrap();
         assert!(activity.last_input_ms.is_some() && activity.last_output_ms.is_some());
@@ -1013,28 +956,20 @@ mod tests {
             }
         }
         assert_eq!(ends, 1);
-        let stopped = manager.kill_session(id).unwrap().unwrap().facts.unwrap();
+        let stopped = manager.kill_session(id).unwrap().unwrap().facts;
         assert_eq!(stopped.process, ProcessState::Stopped);
         assert!(stopped.last_turn_outcome.is_some());
-        let second = spawn("/bin/sh", &["-c", "read line; exit 7"])
-            .facts
-            .unwrap();
+        let second = spawn("/bin/sh", &["-c", "read line; exit 7"]).facts;
         assert_ne!(first.generation, second.generation);
         manager.apply_hook_state(id, &hook).unwrap();
-        assert_eq!(
-            manager.list_sessions(None)[0].facts.as_ref().unwrap().turn,
-            TurnState::Unknown
-        );
+        assert_eq!(manager.list_sessions(None)[0].facts.turn, TurnState::Unknown);
         manager.write_input(id, b"exit\r").unwrap();
         let exited = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if let WsServerEvent::SessionStateChanged {
-                    state: SessionState::Exited,
-                    facts: Some(f),
-                    ..
-                } = rx.recv().await.unwrap()
+                if let WsServerEvent::SessionStateChanged { facts, .. } = rx.recv().await.unwrap()
+                    && facts.process == ProcessState::Exited
                 {
-                    break f;
+                    break facts;
                 }
             }
         })
@@ -1046,10 +981,7 @@ mod tests {
         assert!(exited.last_turn_outcome.is_none());
         hook.generation = Some(second.generation);
         manager.apply_hook_state(id, &hook).unwrap();
-        assert_eq!(
-            manager.list_sessions(None)[0].facts.as_ref().unwrap(),
-            &exited
-        );
+        assert_eq!(manager.list_sessions(None)[0].facts, exited);
     }
 
     #[test]
@@ -1061,26 +993,9 @@ mod tests {
     }
 
     #[test]
-    fn allows_implicit_osc_titles_for_remote_agent_sessions() {
-        assert!(osc_title_allowed(
-            SessionKind::RemoteNodePty,
-            Some("claude-code"),
-            false
-        ));
-        assert!(osc_title_allowed(
-            SessionKind::RemoteSshShell,
-            Some("codex"),
-            false
-        ));
-        assert!(!osc_title_allowed(
-            SessionKind::RemoteNodePty,
-            Some("shell"),
-            false
-        ));
-        assert!(osc_title_allowed(
-            SessionKind::RemoteNodePty,
-            Some("shell"),
-            true
-        ));
+    fn allows_implicit_osc_titles_for_agent_workloads() {
+        assert!(osc_title_allowed(SessionWorkload::AgentCli, false));
+        assert!(!osc_title_allowed(SessionWorkload::Shell, false));
+        assert!(osc_title_allowed(SessionWorkload::Shell, true));
     }
 }

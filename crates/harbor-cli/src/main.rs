@@ -193,8 +193,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     for s in sessions {
                         println!(
-                            "{}  [{:?}]  {}  ({})  cwd={}",
-                            s.id, s.state, s.title, s.command, s.cwd
+                            "{}  [{:?}/{:?}]  {}  ({})  cwd={}",
+                            s.id, s.facts.process, s.facts.turn, s.title, s.command, s.cwd
                         );
                     }
                 }

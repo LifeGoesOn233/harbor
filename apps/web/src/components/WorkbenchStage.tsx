@@ -1,4 +1,5 @@
 import { FileContextActions } from "./FileContextActions";
+import { displayState, isSessionLive, isSessionStopped, sessionExitCode } from "../utils/sessionStatus";
 import { ViewportContextMenu } from "./ViewportContextMenu";
 import {
   Archive,
@@ -294,7 +295,7 @@ export function WorkbenchStage({
   const menuFileOwner = tabContextMenu ? sessionMap.get(tabContextMenu.tab.sessionId) : undefined;
 
   const liveProjectSessions = useMemo(
-    () => sessions.filter((s) => s.state !== "stopped" && s.state !== "exited"),
+    () => sessions.filter((s) => isSessionLive(s)),
     [sessions],
   );
 
@@ -650,11 +651,7 @@ export function WorkbenchStage({
     const activeTab = activeTabInPane(pane);
     const activeTerminalSession =
       activeTab?.kind === "terminal" ? (sessionMap.get(activeTab.sessionId) ?? null) : null;
-    const canStopActive = Boolean(
-      activeTerminalSession &&
-        activeTerminalSession.state !== "stopped" &&
-        activeTerminalSession.state !== "exited",
-    );
+    const canStopActive = Boolean(activeTerminalSession && isSessionLive(activeTerminalSession));
 
     const dropState = dropHover?.paneId === pane.id ? dropHover.zone : null;
     const bodyDroppable = canDropOnBody(pane);
@@ -715,7 +712,7 @@ export function WorkbenchStage({
                     aria-selected={isActive}
                     className={`tab-btn ${isActive ? "active" : ""} ${isEphemeral ? "wb-tab-ephemeral" : ""} ${isDraggingThis ? "dragging" : ""}`}
                     data-session-id={s.id}
-                    data-session-state={s.state}
+                    data-session-state={displayState(s)}
                     data-session-status={status}
                     data-pane-tab={tab.id}
                     data-tab-preview={isEphemeral ? "true" : "false"}
@@ -785,7 +782,7 @@ export function WorkbenchStage({
                     }}
                     title={`${s.title} — ${s.command} (${s.cwd})${isEphemeral ? " (Preview — double-click to keep open)" : ""}\n${sessionStateDescription(s, status)}`}
                   >
-                    <SessionStateGlyph state={status} exitCode={s.exit_code} />
+                    <SessionStateGlyph state={status} exitCode={sessionExitCode(s)} />
                     {editingTab?.id === s.id ? (
                       <input
                         className="inline-rename-input"
@@ -824,8 +821,8 @@ export function WorkbenchStage({
                     {needsAttention(status) && (
                       <SessionStatePill state={status} />
                     )}
-                    {s.kind === "remote_ssh_shell" && <span className="kbd">SSH</span>}
-                    {s.kind === "remote_node_pty" && <span className="kbd">NODE</span>}
+                    {s.node.kind === "ssh" && <span className="kbd">SSH</span>}
+                    {s.node.kind === "remote_daemon" && <span className="kbd">NODE</span>}
                     <button
                       type="button"
                       className="icon-btn tab-close-btn"
@@ -1325,7 +1322,7 @@ export function WorkbenchStage({
               </button>
               {(() => {
                 const s = sessionMap.get(tabContextMenu.tab.sessionId);
-                if (!s || s.state === "stopped" || s.state === "exited") return null;
+                if (!s || isSessionStopped(s)) return null;
                 return (
                   <button
                     type="button"

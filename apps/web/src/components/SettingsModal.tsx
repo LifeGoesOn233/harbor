@@ -13,6 +13,10 @@ import {
   SHORTCUT_DEFINITIONS,
   TERMINAL_LOCAL_SHORTCUTS,
 } from "../utils/shortcuts";
+import {
+  discoverLocalFontsWithSource,
+  type LocalFontDiscoverySource,
+} from "../utils/localFonts";
 import { getTerminalTheme, TERMINAL_THEMES } from "../utils/terminalThemes";
 
 type SettingsTab = "appearance" | "shortcuts";
@@ -20,7 +24,6 @@ type SettingsTab = "appearance" | "shortcuts";
 interface SettingsModalProps {
   open: boolean;
   appearance: AppearanceSettings;
-  systemFonts: string[];
   initialTab?: SettingsTab;
   onChange: (next: AppearanceSettings) => void;
   onClose: () => void;
@@ -29,24 +32,50 @@ interface SettingsModalProps {
 export function SettingsModal({
   open,
   appearance,
-  systemFonts,
   initialTab = "appearance",
   onChange,
   onClose,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [localFonts, setLocalFonts] = useState<string[]>([]);
+  const [fontSource, setFontSource] = useState<LocalFontDiscoverySource | null>(null);
   const isMac = isMacPlatform();
 
   useEffect(() => {
-    if (open) setActiveTab(initialTab);
+    if (!open) return;
+    setActiveTab(initialTab);
+    let cancelled = false;
+    void discoverLocalFontsWithSource().then((result) => {
+      if (!cancelled) {
+        setLocalFonts(result.fonts);
+        setFontSource(result.source);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [open, initialTab]);
 
   const recommendedFonts = useMemo(() => {
-    const monoOrNerd = systemFonts.filter((name) =>
+    const monoOrNerd = localFonts.filter((name) =>
       /(nerd|nf|mono|code|consolas|menlo|iosevka|fira|meslo|hack|sarasa)/i.test(name),
     );
     return monoOrNerd.slice(0, 8);
-  }, [systemFonts]);
+  }, [localFonts]);
+
+  const uiFontOptions = useMemo(() => {
+    const defaults = ["system-ui", "sans-serif", "serif", "monospace"];
+    const seen = new Set(defaults.map((f) => f.toLowerCase()));
+    const merged = [...defaults];
+    for (const font of localFonts) {
+      const key = font.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(font);
+      }
+    }
+    return merged;
+  }, [localFonts]);
 
   useEffect(() => {
     if (!open) return;
@@ -148,30 +177,46 @@ export function SettingsModal({
             placeholder='"Maple Mono NF CN", "JetBrainsMono Nerd Font", monospace'
           />
           <datalist id="harbor-system-fonts">
-            {systemFonts.map((font) => (
+            {localFonts.map((font) => (
               <option key={font} value={formatFontStackChoice(font)}>
                 {font}
               </option>
             ))}
           </datalist>
           {recommendedFonts.length > 0 && (
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
-              {recommendedFonts.map((font) => {
-                const isSelected = appearance.terminalFontFamily
-                  .toLowerCase()
-                  .includes(font.toLowerCase());
-                return (
-                  <button
-                    key={font}
-                    type="button"
-                    className={`location-chip ${isSelected ? "active" : ""}`}
-                    onClick={() => setPatch({ terminalFontFamily: formatFontStackChoice(font) })}
-                    title={`Use ${font} with Nerd Font & CJK fallbacks`}
-                  >
-                    {font}
-                  </button>
-                );
-              })}
+            <div style={{ marginTop: 4 }}>
+              {fontSource && (
+                <div
+                  data-testid="settings-font-source"
+                  style={{
+                    fontSize: "var(--ui-text-11)",
+                    color: "var(--text-muted)",
+                    marginBottom: 4,
+                  }}
+                >
+                  {fontSource === "installed"
+                    ? "Installed local fonts"
+                    : "Suggested fonts (local font enumeration unavailable)"}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {recommendedFonts.map((font) => {
+                  const isSelected = appearance.terminalFontFamily
+                    .toLowerCase()
+                    .includes(font.toLowerCase());
+                  return (
+                    <button
+                      key={font}
+                      type="button"
+                      className={`location-chip ${isSelected ? "active" : ""}`}
+                      onClick={() => setPatch({ terminalFontFamily: formatFontStackChoice(font) })}
+                      title={`Use ${font} with Nerd Font & CJK fallbacks`}
+                    >
+                      {font}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
@@ -320,10 +365,9 @@ export function SettingsModal({
               style={{ flex: 1, minWidth: 0 }}
             />
             <datalist id="harbor-ui-fonts">
-              <option value="system-ui" />
-              <option value="sans-serif" />
-              <option value="serif" />
-              <option value="monospace" />
+              {uiFontOptions.map((font) => (
+                <option key={font} value={font} />
+              ))}
             </datalist>
             <button
               type="button"

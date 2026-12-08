@@ -907,9 +907,13 @@ test.describe("Harbor Web Workbench", () => {
       }));
       const project = { id: "same-path", name: "Same path", locations, archived: false, pinned: false };
       const node = kind === "ssh" ? nodes[1] : { kind, endpoint: "builder-b:4748///" };
+      const capabilities = kind === "ssh"
+        ? { fs_list: true, fs_read: true, fs_write: false, fs_raw: false, fs_search: false, paste_image: false, git: false, forwards: true }
+        : { fs_list: true, fs_read: true, fs_write: true, fs_raw: true, fs_search: true, paste_image: true, git: true, forwards: false };
       const session = { id: "origin", project_id: project.id, title: "Origin", node, root_path: root,
-        kind: kind === "ssh" ? "remote_ssh_shell" : "remote_node_pty", state: "idle", archived: false,
-        args: [], commands: [], repos: [], forwards: [], command: "sh", cwd: root, exit_code: null };
+        workload: "shell", capabilities,
+        facts: { generation: "g1", seq: 1, process: "running", turn: "idle", source: "none" },
+        archived: false, args: [], commands: [], repos: [], forwards: [], command: "sh", cwd: root };
       await page.route("**/api/projects", route => route.fulfill({ json: [project] }));
       await page.route("**/api/sessions", route => route.request().method() === "POST"
         ? route.fulfill({ status: 400, json: { message: "Test captured launch" } })

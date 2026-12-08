@@ -21,7 +21,7 @@ import { ProjectIcon, ProjectIconDialog } from "./ProjectIcon";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
 import { SessionStateGlyph, SessionStatePill, sessionStateDescription } from "./SessionStateBadge";
 
-import { needsAttention, useDisplayState, type DisplayState } from "../utils/sessionStatus";
+import { displayState, isSessionStopped, needsAttention, sessionExitCode, useDisplayState, type DisplayState } from "../utils/sessionStatus";
 
 type SidebarViewMode = "projects" | "states" | "archived";
 
@@ -275,7 +275,9 @@ export const LeftSidebar = memo(function LeftSidebar({
   const renderSessionRow = (s: SessionSummary, opts?: { showProject?: boolean }) => {
     const locMeta = sessionLocationMeta(s);
     const status = statusFor(s);
-    const isStopped = s.state === "stopped" || s.state === "exited";
+    const baseState = displayState(s);
+    const exitCode = sessionExitCode(s);
+    const isStopped = isSessionStopped(s);
     const projName = opts?.showProject ? projectMap.get(s.project_id)?.name : undefined;
     return (
       <div
@@ -284,7 +286,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         tabIndex={0}
         className={`sidebar-session-row ${s.id === activeSessionId ? "active" : ""}`}
         data-session-id={s.id}
-        data-session-state={s.state}
+        data-session-state={baseState}
         data-session-status={status}
         data-session-archived={s.archived ? "true" : "false"}
         draggable={editing?.id !== s.id && !s.archived && s.project_id === activeProjectId}
@@ -330,7 +332,7 @@ export const LeftSidebar = memo(function LeftSidebar({
               flex: "1 1 auto",
             }}
           >
-            <SessionStateGlyph state={status} exitCode={s.exit_code} />
+            <SessionStateGlyph state={status} exitCode={exitCode} />
             {editing?.kind === "session" && editing.id === s.id ? (
               <input
                 className="inline-rename-input"
@@ -363,7 +365,7 @@ export const LeftSidebar = memo(function LeftSidebar({
             {locMeta.badge && <span className="kbd">{locMeta.badge}</span>}
           </span>
           <span className="session-state-pill-wrap">
-            <SessionStatePill state={status} exitCode={s.exit_code} />
+            <SessionStatePill state={status} exitCode={exitCode} />
           </span>
           <span className="row-action-tray">
             <button
@@ -640,7 +642,7 @@ export const LeftSidebar = memo(function LeftSidebar({
             const workingCount = projectSessions.filter((s) => statusFor(s) === "working").length;
             const doneCount = projectSessions.filter((s) => statusFor(s) === "done").length;
             const errCount = projectSessions.filter(
-              (s) => s.state === "exited" && s.exit_code !== null && s.exit_code !== 0,
+              (s) => s.facts.process === "exited" && (s.facts.exit_code ?? 0) !== 0,
             ).length;
             const primaryLoc = project.locations[0]?.root_path ?? project.name;
             const isDragging = dragProjectId === project.id;
@@ -980,7 +982,7 @@ export const LeftSidebar = memo(function LeftSidebar({
               >
                 Rename Session
               </MenuAction>
-              {(ctxMenu.session.state === "stopped" || ctxMenu.session.state === "exited") && (
+              {isSessionStopped(ctxMenu.session) && (
                 <MenuAction
                   icon={RotateCcw}
                   onClick={() => {

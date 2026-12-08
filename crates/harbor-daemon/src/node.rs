@@ -29,7 +29,7 @@ use harbor_protocol::{
     GitDiscardRequest, GitFileLineChangesResponse, GitLogResponse, GitStageRequest,
     GitStructuredDiffResponse, GitSyncRequest, HealthResponse, NodeCreateSessionRequest,
     NodeDiscoverResponse, NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse,
-    SessionFacts, SessionState, SessionSummary, WsClientEvent, WsServerEvent,
+    SessionCapabilities, SessionFacts, SessionSummary, WsClientEvent, WsServerEvent,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -54,7 +54,7 @@ pub struct NodeRuntime {
 
 impl NodeRuntime {
     pub fn open(data_dir: PathBuf, daemon_url: String) -> Self {
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, _) = broadcast::channel(1024);
         let pty = PtyManager::new(events_tx.clone(), daemon_url);
         Self {
             data_dir,
@@ -154,9 +154,9 @@ async fn node_discover(
             format!("Remote path '{}' is not a directory", q.root_path),
         ));
     }
-    let (layout_kind, repos) = discover_project_repos(&root)
+    let repos = discover_project_repos(&root)
         .map_err(|e| node_err(StatusCode::INTERNAL_SERVER_ERROR, "discover_error", e.to_string()))?;
-    Ok(Json(NodeDiscoverResponse { layout_kind, repos }))
+    Ok(Json(NodeDiscoverResponse { repos }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -290,7 +290,7 @@ async fn node_git_status(
     Query(q): Query<NodeGitStatusQuery>,
 ) -> Result<Json<ProjectGitStatusResponse>, (StatusCode, Json<ApiError>)> {
     let root = PathBuf::from(&q.root_path);
-    let (_, discovered) = discover_project_repos(&root)
+    let discovered = discover_project_repos(&root)
         .map_err(|e| node_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))?;
     let repos = collect_project_git_status(&root, &discovered)
         .await
@@ -498,7 +498,7 @@ async fn node_create_session(
 
     let root = PathBuf::from(&req.root_path);
     let repos = if root.is_dir() {
-        discover_project_repos(&root).map(|(_, r)| r).unwrap_or_default()
+        discover_project_repos(&root).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -507,7 +507,6 @@ async fn node_create_session(
         forced_session_id,
         node: NodeRef::Local,
         root_path: req.root_path.clone(),
-        is_node_runtime: true,
         title_locked: false,
         repos,
         commands: Vec::new(),
@@ -612,8 +611,6 @@ const MAX_PENDING_GENERATIONS: usize = 256;
 
 struct PendingState {
     id: String,
-    state: SessionState,
-    code: Option<i32>,
     facts: SessionFacts,
 }
 
@@ -625,83 +622,107 @@ struct NodeSnapshots {
 }
 
 impl NodeSnapshots {
-    fn observe(
-        &mut self,
-        id: &str,
-        state: SessionState,
-        code: Option<i32>,
-        facts: &Option<SessionFacts>,
-    ) -> bool {
+    fn observe(&mut self, id: &str, facts: &SessionFacts) -> bool {
         let session = self.sessions.get_mut(id);
         let unknown_session = session.is_none();
         if let Some(s) = session {
-            let different_generation = matches!((&s.facts, facts), (Some(old), Some(new)) if old.generation != new.generation);
+            let different_generation = s.facts.generation != facts.generation;
             if !different_generation {
-                if matches!((&s.facts, facts), (Some(old), Some(new)) if old.seq > new.seq) {
+                if s.facts.seq > facts.seq {
                     return false;
                 }
-                s.state = state;
-                s.exit_code = code;
-                s.facts.clone_from(facts);
+                s.facts = facts.clone();
                 return true;
             }
         }
-        if let Some(f) = facts {
-            if let Some(i) = self.pending.iter().position(|p| {
-                p.id == id && p.facts.generation == f.generation
-            }) {
-                if self.pending[i].facts.seq >= f.seq {
-                    return false;
-                }
-                self.pending.remove(i);
-            } else if self.pending.len() == MAX_PENDING_GENERATIONS {
-                self.pending.pop_front();
+        if let Some(i) = self
+            .pending
+            .iter()
+            .position(|p| p.id == id && p.facts.generation == facts.generation)
+        {
+            if self.pending[i].facts.seq >= facts.seq {
+                return false;
             }
-            self.pending.push_back(PendingState {
-                id: id.into(),
-                state,
-                code,
-                facts: f.clone(),
-            });
+            self.pending.remove(i);
+        } else if self.pending.len() == MAX_PENDING_GENERATIONS {
+            self.pending.pop_front();
         }
+        self.pending.push_back(PendingState {
+            id: id.into(),
+            facts: facts.clone(),
+        });
         unknown_session
     }
 
     fn reconcile(&mut self, s: &mut SessionSummary) {
-        if let Some(f) = &s.facts {
-            let same_generation = self.sessions.get(&s.id).and_then(|prev| prev.facts.as_ref())
-                .is_some_and(|prev| prev.generation == f.generation);
-            let mut latest = None;
-            self.pending.retain(|p| {
-                if p.id != s.id {
-                    return true;
-                }
-                if p.facts.generation != f.generation {
-                    // An in-flight snapshot can still describe the previously cached generation.
-                    return same_generation;
-                }
-                if p.facts.seq > f.seq {
-                    latest = Some((p.state, p.code, p.facts.clone()));
-                }
-                false
-            });
-            if let Some((state, code, facts)) = latest {
-                s.state = state;
-                s.exit_code = code;
-                s.facts = Some(facts);
+        let same_generation = self
+            .sessions
+            .get(&s.id)
+            .is_some_and(|prev| prev.facts.generation == s.facts.generation);
+        let mut latest: Option<SessionFacts> = None;
+        self.pending.retain(|p| {
+            if p.id != s.id {
+                return true;
             }
-            if let Some(prev) = self.sessions.get(&s.id)
-                && let (Some(a), Some(b)) = (&prev.facts, &s.facts)
-                && a.generation == b.generation
-                && a.seq > b.seq
-            {
-                s.state = prev.state;
-                s.exit_code = prev.exit_code;
-                s.facts.clone_from(&prev.facts);
+            if p.facts.generation != s.facts.generation {
+                // An in-flight snapshot can still describe the previously cached generation.
+                return same_generation;
             }
+            if p.facts.seq > s.facts.seq {
+                latest = Some(p.facts.clone());
+            }
+            false
+        });
+        if let Some(facts) = latest {
+            s.facts = facts;
+        }
+        if let Some(prev) = self.sessions.get(&s.id)
+            && prev.facts.generation == s.facts.generation
+            && prev.facts.seq > s.facts.seq
+        {
+            s.facts = prev.facts.clone();
         }
     }
 }
+
+/// Shared helper to read and validate the initial `Hello` frame on a Hub→Node WS connection.
+async fn read_node_hello<S>(stream: &mut S) -> Result<u32, String>
+where
+    S: futures_util::Stream<
+            Item = Result<TungsteniteMsg, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = stream.next().await {
+            match frame {
+                Ok(TungsteniteMsg::Text(txt)) => {
+                    let evt = serde_json::from_str::<WsServerEvent>(&txt)
+                        .map_err(|e| format!("Invalid Node hello payload: {e}"))?;
+                    if let WsServerEvent::Hello { protocol_version, .. } = evt {
+                        return Ok(protocol_version);
+                    }
+                    return Err("Expected Hello frame from Node WebSocket".to_string());
+                }
+                Ok(TungsteniteMsg::Ping(_) | TungsteniteMsg::Pong(_)) => continue,
+                Ok(TungsteniteMsg::Close(cf)) => {
+                    let reason = cf.map(|c| c.reason.to_string()).unwrap_or_default();
+                    return Err(if reason.is_empty() {
+                        "Node WebSocket closed before Hello".to_string()
+                    } else {
+                        reason
+                    });
+                }
+                Ok(_) => return Err("Unexpected binary frame before Node Hello".to_string()),
+                Err(e) => return Err(format!("Node WebSocket handshake error: {e}")),
+            }
+        }
+        Err("Node WebSocket closed before Hello".to_string())
+    })
+    .await
+    .map_err(|_| "Timed out waiting for Node WebSocket Hello".to_string())?
+}
+
+const NODE_RESYNC_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Deduplicated Hub-side client for one remote `harbor-daemon --mode node` instance.
 pub struct RemoteNodeClient {
@@ -716,6 +737,30 @@ pub struct RemoteNodeClient {
 }
 
 impl RemoteNodeClient {
+    async fn sync_sessions_and_notify(
+        control_requests: &Mutex<()>,
+        control_http: &reqwest::Client,
+        control_endpoint: &str,
+        snapshots_task: &StdMutex<NodeSnapshots>,
+        events_tx: &broadcast::Sender<WsServerEvent>,
+    ) -> Result<(), String> {
+        let _request = control_requests.lock().await;
+        let old_projects: HashSet<_> = snapshots_task
+            .lock()
+            .expect("node snapshots")
+            .sessions
+            .values()
+            .map(|s| s.project_id.clone())
+            .collect();
+        let fresh = Self::fetch_sessions(control_http, control_endpoint, snapshots_task).await?;
+        let mut projects = old_projects;
+        projects.extend(fresh.into_iter().map(|s| s.project_id));
+        for project_id in projects {
+            let _ = events_tx.send(WsServerEvent::SessionsChanged { project_id });
+        }
+        Ok(())
+    }
+
     fn new(endpoint: String, events_tx: broadcast::Sender<WsServerEvent>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -759,6 +804,44 @@ impl RemoteNodeClient {
                     }
                 };
 
+                let (mut sink, mut stream) = ws_stream.split();
+                let hello_proto = match read_node_hello(&mut stream).await {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        let was_connected = connected_task.swap(false, Ordering::Relaxed);
+                        let changed = {
+                            let mut slot = last_error_task.lock().expect("node error lock");
+                            let diff = slot.as_deref() != Some(msg.as_str());
+                            *slot = Some(msg);
+                            diff
+                        };
+                        if was_connected || changed {
+                            let _ = events_tx.send(WsServerEvent::NodesChanged);
+                        }
+                        while out_rx.try_recv().is_ok() {}
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+                };
+                if hello_proto != PROTOCOL_VERSION {
+                    let msg = format!(
+                        "Incompatible Node protocol v{hello_proto}; Hub requires v{PROTOCOL_VERSION}"
+                    );
+                    let was_connected = connected_task.swap(false, Ordering::Relaxed);
+                    let changed = {
+                        let mut slot = last_error_task.lock().expect("node error lock");
+                        let diff = slot.as_deref() != Some(msg.as_str());
+                        *slot = Some(msg);
+                        diff
+                    };
+                    if was_connected || changed {
+                        let _ = events_tx.send(WsServerEvent::NodesChanged);
+                    }
+                    while out_rx.try_recv().is_ok() {}
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+
                 connected_task.store(true, Ordering::Relaxed);
                 {
                     let mut slot = last_error_task.lock().expect("node error lock");
@@ -766,29 +849,56 @@ impl RemoteNodeClient {
                 }
                 let _ = events_tx.send(WsServerEvent::NodesChanged);
 
+                let mut resync_pending = false;
+                let retry_sleep = tokio::time::sleep(NODE_RESYNC_RETRY_DELAY);
+                tokio::pin!(retry_sleep);
+
+                if let Err(err) = Self::sync_sessions_and_notify(
+                    &control_requests,
+                    &control_http,
+                    &control_endpoint,
+                    &snapshots_task,
+                    &events_tx,
+                )
+                .await
                 {
-                    let _request = control_requests.lock().await;
-                    let old_projects: HashSet<_> = snapshots_task
-                        .lock()
-                        .expect("node snapshots")
-                        .sessions
-                        .values()
-                        .map(|s| s.project_id.clone())
-                        .collect();
-                    if let Ok(fresh) =
-                        Self::fetch_sessions(&control_http, &control_endpoint, &snapshots_task)
-                            .await
-                    {
-                        let mut projects = old_projects;
-                        projects.extend(fresh.into_iter().map(|s| s.project_id));
-                        for project_id in projects {
-                            let _ = events_tx.send(WsServerEvent::SessionsChanged { project_id });
-                        }
-                    }
+                    tracing::warn!(
+                        endpoint = %control_endpoint,
+                        %err,
+                        "initial node session snapshot failed; scheduling retry"
+                    );
+                    retry_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + NODE_RESYNC_RETRY_DELAY);
+                    resync_pending = true;
                 }
-                let (mut sink, mut stream) = ws_stream.split();
                 loop {
                     tokio::select! {
+                        () = &mut retry_sleep, if resync_pending => {
+                            match Self::sync_sessions_and_notify(
+                                &control_requests,
+                                &control_http,
+                                &control_endpoint,
+                                &snapshots_task,
+                                &events_tx,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    resync_pending = false;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        endpoint = %control_endpoint,
+                                        %err,
+                                        "deferred node resync retry failed"
+                                    );
+                                    retry_sleep
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + NODE_RESYNC_RETRY_DELAY);
+                                }
+                            }
+                        }
                         Some(msg) = out_rx.recv() => {
                             if sink.send(msg).await.is_err() {
                                 let mut slot = last_error_task.lock().expect("node error lock");
@@ -800,11 +910,40 @@ impl RemoteNodeClient {
                             match incoming {
                                 Some(Ok(TungsteniteMsg::Text(txt))) => {
                                     if let Ok(evt) = serde_json::from_str::<WsServerEvent>(&txt) {
-                                        if let WsServerEvent::SessionStateChanged { session_id, state, exit_code, facts } = &evt
-                                            && !snapshots_task.lock().expect("node snapshots").observe(session_id, *state, *exit_code, facts) { continue; }
+                                        if matches!(evt, WsServerEvent::ResyncRequired) {
+                                            match Self::sync_sessions_and_notify(
+                                                &control_requests,
+                                                &control_http,
+                                                &control_endpoint,
+                                                &snapshots_task,
+                                                &events_tx,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    resync_pending = false;
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        endpoint = %control_endpoint,
+                                                        %err,
+                                                        "resync_required snapshot failed; scheduling retry"
+                                                    );
+                                                    retry_sleep
+                                                        .as_mut()
+                                                        .reset(tokio::time::Instant::now() + NODE_RESYNC_RETRY_DELAY);
+                                                    resync_pending = true;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        if let WsServerEvent::SessionStateChanged { session_id, facts } = &evt
+                                            && !snapshots_task.lock().expect("node snapshots").observe(session_id, facts)
+                                        {
+                                            continue;
+                                        }
                                         match evt {
-                                            WsServerEvent::SessionsChanged { .. }
-                                            | WsServerEvent::SessionStateChanged { .. }
+                                            WsServerEvent::SessionStateChanged { .. }
                                             | WsServerEvent::SessionTitleChanged { .. }
                                             | WsServerEvent::SessionNotification { .. } => {
                                                 let _ = events_tx.send(evt);
@@ -1273,6 +1412,7 @@ impl RemoteNodeClient {
             s.node = NodeRef::RemoteDaemon {
                 endpoint: endpoint.to_owned(),
             };
+            s.capabilities = SessionCapabilities::for_node(&s.node);
         }
         let mut cache = snapshots.lock().expect("node snapshots");
         for s in &mut sessions {
@@ -1306,6 +1446,7 @@ impl RemoteNodeClient {
         summary.node = NodeRef::RemoteDaemon {
             endpoint: self.endpoint.clone(),
         };
+        summary.capabilities = SessionCapabilities::for_node(&summary.node);
         let mut cache = self.snapshots.lock().expect("node snapshots");
         cache.reconcile(&mut summary);
         cache.sessions.insert(summary.id.clone(), summary.clone());
@@ -1331,9 +1472,6 @@ impl RemoteNodeClient {
             .expect("node snapshots")
             .sessions
             .remove(&id.to_string());
-        if res.status() == StatusCode::NO_CONTENT {
-            return Ok((true, None));
-        } // legacy node
         let summary = res
             .json()
             .await
@@ -1544,7 +1682,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn reconnect_uses_owner_snapshot_without_replaying_notifications() {
-        use harbor_protocol::TurnState;
+        use harbor_protocol::{SessionState, TurnState};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let node = NodeRuntime::open(std::env::temp_dir(), endpoint.clone());
@@ -1555,8 +1693,17 @@ mod tests {
         let inner = Router::new().route("/node/sessions",get(node_list_sessions).post(node_create_session)).route("/node/hooks/agent",post(node_agent_hook)).with_state(node.clone()).route("/node/ws", get(move |ws: WebSocketUpgrade| {
             let mut available = sockets.clone();
             available.borrow_and_update();
-            let mut events = ws_node.events_tx.subscribe();
+            let ws_node = ws_node.clone();
             async move { ws.on_upgrade(move |mut socket| async move {
+                let mut events = ws_node.events_tx.subscribe();
+                let hello = serde_json::to_string(&WsServerEvent::Hello {
+                    version: "test".into(),
+                    protocol_version: PROTOCOL_VERSION,
+                })
+                .unwrap();
+                if socket.send(axum::extract::ws::Message::Text(hello.into())).await.is_err() {
+                    return;
+                }
                 loop { tokio::select! {
                     _ = available.changed() => break,
                     Ok(event) = events.recv() => {
@@ -1608,26 +1755,16 @@ mod tests {
             .await
             .unwrap();
         let id = Uuid::parse_str(&session.id).unwrap();
-        let mut hook: AgentHookRequest = serde_json::from_value(serde_json::json!({"session_id":session.id,"state":"working","generation":session.facts.unwrap().generation})).unwrap();
+        let mut hook: AgentHookRequest = serde_json::from_value(serde_json::json!({"session_id":session.id,"state":"working","generation":session.facts.generation})).unwrap();
         client.apply_hook(&hook).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async { loop { if matches!(events.recv().await.unwrap(), WsServerEvent::SessionStateChanged { facts:Some(f), .. } if f.turn == TurnState::Working) { break; } } }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async { loop { if matches!(events.recv().await.unwrap(), WsServerEvent::SessionStateChanged { facts, .. } if facts.turn == TurnState::Working) { break; } } }).await.unwrap();
         let endpoints = [endpoint];
-        let before = nodes
-            .sync_sessions(&endpoints)
-            .await
-            .remove(0)
-            .facts
-            .unwrap();
+        let before = nodes.sync_sessions(&endpoints).await.remove(0).facts;
         online.send(false).unwrap();
         wait_connected(false).await;
         hook.state = SessionState::Done;
         node.pty.apply_hook_state(id, &hook).unwrap();
-        let stale = nodes
-            .sync_sessions(&endpoints)
-            .await
-            .remove(0)
-            .facts
-            .unwrap();
+        let stale = nodes.sync_sessions(&endpoints).await.remove(0).facts;
         assert_eq!(stale, before);
         online.send(true).unwrap();
         wait_connected(true).await;
@@ -1636,13 +1773,10 @@ mod tests {
                 match events.recv().await.unwrap() {
                     WsServerEvent::SessionsChanged { .. } => {
                         let cache = client.snapshots.lock().unwrap();
-                        if let Some(facts) = cache
-                            .sessions
-                            .get(&session.id)
-                            .and_then(|s| s.facts.clone())
-                            && facts.turn == TurnState::Ended
+                        if let Some(s) = cache.sessions.get(&session.id)
+                            && s.facts.turn == TurnState::Ended
                         {
-                            break facts;
+                            break s.facts.clone();
                         }
                     }
                     WsServerEvent::SessionNotification { .. } => panic!("replayed notification"),
@@ -1670,19 +1804,21 @@ mod tests {
         let mut cache = NodeSnapshots::default();
         let mut tracker = TurnTracker::new("current".into());
         let mut summary: SessionSummary = serde_json::from_value(serde_json::json!({
-            "id": "s", "project_id": "p", "title": "test", "kind": "local_shell",
+            "id": "s", "project_id": "p", "title": "test", "workload": "shell",
+            "capabilities": SessionCapabilities::for_node(&NodeRef::Local),
             "node": {"kind": "local"}, "root_path": "/tmp", "command": "sh", "args": [],
-            "cwd": "/tmp", "created_at": "now", "state": "working", "facts": tracker.facts,
+            "cwd": "/tmp", "created_at": "now", "facts": tracker.facts,
             "repos": [], "commands": [], "forwards": [], "archived": false
-        })).unwrap();
+        }))
+        .unwrap();
         tracker.terminate(ProcessState::Exited, Some(7));
-        assert!(cache.observe("s", SessionState::Exited, Some(7), &Some(tracker.facts.clone())));
+        assert!(cache.observe("s", &tracker.facts));
         cache.reconcile(&mut summary);
-        assert_eq!(summary.facts, Some(tracker.facts));
+        assert_eq!(summary.facts, tracker.facts);
         cache.sessions.insert("s".into(), summary);
         let old = TurnTracker::new("previous".into());
-        assert!(!cache.observe("s", SessionState::Working, None, &Some(old.facts)));
-        assert_eq!(cache.sessions["s"].exit_code, Some(7));
+        assert!(!cache.observe("s", &old.facts));
+        assert_eq!(cache.sessions["s"].facts.exit_code, Some(7));
     }
 
     #[test]
@@ -1692,27 +1828,29 @@ mod tests {
 
         let old = TurnTracker::new("old".into()).facts;
         let mut summary: SessionSummary = serde_json::from_value(serde_json::json!({
-            "id": "s", "project_id": "p", "title": "test", "kind": "local_shell",
+            "id": "s", "project_id": "p", "title": "test", "workload": "shell",
+            "capabilities": SessionCapabilities::for_node(&NodeRef::Local),
             "node": {"kind": "local"}, "root_path": "/tmp", "command": "sh", "args": [],
-            "cwd": "/tmp", "created_at": "now", "state": "working", "facts": old,
+            "cwd": "/tmp", "created_at": "now", "facts": old,
             "repos": [], "commands": [], "forwards": [], "archived": false
-        })).unwrap();
+        }))
+        .unwrap();
         let mut cache = NodeSnapshots::default();
         cache.sessions.insert(summary.id.clone(), summary.clone());
         let mut tracker = TurnTracker::new("new".into());
-        let snapshot = Some(tracker.facts.clone());
+        let snapshot = tracker.facts.clone();
         tracker.terminate(ProcessState::Exited, Some(9));
-        let latest = Some(tracker.facts);
-        assert!(!cache.observe("s", SessionState::Exited, Some(9), &latest));
-        assert!(!cache.observe("s", SessionState::Working, None, &snapshot));
+        let latest = tracker.facts;
+        assert!(!cache.observe("s", &latest));
+        assert!(!cache.observe("s", &snapshot));
         cache.reconcile(&mut summary);
-        assert_eq!(summary.facts, Some(old));
-        assert_eq!(cache.sessions["s"].state, SessionState::Working);
+        assert_eq!(summary.facts, old);
+        assert_eq!(cache.sessions["s"].facts.process, ProcessState::Running);
         summary.facts = snapshot;
         cache.reconcile(&mut summary);
         assert_eq!(summary.facts, latest);
-        assert_eq!(summary.state, SessionState::Exited);
-        assert_eq!(summary.exit_code, Some(9));
+        assert_eq!(summary.facts.process, ProcessState::Exited);
+        assert_eq!(summary.facts.exit_code, Some(9));
         assert!(cache.pending.is_empty());
     }
 
@@ -1721,7 +1859,7 @@ mod tests {
         let mut cache = NodeSnapshots::default();
         for i in 0..=MAX_PENDING_GENERATIONS {
             let facts = crate::turn::TurnTracker::new(i.to_string()).facts;
-            cache.observe("s", SessionState::Working, None, &Some(facts));
+            cache.observe("s", &facts);
         }
         assert_eq!(cache.pending.len(), MAX_PENDING_GENERATIONS);
         assert_eq!(cache.pending.front().unwrap().facts.generation, "1");
@@ -1765,5 +1903,194 @@ mod tests {
         let c2 = mgr.client_for("127.0.0.1:49999");
         assert!(Arc::ptr_eq(&c1, &c2));
         mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_incompatible_node_hello_without_marking_connected_or_fetching_sessions() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let session_fetches = Arc::new(AtomicUsize::new(0));
+        let fetch_count = session_fetches.clone();
+
+        let app = Router::new()
+            .route(
+                "/node/sessions",
+                get(move || {
+                    let fetch_count = fetch_count.clone();
+                    async move {
+                        fetch_count.fetch_add(1, Ordering::Relaxed);
+                        Json(Vec::<SessionSummary>::new())
+                    }
+                }),
+            )
+            .route(
+                "/node/ws",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        let bad_hello = serde_json::to_string(&WsServerEvent::Hello {
+                            version: "0.2.0".into(),
+                            protocol_version: PROTOCOL_VERSION - 1,
+                        })
+                        .unwrap();
+                        let _ = socket
+                            .send(axum::extract::ws::Message::Text(bad_hello.into()))
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    })
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (tx, mut events) = broadcast::channel(16);
+        let mgr = NodeManager::new(tx);
+        let client = mgr.client_for(&endpoint);
+
+        let err = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(msg) = client.last_error() {
+                    break msg;
+                }
+                let _ = events.recv().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(err.contains("Incompatible Node protocol"));
+        assert!(!client.is_connected());
+        assert_eq!(session_fetches.load(Ordering::Relaxed), 0);
+
+        mgr.shutdown_all().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retries_session_resync_after_resync_required_fetch_failure() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let fetch_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_handler = fetch_attempts.clone();
+        let (ws_cmd_tx, ws_cmd_rx) = tokio::sync::watch::channel(false);
+
+        let expected_session: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4().to_string(),
+            "project_id": "proj-resync-retry",
+            "title": "Recovered Session",
+            "workload": "shell",
+            "capabilities": SessionCapabilities::for_node(&NodeRef::Local),
+            "node": {"kind": "local"},
+            "root_path": "/tmp",
+            "command": "sh",
+            "args": [],
+            "cwd": "/tmp",
+            "created_at": "2026-01-01T00:00:00Z",
+            "facts": crate::turn::TurnTracker::new("gen-r".into()).facts,
+            "repos": [],
+            "commands": [],
+            "forwards": [],
+            "archived": false
+        }))
+        .unwrap();
+        let returned_session = expected_session.clone();
+
+        let app = Router::new()
+            .route(
+                "/node/sessions",
+                get(move || {
+                    let attempts_handler = attempts_handler.clone();
+                    let returned_session = returned_session.clone();
+                    async move {
+                        let attempt = attempts_handler.fetch_add(1, Ordering::Relaxed) + 1;
+                        if attempt == 1 {
+                            (StatusCode::OK, Json(Vec::<SessionSummary>::new())).into_response()
+                        } else if attempt == 2 {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(ApiError {
+                                    code: "transient".into(),
+                                    message: "temporary failure".into(),
+                                }),
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, Json(vec![returned_session])).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/node/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let mut ws_cmd_rx = ws_cmd_rx.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let hello = serde_json::to_string(&WsServerEvent::Hello {
+                                version: "0.2.1".into(),
+                                protocol_version: PROTOCOL_VERSION,
+                            })
+                            .unwrap();
+                            let _ = socket
+                                .send(axum::extract::ws::Message::Text(hello.into()))
+                                .await;
+                            let _ = ws_cmd_rx.wait_for(|v| *v).await;
+                            let resync = serde_json::to_string(&WsServerEvent::ResyncRequired).unwrap();
+                            let _ = socket
+                                .send(axum::extract::ws::Message::Text(resync.into()))
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        })
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (tx, mut events) = broadcast::channel(32);
+        let mgr = NodeManager::new(tx);
+        let client = mgr.client_for(&endpoint);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !client.is_connected() || fetch_attempts.load(Ordering::Relaxed) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        while events.try_recv().is_ok() {}
+
+        // Trigger ResyncRequired; attempt #2 fails with 500, attempt #3 (retry) succeeds.
+        ws_cmd_tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Ok(WsServerEvent::SessionsChanged { project_id }) = events.recv().await
+                    && project_id == "proj-resync-retry"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(fetch_attempts.load(Ordering::Relaxed) >= 3);
+        assert!(
+            client
+                .snapshots
+                .lock()
+                .unwrap()
+                .sessions
+                .contains_key(&expected_session.id)
+        );
+
+        mgr.shutdown_all().await;
+        server.abort();
     }
 }

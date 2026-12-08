@@ -12,7 +12,7 @@
     "check:web": "pnpm --filter @harbor/web typecheck",
     "check:e2e": "pnpm --filter @harbor/web exec tsc -p ../../tsconfig.e2e.json",
     "test:unit": "pnpm --filter @harbor/web test:unit",
-    "test:desktop": "node --test apps/desktop/electron/daemonBootstrap.test.mjs",
+    "test:desktop": "node --test apps/desktop/electron/daemonBootstrap.test.mjs apps/desktop/electron/permissions.test.mjs",
     "check:rust": "cargo check",
     "test:rust": "cargo test",
     "test:e2e": "playwright test --project=web",

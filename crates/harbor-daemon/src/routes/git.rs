@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::AppState;
 
 use super::sessions::resolve_session_summary;
-use super::{ApiErr, api_err};
+use super::{ApiErr, api_err, require_capability};
 
 fn default_repo() -> String {
     ".".into()
@@ -32,10 +32,11 @@ pub(super) async fn session_git_status(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<ProjectGitStatusResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.git, "git")?;
     match &session.node {
         NodeRef::Local => {
             let root = PathBuf::from(&session.root_path);
-            let (_, discovered) = discover_project_repos(&root)
+            let discovered = discover_project_repos(&root)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))?;
             let repos = collect_project_git_status(&root, &discovered)
                 .await
@@ -56,11 +57,7 @@ pub(super) async fn session_git_status(
                 .map(Json)
                 .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg))
         }
-        NodeRef::Ssh { .. } => Ok(Json(ProjectGitStatusResponse {
-            project_id: session.project_id,
-            session_id: Some(session.id),
-            repos: Vec::new(),
-        })),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 
@@ -79,6 +76,7 @@ pub(super) async fn session_git_diff(
     Query(query): Query<GitDiffQuery>,
 ) -> Result<Json<GitDiffResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.git, "git")?;
     match &session.node {
         NodeRef::Local => {
             let root = PathBuf::from(&session.root_path);
@@ -100,11 +98,7 @@ pub(super) async fn session_git_diff(
                 .map(Json)
                 .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg))
         }
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "git_unavailable",
-            "Git diff via HTTP is unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 
@@ -124,6 +118,7 @@ pub(super) async fn session_git_structured_diff(
     Query(query): Query<GitStructuredDiffQuery>,
 ) -> Result<Json<GitStructuredDiffResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.git, "git")?;
     match &session.node {
         NodeRef::Local => {
             let root = PathBuf::from(&session.root_path);
@@ -151,11 +146,7 @@ pub(super) async fn session_git_structured_diff(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "git_unavailable",
-            "Git diff via HTTP is unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 
@@ -170,6 +161,7 @@ pub(super) async fn session_git_file_changes(
     Query(query): Query<GitFileChangesQuery>,
 ) -> Result<Json<GitFileLineChangesResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.git, "git")?;
     match &session.node {
         NodeRef::Local => {
             let root = PathBuf::from(&session.root_path);
@@ -185,13 +177,7 @@ pub(super) async fn session_git_file_changes(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
-        NodeRef::Ssh { .. } => Ok(Json(GitFileLineChangesResponse {
-            rel_path: query.path,
-            repo_rel_path: None,
-            added: Vec::new(),
-            modified: Vec::new(),
-            deleted_after: Vec::new(),
-        })),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 
@@ -208,6 +194,7 @@ pub(super) async fn session_git_log(
     Query(query): Query<GitRepoQuery>,
 ) -> Result<Json<GitLogResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.git, "git")?;
     let limit = query.limit.unwrap_or(15);
     match &session.node {
         NodeRef::Local => {
@@ -224,11 +211,7 @@ pub(super) async fn session_git_log(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "git_unavailable",
-            "Git operations via HTTP are unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 
@@ -245,6 +228,7 @@ pub(super) async fn session_git_commit_diff(
     Query(query): Query<GitCommitDiffQuery>,
 ) -> Result<Json<GitDiffResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.git, "git")?;
     match &session.node {
         NodeRef::Local => {
             let root = PathBuf::from(&session.root_path);
@@ -260,11 +244,7 @@ pub(super) async fn session_git_commit_diff(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "git_unavailable",
-            "Git operations via HTTP are unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 
@@ -274,6 +254,7 @@ pub(super) async fn session_git_branches(
     Query(query): Query<GitRepoQuery>,
 ) -> Result<Json<GitBranchesResponse>, ApiErr> {
     let session = resolve_session_summary(&state, &id).await?;
+    require_capability(session.capabilities.git, "git")?;
     match &session.node {
         NodeRef::Local => {
             let root = PathBuf::from(&session.root_path);
@@ -289,11 +270,7 @@ pub(super) async fn session_git_branches(
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "git_unavailable",
-            "Git operations via HTTP are unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 
@@ -311,6 +288,7 @@ where
     Fut: Future<Output = CoreResult<GitActionResponse>>,
 {
     let session = resolve_session_summary(state, id).await?;
+    require_capability(session.capabilities.git, "git")?;
     match &session.node {
         NodeRef::Local => local_fn(PathBuf::from(&session.root_path), req)
             .await
@@ -323,11 +301,7 @@ where
             .await
             .map(Json)
             .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_git_error", msg)),
-        NodeRef::Ssh { .. } => Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "git_unavailable",
-            "Git operations via HTTP are unavailable on L1 SSH sessions",
-        )),
+        NodeRef::Ssh { .. } => Err(require_capability(false, "git").unwrap_err()),
     }
 }
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
 pub const DEFAULT_DAEMON_PORT: u16 = 4747;
 
@@ -55,29 +55,6 @@ pub struct PortForwardSpec {
 pub struct CommandSpec {
     pub name: String,
     pub cmd: String,
-}
-
-/// Zero-invasion SSH/SFTP remote target attached to a Project.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct RemoteTarget {
-    pub id: String,
-    pub name: String,
-    /// SSH Host alias from `~/.ssh/config` or `user@host`.
-    pub ssh_host: String,
-    pub remote_path: String,
-    pub forwards: Vec<PortForwardSpec>,
-    pub commands: Vec<CommandSpec>,
-}
-
-/// Layout mode inferred from auto-discovered Git repositories.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum ProjectLayoutKind {
-    PlainDir,
-    SingleRepo,
-    MultiRepo,
 }
 
 /// Compute execution target for a Session or Node (local, L1 SSH, or L2 remote `harbor-daemon` Node).
@@ -158,15 +135,54 @@ pub struct UpdateSessionRequest {
     pub archived: Option<bool>,
 }
 
-/// Kind of terminal / agent session running under a Project.
+/// Workload classification for a terminal or agent session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
-pub enum SessionKind {
-    LocalAgentTui,
-    LocalShell,
-    RemoteSshShell,
-    RemoteNodePty,
+pub enum SessionWorkload {
+    Shell,
+    AgentCli,
+}
+
+/// Truthful feature capabilities supported by a session's node runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionCapabilities {
+    pub fs_list: bool,
+    pub fs_read: bool,
+    pub fs_write: bool,
+    pub fs_raw: bool,
+    pub fs_search: bool,
+    pub paste_image: bool,
+    pub git: bool,
+    pub forwards: bool,
+}
+
+impl SessionCapabilities {
+    pub fn for_node(node: &NodeRef) -> Self {
+        match node {
+            NodeRef::Local | NodeRef::RemoteDaemon { .. } => Self {
+                fs_list: true,
+                fs_read: true,
+                fs_write: true,
+                fs_raw: true,
+                fs_search: true,
+                paste_image: true,
+                git: true,
+                forwards: false,
+            },
+            NodeRef::Ssh { .. } => Self {
+                fs_list: true,
+                fs_read: true,
+                fs_write: false,
+                fs_raw: false,
+                fs_search: false,
+                paste_image: false,
+                git: false,
+                forwards: true,
+            },
+        }
+    }
 }
 
 /// Live or persisted activity status for a TUI agent or shell session.
@@ -272,21 +288,18 @@ pub struct SessionFacts {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SessionSummary {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub facts: Option<SessionFacts>,
+    pub facts: SessionFacts,
+    pub capabilities: SessionCapabilities,
     pub id: String,
     pub project_id: String,
     pub title: String,
-    pub kind: SessionKind,
+    pub workload: SessionWorkload,
     pub node: NodeRef,
     pub root_path: String,
     pub preset_id: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub cwd: String,
-    pub state: SessionState,
-    pub exit_code: Option<i32>,
     pub repos: Vec<GitRepoRef>,
     pub commands: Vec<CommandSpec>,
     pub forwards: Vec<PortForwardSpec>,
@@ -330,7 +343,6 @@ pub struct RestartSessionRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NodeDiscoverResponse {
-    pub layout_kind: ProjectLayoutKind,
     pub repos: Vec<GitRepoRef>,
 }
 
@@ -795,12 +807,8 @@ pub enum WsServerEvent {
         project_id: String,
     },
     SessionStateChanged {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        facts: Option<SessionFacts>,
         session_id: String,
-        state: SessionState,
-        exit_code: Option<i32>,
+        facts: SessionFacts,
     },
     SessionTitleChanged {
         session_id: String,
@@ -810,6 +818,7 @@ pub enum WsServerEvent {
         project_id: String,
     },
     NodesChanged,
+    ResyncRequired,
     SessionNotification {
         session_id: String,
         project_id: String,
@@ -837,45 +846,30 @@ pub enum WsClientEvent {
 }
 
 #[cfg(test)]
-mod facts_compatibility {
+mod protocol_v4_tests {
     use super::*;
 
-    #[derive(Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
-    enum LegacyEvent {
-        SessionStateChanged {
-            session_id: String,
-            state: SessionState,
-            exit_code: Option<i32>,
-        },
+    #[test]
+    fn capabilities_match_node_kind() {
+        let local = SessionCapabilities::for_node(&NodeRef::Local);
+        assert!(local.git && local.fs_write && local.fs_raw && local.fs_search && local.paste_image);
+        assert!(!local.forwards);
+
+        let remote = SessionCapabilities::for_node(&NodeRef::RemoteDaemon {
+            endpoint: "http://127.0.0.1:4748".into(),
+        });
+        assert_eq!(remote, local);
+
+        let ssh = SessionCapabilities::for_node(&NodeRef::Ssh {
+            ssh_host: "gpu-box".into(),
+        });
+        assert!(ssh.fs_list && ssh.fs_read && ssh.forwards);
+        assert!(!ssh.git && !ssh.fs_write && !ssh.fs_raw && !ssh.fs_search && !ssh.paste_image);
     }
 
     #[test]
-    fn old_and_new_readers_accept_the_other_wire_shape() {
-        let mut event = serde_json::json!({"type":"session_state_changed","session_id":"s","state":"idle","exit_code":null});
-        assert!(matches!(
-            serde_json::from_value::<WsServerEvent>(event.clone()).unwrap(),
-            WsServerEvent::SessionStateChanged { facts: None, .. }
-        ));
-        event["facts"] = serde_json::json!({"generation":"g","seq":1,"process":"running","turn":"blocked","source":"osc7501"});
-        let LegacyEvent::SessionStateChanged {
-            session_id,
-            state,
-            exit_code,
-        } = serde_json::from_value(event.clone()).unwrap();
-        assert_eq!(
-            (session_id.as_str(), state, exit_code),
-            ("s", SessionState::Idle, None)
-        );
-        assert!(matches!(
-            serde_json::from_value::<WsServerEvent>(event).unwrap(),
-            WsServerEvent::SessionStateChanged {
-                facts: Some(SessionFacts {
-                    turn: TurnState::Blocked,
-                    ..
-                }),
-                ..
-            }
-        ));
+    fn resync_required_serializes_with_expected_tag() {
+        let json = serde_json::to_value(WsServerEvent::ResyncRequired).unwrap();
+        assert_eq!(json, serde_json::json!({ "type": "resync_required" }));
     }
 }

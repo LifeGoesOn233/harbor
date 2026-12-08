@@ -25,11 +25,11 @@ export function StatusRunPopover({
   const [forwardError, setForwardError] = useState<string | null>(null);
   const [tailPath, setTailPath] = useState("app.log");
 
-  const isSsh = session.node.kind === "ssh";
+  const supportsForwards = session.capabilities.forwards;
   const sshHost = session.node.kind === "ssh" ? session.node.ssh_host : "";
 
   const loadForwards = useCallback(async () => {
-    if (!isSsh) {
+    if (!supportsForwards) {
       setForwards([]);
       return;
     }
@@ -40,13 +40,13 @@ export function StatusRunPopover({
     } catch (err) {
       setForwardError(err instanceof Error ? err.message : String(err));
     }
-  }, [session.id, isSsh]);
+  }, [session.id, supportsForwards]);
 
   useEffect(() => {
-    if (open && isSsh) {
+    if (open && supportsForwards) {
       void loadForwards();
     }
-  }, [open, isSsh, forwardsRevision, loadForwards]);
+  }, [open, supportsForwards, forwardsRevision, loadForwards]);
 
   useEffect(() => {
     if (!open) return;
@@ -81,7 +81,7 @@ export function StatusRunPopover({
       <div className="status-popover-head">
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
           <Terminal size={12} color="var(--accent)" />
-          {isSsh ? `SSH Tools · ${sshHost}` : "Directory Commands"}
+          {supportsForwards ? (sshHost ? `SSH Tools · ${sshHost}` : "Forwards & Commands") : "Directory Commands"}
         </span>
         <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
           <X size={12} />
@@ -114,7 +114,7 @@ export function StatusRunPopover({
         </div>
       )}
 
-      {isSsh && (
+      {supportsForwards && (
         <div className="status-popover-section">
           <div className="section-label">
             <span>Port Forwards</span>

@@ -17,7 +17,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Project, SessionSummary } from "../generated";
 import { formatShortcut } from "../utils/shortcuts";
-import { useDisplayState } from "../utils/sessionStatus";
+import { sessionExitCode, useDisplayState } from "../utils/sessionStatus";
 import { SessionStateGlyph, sessionStateLabel } from "./SessionStateBadge";
 
 interface CommandItem {
@@ -109,12 +109,13 @@ export function CommandPalette({
 
     for (const s of sessions) {
       const projName = projectMap.get(s.project_id)?.name ?? "Project";
+      const exitCode = sessionExitCode(s);
       out.push({
         id: `session:${s.id}`,
         label: s.title,
-        hint: `${projName} · ${s.root_path} · ${sessionStateLabel(statusFor(s), s.exit_code)}`,
+        hint: `${projName} · ${s.root_path} · ${sessionStateLabel(statusFor(s), exitCode)}`,
         badge: s.node.kind === "remote_daemon" ? "NODE" : s.node.kind === "ssh" ? "SSH" : undefined,
-        icon: <SessionStateGlyph state={statusFor(s)} exitCode={s.exit_code} />,
+        icon: <SessionStateGlyph state={statusFor(s)} exitCode={exitCode} />,
         run: () => onSelectSession(s.project_id, s.id),
       });
     }

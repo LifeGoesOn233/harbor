@@ -42,6 +42,8 @@ pub async fn serve_ws(
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(512);
+    // Subscribe before emitting Hello so no broadcast event slips into the gap between handshake and catch-up.
+    let mut events_rx = events_tx.subscribe();
 
     let hello = WsServerEvent::Hello {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -59,14 +61,26 @@ pub async fn serve_ws(
         }
     });
 
-    let mut events_rx = events_tx.subscribe();
     let events_out_tx = out_tx.clone();
     let events_task = tokio::spawn(async move {
-        while let Ok(evt) = events_rx.recv().await {
-            if let Ok(text) = serde_json::to_string(&evt)
-                && events_out_tx.send(Message::Text(text.into())).await.is_err()
-            {
-                break;
+        loop {
+            match events_rx.recv().await {
+                Ok(evt) => {
+                    if let Ok(text) = serde_json::to_string(&evt)
+                        && events_out_tx.send(Message::Text(text.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "WebSocket client lagged behind broadcast events; requesting resync");
+                    if let Ok(text) = serde_json::to_string(&WsServerEvent::ResyncRequired)
+                        && events_out_tx.send(Message::Text(text.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -208,4 +222,84 @@ pub async fn serve_ws(
     }
     events_task.abort();
     writer_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
+
+    #[tokio::test]
+    async fn lagged_broadcast_emits_resync_required_and_keeps_streaming() {
+        let (events_tx, _) = broadcast::channel::<WsServerEvent>(2);
+        let pty = PtyManager::new(events_tx.clone(), String::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tx_server = events_tx.clone();
+        let pty_server = pty.clone();
+        let server_task = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/ws",
+                axum::routing::get(move |ws: WebSocketUpgrade| {
+                    let pty = pty_server.clone();
+                    let tx = tx_server.clone();
+                    async move { ws.on_upgrade(move |socket| serve_ws(socket, pty, tx, None)) }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        // Wait for Hello so we know `events_tx.subscribe()` has happened on the server.
+        let hello_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let TungsteniteMsg::Text(hello_txt) = hello_msg else {
+            panic!("expected hello text frame");
+        };
+        assert!(matches!(
+            serde_json::from_str::<WsServerEvent>(&hello_txt).unwrap(),
+            WsServerEvent::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            }
+        ));
+
+        // Overflow the capacity-2 broadcast channel before the WS events task drains.
+        for i in 0..8 {
+            let _ = events_tx.send(WsServerEvent::SessionsChanged {
+                project_id: format!("p-{i}"),
+            });
+        }
+
+        // Send a final sentinel event after the burst; client must receive ResyncRequired AND continue receiving events.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = events_tx.send(WsServerEvent::ProjectsChanged);
+
+        let mut saw_resync = false;
+        let mut saw_after = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && (!saw_resync || !saw_after) {
+            let next_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let TungsteniteMsg::Text(txt) = next_msg {
+                match serde_json::from_str::<WsServerEvent>(&txt).unwrap() {
+                    WsServerEvent::ResyncRequired => saw_resync = true,
+                    WsServerEvent::ProjectsChanged => saw_after = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_resync, "expected ResyncRequired after broadcast lag");
+        assert!(saw_after, "expected WS events to continue after ResyncRequired");
+
+        server_task.abort();
+    }
 }

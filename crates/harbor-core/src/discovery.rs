@@ -1,18 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use harbor_protocol::{GitRepoRef, ProjectLayoutKind};
+use harbor_protocol::GitRepoRef;
 
 use crate::CoreResult;
 
 /// Auto-discovers Git repositories inside any local directory without enforcing a fixed layout.
 ///
 /// Supports:
-/// - Plain non-Git directories (`ProjectLayoutKind::PlainDir`, 0 repos)
-/// - Single Git repositories or single Git worktrees at `root` (`ProjectLayoutKind::SingleRepo`)
+/// - Plain non-Git directories (0 repos)
+/// - Single Git repositories or single Git worktrees at `root`
 /// - Multi-repo composite folders and bare-repo worktree collections such as
-///   `~/ws/projects/proj-a/{repo-a-worktree, repo-b-worktree}` (`ProjectLayoutKind::MultiRepo`)
-pub fn discover_project_repos(root: &Path) -> CoreResult<(ProjectLayoutKind, Vec<GitRepoRef>)> {
+///   `~/ws/projects/proj-a/{repo-a-worktree, repo-b-worktree}`
+pub fn discover_project_repos(root: &Path) -> CoreResult<Vec<GitRepoRef>> {
     let mut repos = Vec::new();
 
     if let Some(root_repo) = inspect_git_dir(root, ".")? {
@@ -46,13 +46,7 @@ pub fn discover_project_repos(root: &Path) -> CoreResult<(ProjectLayoutKind, Vec
         }
     }
 
-    let layout = match repos.len() {
-        0 => ProjectLayoutKind::PlainDir,
-        1 => ProjectLayoutKind::SingleRepo,
-        _ => ProjectLayoutKind::MultiRepo,
-    };
-
-    Ok((layout, repos))
+    Ok(repos)
 }
 
 fn inspect_git_dir(dir: &Path, rel_path: &str) -> CoreResult<Option<GitRepoRef>> {
@@ -160,8 +154,7 @@ mod tests {
     #[test]
     fn discovers_plain_directory() {
         let dir = tempdir().unwrap();
-        let (layout, repos) = discover_project_repos(dir.path()).unwrap();
-        assert_eq!(layout, ProjectLayoutKind::PlainDir);
+        let repos = discover_project_repos(dir.path()).unwrap();
         assert!(repos.is_empty());
     }
 
@@ -172,8 +165,7 @@ mod tests {
         fs::create_dir(&dot_git).unwrap();
         fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
-        let (layout, repos) = discover_project_repos(dir.path()).unwrap();
-        assert_eq!(layout, ProjectLayoutKind::SingleRepo);
+        let repos = discover_project_repos(dir.path()).unwrap();
         assert_eq!(repos.len(), 1);
         assert_eq!(repos[0].rel_path, ".");
         assert_eq!(repos[0].branch.as_deref(), Some("main"));
@@ -210,8 +202,7 @@ mod tests {
         )
         .unwrap();
 
-        let (layout, repos) = discover_project_repos(&proj_a).unwrap();
-        assert_eq!(layout, ProjectLayoutKind::MultiRepo);
+        let repos = discover_project_repos(&proj_a).unwrap();
         assert_eq!(repos.len(), 2);
 
         assert_eq!(repos[0].rel_path, "repo-a-worktree");

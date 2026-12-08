@@ -28,7 +28,7 @@ import {
   type NotificationTarget,
   type DaemonProfile,
 } from "./api/client";
-import { SessionStatusContext, useReadResults, needsAttention, displayState } from "./utils/sessionStatus";
+import { SessionStatusContext, useReadResults, needsAttention, displayState, isSessionLive } from "./utils/sessionStatus";
 import { CommandPalette } from "./components/CommandPalette";
 import { CreateProjectModal } from "./components/CreateProjectModal";
 import { DaemonSwitcherPopover } from "./components/DaemonSwitcherPopover";
@@ -61,6 +61,7 @@ import {
   type AppearanceSettings,
 } from "./utils/appearance";
 import { formatShortcut, matchGlobalShortcut } from "./utils/shortcuts";
+import { mergeMonotonicFacts, mergeSessionSnapshot } from "./utils/sessionSync";
 import {
   descriptorsEqual,
   EMPTY_PREVIEW_VIEW,
@@ -209,9 +210,8 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
     Record<string, PreviewAnnotation[]>
   >({});
 
-  // Appearance, Fonts, Command Palette & Desktop Window State
+  // Appearance, Command Palette & Desktop Window State
   const [appearance, setAppearance] = useState<AppearanceSettings>(() => loadAppearanceSettings());
-  const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<"appearance" | "shortcuts">(
     "appearance",
@@ -290,80 +290,170 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
     [schedulePersistLayouts],
   );
 
-  const snapshotRequest = useRef(0);
-  const appliedSnapshot = useRef(0);
-  const refreshSessionList = useCallback(async () => {
+  const projectsReqRef = useRef(0);
+  const refreshProjects = useCallback(async () => {
     const hub = getActiveDaemonProfile();
-    const request = ++snapshotRequest.current;
-    const initial = new Map(sessionsRef.current.map(s => [s.id, s.facts?.generation]));
-    const snapshot = await harborApi.listSessions();
-    if (hub !== getActiveDaemonProfile() || request < appliedSnapshot.current) return;
-    appliedSnapshot.current = request;
-    setSessions(current => {
-      const live = new Map(current.map(s => [s.id, s]));
-      return snapshot.map(row => {
-        const previous = live.get(row.id);
-        const facts = previous?.facts;
-        if (!previous || !facts) return row;
-        // WS can deliver a later state (or a restart) while the list is in flight.
-        const advanced = row.facts?.generation === facts.generation
-          ? row.facts.seq < facts.seq
-          : initial.get(row.id) !== facts.generation;
-        return advanced ? { ...row, state: previous.state, exit_code: previous.exit_code, facts } : row;
-      });
+    const reqId = ++projectsReqRef.current;
+    const ps = await harborApi.listProjects();
+    if (hub !== getActiveDaemonProfile() || reqId < projectsReqRef.current) return;
+    setProjects(ps);
+    setActiveProjectId((curr) => {
+      if (curr && ps.some((p) => p.id === curr && !p.archived)) return curr;
+      return ps.find((p) => !p.archived)?.id ?? null;
     });
   }, []);
 
-  const refreshData = useCallback(async () => {
+  const snapshotRequest = useRef(0);
+  const fullSnapshotApplied = useRef(0);
+  const scopedSnapshotApplied = useRef<Record<string, number>>({});
+  const refreshSessionList = useCallback(async (projectId?: string) => {
     const hub = getActiveDaemonProfile();
-    const endpointLabel = hub.url || (typeof window !== "undefined" ? window.location.origin : "default Hub");
-    try {
-      const h = await harborApi.health();
-      if (hub !== getActiveDaemonProfile()) return;
-      const checked = validateHubHealth(h, endpointLabel);
-      if (!checked.ok) {
-        setHealth(null);
-        setRuntimeStatus(null);
-        setDaemonError(checked.message);
-        harborWs.disconnect(true);
+    const scope = projectId?.trim() || undefined;
+    const request = ++snapshotRequest.current;
+    const initial = new Map(sessionsRef.current.map((s) => [s.id, s.facts.generation]));
+    const snapshot = await harborApi.listSessions(scope);
+    if (hub !== getActiveDaemonProfile()) return;
+    if (scope) {
+      if (request < fullSnapshotApplied.current || request < (scopedSnapshotApplied.current[scope] ?? 0)) {
         return;
       }
-      setHealth(checked.health);
-      setDaemonError(null);
-      harborWs.ensureConnected();
+      scopedSnapshotApplied.current[scope] = request;
+    } else {
+      if (request < fullSnapshotApplied.current) return;
+      fullSnapshotApplied.current = request;
+    }
+    setSessions((current) =>
+      mergeSessionSnapshot({
+        current,
+        snapshot,
+        scope,
+        request,
+        initialGenerations: initial,
+        scopedWatermarks: scopedSnapshotApplied.current,
+      }),
+    );
+  }, []);
 
-      const [ps, prs, , hosts, fonts, rt] = await Promise.all([
-        harborApi.listProjects(),
-        harborApi.listPresets(),
-        refreshSessionList(),
-        harborApi.listSshHosts().catch(() => [] as SshHostEntry[]),
-        harborApi.listFonts().catch(() => [] as string[]),
-        harborApi.runtimeStatus().catch(() => null),
-      ]);
-      if (hub !== getActiveDaemonProfile()) return;
-      setProjects(ps);
-      setPresets(prs);
-      setSshHosts(hosts);
-      setSystemFonts(fonts);
-      setRuntimeStatus(rt);
-      setActiveProjectId((curr) => {
-        if (curr && ps.some((p) => p.id === curr && !p.archived)) return curr;
-        return ps.find((p) => !p.archived)?.id ?? null;
-      });
-    } catch (err) {
-      if (hub !== getActiveDaemonProfile()) return;
-      setHealth(null);
-      setRuntimeStatus(null);
-      harborWs.disconnect();
-      let message = err instanceof Error && err.message ? err.message : `Unable to reach Harbor Hub at ${endpointLabel}`;
-      if (hub.id === "default") {
-        const desktopStatus = await getDesktopDaemonStatus();
-        if (hub !== getActiveDaemonProfile()) return;
-        if (desktopStatus && !desktopStatus.ok && desktopStatus.message) {
-          message = desktopStatus.message;
-        }
+  const sshHostsLoadedRef = useRef(false);
+  const refreshSshHosts = useCallback(async () => {
+    const hub = getActiveDaemonProfile();
+    try {
+      const hosts = await harborApi.listSshHosts();
+      if (hub === getActiveDaemonProfile()) {
+        sshHostsLoadedRef.current = true;
+        setSshHosts(hosts);
       }
-      setDaemonError(message);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const hadSyncedRef = useRef(false);
+  const hadDisconnectRef = useRef(false);
+  const fullSyncInFlightRef = useRef<Promise<void> | null>(null);
+  const fullSyncPendingRef = useRef(false);
+  const runtimeStatusReqRef = useRef(0);
+  const wsProtocolErrorRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refreshData = useCallback(async (opts?: { force?: boolean }) => {
+    if (fullSyncInFlightRef.current) {
+      if (opts?.force) {
+        fullSyncPendingRef.current = true;
+      }
+      return fullSyncInFlightRef.current;
+    }
+    const hub = getActiveDaemonProfile();
+    const endpointLabel = hub.url || (typeof window !== "undefined" ? window.location.origin : "default Hub");
+    const runPass = async () => {
+      try {
+        const h = await harborApi.health();
+        if (!mountedRef.current || hub !== getActiveDaemonProfile()) return;
+        const checked = validateHubHealth(h, endpointLabel);
+        if (!checked.ok) {
+          setHealth(null);
+          setRuntimeStatus(null);
+          setDaemonError(checked.message);
+          harborWs.disconnect(true);
+          return;
+        }
+        wsProtocolErrorRef.current = null;
+        setHealth(checked.health);
+        setDaemonError(null);
+        // Mark synced before waiting on Hello so initial WS ready does not trigger a duplicate pass.
+        hadSyncedRef.current = true;
+        const wsReady = await harborWs.waitForReady(2000);
+        if (!mountedRef.current || hub !== getActiveDaemonProfile()) return;
+        if (wsProtocolErrorRef.current) {
+          return;
+        }
+        // If HTTP snapshots are about to run before WS finished subscribing, queue a catch-up resync once Hello arrives.
+        if (!wsReady && !harborWs.isConnected()) {
+          hadDisconnectRef.current = true;
+        }
+
+        const projectsReqId = ++projectsReqRef.current;
+        const rtReqId = ++runtimeStatusReqRef.current;
+        const [ps, prs, , rt] = await Promise.all([
+          harborApi.listProjects(),
+          harborApi.listPresets(),
+          refreshSessionList(),
+          harborApi.runtimeStatus().catch(() => null),
+        ]);
+        if (!mountedRef.current || hub !== getActiveDaemonProfile()) return;
+        if (projectsReqId >= projectsReqRef.current) {
+          setProjects(ps);
+          setActiveProjectId((curr) => {
+            if (curr && ps.some((p) => p.id === curr && !p.archived)) return curr;
+            return ps.find((p) => !p.archived)?.id ?? null;
+          });
+        }
+        setPresets(prs);
+        if (rtReqId >= runtimeStatusReqRef.current) {
+          setRuntimeStatus(rt);
+        }
+        setForwardsRevision((r) => r + 1);
+      } catch (err) {
+        if (!mountedRef.current || hub !== getActiveDaemonProfile()) return;
+        setHealth(null);
+        setRuntimeStatus(null);
+        harborWs.disconnect();
+        let message = err instanceof Error && err.message ? err.message : `Unable to reach Harbor Hub at ${endpointLabel}`;
+        if (hub.id === "default") {
+          const desktopStatus = await getDesktopDaemonStatus();
+          if (!mountedRef.current || hub !== getActiveDaemonProfile()) return;
+          if (desktopStatus && !desktopStatus.ok && desktopStatus.message) {
+            message = desktopStatus.message;
+          }
+        }
+        setDaemonError(message);
+      }
+    };
+
+    const task = (async () => {
+      do {
+        fullSyncPendingRef.current = false;
+        await runPass();
+      } while (
+        fullSyncPendingRef.current &&
+        mountedRef.current &&
+        hub === getActiveDaemonProfile()
+      );
+    })();
+    fullSyncInFlightRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (fullSyncInFlightRef.current === task) {
+        fullSyncInFlightRef.current = null;
+      }
     }
   }, [refreshSessionList]);
 
@@ -376,22 +466,25 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         return;
       }
     }
-    await refreshData();
+    await refreshData({ force: true });
   }, [refreshData]);
 
-  const refreshSessions = useCallback(async () => {
+  const refreshSessions = useCallback(async (projectId?: string) => {
     try {
-      await refreshSessionList();
+      await refreshSessionList(projectId);
     } catch {
       // ignore transient errors
     }
   }, [refreshSessionList]);
 
   const refreshRuntimeStatus = useCallback(async () => {
+    const hub = getActiveDaemonProfile();
+    const rtReqId = ++runtimeStatusReqRef.current;
     try {
-      const hub = getActiveDaemonProfile();
       const rt = await harborApi.runtimeStatus();
-      if (hub === getActiveDaemonProfile()) setRuntimeStatus(rt);
+      if (mountedRef.current && hub === getActiveDaemonProfile() && rtReqId >= runtimeStatusReqRef.current) {
+        setRuntimeStatus(rt);
+      }
     } catch {
       // ignore transient errors
     }
@@ -399,26 +492,40 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
 
   useEffect(() => {
     void refreshData();
+    const unsubProtoErr = harborWs.onProtocolError((message) => {
+      wsProtocolErrorRef.current = message;
+      setHealth(null);
+      setRuntimeStatus(null);
+      setDaemonError(message);
+    });
     const unsubStatus = harborWs.onStatus((connected) => {
       setWsConnected(connected);
-      if (connected) void refreshData();
+      if (!connected) {
+        if (hadSyncedRef.current) hadDisconnectRef.current = true;
+      } else if (hadDisconnectRef.current) {
+        hadDisconnectRef.current = false;
+        void refreshData({ force: true });
+      }
     });
     const unsubControl = harborWs.onControl((evt) => {
-      if (evt.type === "projects_changed" || evt.type === "hello") {
-        void refreshData();
+      if (evt.type === "hello") {
+        return;
+      } else if (evt.type === "resync_required") {
+        void refreshData({ force: true });
+      } else if (evt.type === "projects_changed") {
+        void refreshProjects().catch(() => {});
       } else if (evt.type === "sessions_changed") {
-        void refreshSessions();
+        void refreshSessions(evt.project_id || undefined);
         void refreshRuntimeStatus();
       } else if (evt.type === "nodes_changed") {
-        void refreshSessions();
         void refreshRuntimeStatus();
       } else if (evt.type === "session_state_changed") {
-        if (evt.state === "exited") void refreshRuntimeStatus();
+        if (evt.facts.process !== "running") void refreshRuntimeStatus();
         setSessions((prev) =>
           prev.map((s) =>
             s.id === evt.session_id
-              ? (s.facts && evt.facts?.generation === s.facts.generation && evt.facts.seq < s.facts.seq
-                ? s : { ...s, state: evt.state, exit_code: evt.exit_code, facts: evt.facts })
+              ? (evt.facts.generation === s.facts.generation && evt.facts.seq < s.facts.seq
+                ? s : { ...s, facts: evt.facts })
               : s,
           ),
         );
@@ -444,10 +551,17 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
       }
     });
     return () => {
+      unsubProtoErr();
       unsubStatus();
       unsubControl();
     };
-  }, [refreshData, refreshRuntimeStatus, refreshSessions]);
+  }, [refreshData, refreshProjects, refreshRuntimeStatus, refreshSessions]);
+
+  useEffect(() => {
+    if ((showAddModal || showSessionModal) && health && !sshHostsLoadedRef.current) {
+      void refreshSshHosts();
+    }
+  }, [showAddModal, showSessionModal, health, refreshSshHosts]);
 
   useEffect(() => {
     const projectId = notification?.projectId;
@@ -532,22 +646,16 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
     null;
 
   const pasteTargetSession =
-    (focusedTerminalTabSession &&
-      focusedTerminalTabSession.state !== "stopped" &&
-      focusedTerminalTabSession.state !== "exited"
+    (focusedTerminalTabSession && isSessionLive(focusedTerminalTabSession)
       ? focusedTerminalTabSession
       : null) ??
-    (lastFocusedTerminal &&
-      lastFocusedTerminal.state !== "stopped" &&
-      lastFocusedTerminal.state !== "exited"
+    (lastFocusedTerminal && isSessionLive(lastFocusedTerminal)
       ? lastFocusedTerminal
       : null) ??
-    (focusedSession &&
-      focusedSession.state !== "stopped" &&
-      focusedSession.state !== "exited"
+    (focusedSession && isSessionLive(focusedSession)
       ? focusedSession
       : null) ??
-    activeProjectSessions.find((s) => s.state !== "stopped" && s.state !== "exited") ??
+    activeProjectSessions.find((s) => isSessionLive(s)) ??
     null;
 
   const effectivePasteSessionId = pasteTargetSession?.id ?? null;
@@ -855,7 +963,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
   const handleTogglePinProject = async (project: Project) => {
     try {
       await harborApi.updateProject(project.id, { name: null, pinned: !project.pinned });
-      await refreshData();
+      await refreshProjects();
     } catch {
       // handled on next refresh
     }
@@ -870,7 +978,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
       } else if (!archived) {
         setActiveProjectId(projectId);
       }
-      await refreshData();
+      await refreshProjects();
     } catch {
       // handled on next refresh
     }
@@ -878,8 +986,8 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
 
   const handleRenameProject = async (projectId: string, name: string) => {
     try {
-      await harborApi.updateProject(projectId, { name, pinned: null });
-      await refreshData();
+      const updated = await harborApi.updateProject(projectId, { name, pinned: null });
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? { ...p, name: updated.name } : p)));
     } catch {
       // handled on next refresh
     }
@@ -909,16 +1017,15 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         await harborApi.updateProject(pinSync.id, { name: null, pinned: pinSync.pinned });
       }
       await harborApi.reorderProjects(orderedIds);
-      await refreshData();
     } catch {
-      await refreshData();
+      await refreshProjects().catch(() => {});
     }
   };
 
   const handleRenameSession = async (sessionId: string, title: string) => {
     try {
-      await harborApi.updateSession(sessionId, { title });
-      await refreshSessions();
+      const updated = await harborApi.updateSession(sessionId, { title });
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? { ...s, title: updated.title } : s)));
     } catch {
       // handled on next refresh
     }
@@ -943,7 +1050,8 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         });
         schedulePersistPreviews();
       }
-      await refreshData();
+      setProjects((prev) => prev.filter((p) => p.id !== id));
+      setSessions((prev) => prev.filter((s) => s.project_id !== id));
     } catch {
       // handled on next refresh
     }
@@ -965,6 +1073,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
   ) => {
     setSpawnError(null);
     const created = await harborApi.createSession(payload);
+    scopedSnapshotApplied.current[created.project_id] = ++snapshotRequest.current;
     const nextSessions = [...sessionsRef.current.filter((s) => s.id !== created.id), created];
     sessionsRef.current = nextSessions;
     setSessions(nextSessions);
@@ -979,7 +1088,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
       }
       return focusOrOpenTerminalTab(prev, created.id, { preview: false });
     });
-    await refreshData();
+    void refreshRuntimeStatus();
     return created;
   };
 
@@ -1087,7 +1196,11 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
   const handleStopSession = async (id: string) => {
     try {
       const stopped = await harborApi.stopSession(id);
-      setSessions((prev) => prev.map((s) => (s.id === id ? stopped : s)));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === id ? { ...stopped, facts: mergeMonotonicFacts(s.facts, stopped.facts) } : s,
+        ),
+      );
     } catch (err) {
       setSpawnError(err instanceof Error ? err.message : String(err));
     }
@@ -1096,7 +1209,13 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
   const handleRestartSession = async (session: SessionSummary, resume = false) => {
     try {
       const restarted = await harborApi.restartSession(session.id, resume);
-      setSessions((prev) => prev.map((s) => (s.id === restarted.id ? restarted : s)));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === restarted.id
+            ? { ...restarted, facts: mergeMonotonicFacts(s.facts, restarted.facts) }
+            : s,
+        ),
+      );
       setActiveProjectId(restarted.project_id);
       updateProjectLayout(restarted.project_id, (prev) =>
         focusOrOpenTerminalTab(prev, restarted.id, { preview: false }),
@@ -1108,7 +1227,11 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
 
   const handleDeleteSession = async (id: string) => {
     try {
+      const deletedProjectId = sessionsRef.current.find((s) => s.id === id)?.project_id;
       await harborApi.deleteSession(id);
+      if (deletedProjectId) {
+        scopedSnapshotApplied.current[deletedProjectId] = ++snapshotRequest.current;
+      }
       const nextSessions = sessionsRef.current.filter((s) => s.id !== id);
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
@@ -1140,7 +1263,9 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
   const handleArchiveSession = async (id: string, archived: boolean) => {
     try {
       const updated = await harborApi.updateSession(id, { archived });
-      const nextSessions = sessionsRef.current.map((s) => (s.id === id ? updated : s));
+      const nextSessions = sessionsRef.current.map((s) =>
+        s.id === id ? { ...updated, facts: mergeMonotonicFacts(s.facts, updated.facts) } : s,
+      );
       sessionsRef.current = nextSessions;
       setSessions(nextSessions);
       if (archived) {
@@ -2177,7 +2302,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
           {(() => {
             const activeCount = sessions.filter((s) => !s.archived).length;
             const liveCount = sessions.filter(
-              (s) => !s.archived && !isOffline(s) && s.state !== "stopped" && s.state !== "exited",
+              (s) => !s.archived && !isOffline(s) && isSessionLive(s),
             ).length;
             return (
               <span
@@ -2260,7 +2385,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
 
         <div className="statusbar-group">
           {focusedSession &&
-            (focusedSession.node.kind === "ssh" ||
+            (focusedSession.capabilities.forwards ||
               focusedSession.commands.length > 0 ||
               focusedSession.forwards.length > 0) && (
               <div style={{ position: "relative" }}>
@@ -2274,7 +2399,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
                   }}
                   title="Directory commands, SSH port forwards & log tail"
                 >
-                  {focusedSession.node.kind === "ssh" ? "Forwards & Run" : "Commands"}
+                  {focusedSession.capabilities.forwards ? "Forwards & Run" : "Commands"}
                 </button>
                 <StatusRunPopover
                   open={showRunPopover}
@@ -2378,7 +2503,6 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
       <SettingsModal
         open={showSettings}
         appearance={appearance}
-        systemFonts={systemFonts}
         initialTab={settingsInitialTab}
         onChange={(next) => setAppearance(normalizeAppearance(next))}
         onClose={() => setShowSettings(false)}
@@ -2397,7 +2521,7 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         sshHosts={sshHosts}
         onSaveSshHost={handleSaveSshHost}
         onCreated={async (created) => {
-          await refreshData();
+          setProjects((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
           setActiveProjectId(created.id);
         }}
         onClose={() => setShowAddModal(false)}

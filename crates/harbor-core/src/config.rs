@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use harbor_protocol::{CommandSpec, PortForwardSpec, RemoteTarget};
+use harbor_protocol::{CommandSpec, PortForwardSpec};
 use serde::Deserialize;
 
 use crate::CoreResult;
@@ -49,34 +49,6 @@ impl From<PortForwardConfig> for PortForwardSpec {
             name: f.name,
             remote_port: f.remote_port,
             local_port: f.local_port,
-        }
-    }
-}
-
-impl From<RemoteTargetConfig> for RemoteTarget {
-    fn from(value: RemoteTargetConfig) -> Self {
-        Self {
-            id: value.id,
-            name: value.name,
-            ssh_host: value.ssh_host,
-            remote_path: value.remote_path,
-            forwards: value
-                .forwards
-                .into_iter()
-                .map(|f| PortForwardSpec {
-                    name: f.name,
-                    remote_port: f.remote_port,
-                    local_port: f.local_port,
-                })
-                .collect(),
-            commands: value
-                .commands
-                .into_iter()
-                .map(|c| CommandSpec {
-                    name: c.name,
-                    cmd: c.cmd,
-                })
-                .collect(),
         }
     }
 }

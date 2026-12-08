@@ -3,11 +3,11 @@ import type { CommandSpec } from "./CommandSpec";
 import type { GitRepoRef } from "./GitRepoRef";
 import type { NodeRef } from "./NodeRef";
 import type { PortForwardSpec } from "./PortForwardSpec";
+import type { SessionCapabilities } from "./SessionCapabilities";
 import type { SessionFacts } from "./SessionFacts";
-import type { SessionKind } from "./SessionKind";
-import type { SessionState } from "./SessionState";
+import type { SessionWorkload } from "./SessionWorkload";
 
 /**
  * A managed TUI Agent or Shell session persisted by Hub and executed on a Node.
  */
-export type SessionSummary = { facts?: SessionFacts, id: string, project_id: string, title: string, kind: SessionKind, node: NodeRef, root_path: string, preset_id: string | null, command: string, args: Array<string>, cwd: string, state: SessionState, exit_code: number | null, repos: Array<GitRepoRef>, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, archived: boolean, created_at: string, };
+export type SessionSummary = { facts: SessionFacts, capabilities: SessionCapabilities, id: string, project_id: string, title: string, workload: SessionWorkload, node: NodeRef, root_path: string, preset_id: string | null, command: string, args: Array<string>, cwd: string, repos: Array<GitRepoRef>, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, archived: boolean, created_at: string, };

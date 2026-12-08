@@ -19,6 +19,7 @@ import {
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { harborApi } from "../api/client";
 import { canOpenOwnedPath, openOwnedPath } from "../api/desktopPaths";
+import { isSessionStopped } from "../utils/sessionStatus";
 import type {
   FsEntry,
   GitBranchesResponse,
@@ -157,9 +158,9 @@ export const RightSidebar = memo(function RightSidebar({
 
   const cacheRef = useRef<Record<string, ExplorerCacheEntry>>({});
   const sessionId = session?.id ?? null;
-  const nodeKind = session?.node.kind ?? null;
-  const supportsGit = Boolean(sessionId && nodeKind !== "ssh");
-  const isStopped = session?.state === "stopped" || session?.state === "exited";
+  const supportsFsList = Boolean(session?.capabilities.fs_list);
+  const supportsGit = Boolean(session?.capabilities.git);
+  const isStopped = Boolean(session && isSessionStopped(session));
 
   const activeContextRef = useRef<string | null>(sessionId);
   activeContextRef.current = sessionId;
@@ -177,7 +178,7 @@ export const RightSidebar = memo(function RightSidebar({
 
   const loadDir = useCallback(
     async (relPath: string, opts?: { silent?: boolean }) => {
-      if (!sessionId) return;
+      if (!sessionId || !supportsFsList) return;
       const requestKey = sessionId;
       if (relPath === "" && !opts?.silent) {
         setLoadingRoot(true);
@@ -200,7 +201,7 @@ export const RightSidebar = memo(function RightSidebar({
         }
       }
     },
-    [sessionId, updateCache],
+    [sessionId, supportsFsList, updateCache],
   );
 
   const loadGitStatus = useCallback(
@@ -733,7 +734,14 @@ export const RightSidebar = memo(function RightSidebar({
           <div className="pane-body">
             {tab === "files" && (
               <>
-                {fsError ? (
+                {!supportsFsList ? (
+                  <div
+                    data-testid="fs-unsupported-state"
+                    style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}
+                  >
+                    File browsing is not supported for this session.
+                  </div>
+                ) : fsError ? (
                   <div className="error-banner">{fsError}</div>
                 ) : loadingRoot && !dirMap[""] ? (
                   <div style={{ padding: 10, color: "var(--text-muted)" }}>
@@ -751,9 +759,12 @@ export const RightSidebar = memo(function RightSidebar({
 
             {tab === "git" && (
               <>
-                {session.node.kind === "ssh" ? (
-                  <div style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}>
-                    Git panel requires Local or Harbor Node.
+                {!supportsGit ? (
+                  <div
+                    data-testid="git-unsupported-state"
+                    style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}
+                  >
+                    Git is not supported for this session.
                   </div>
                 ) : gitError ? (
                   <div className="error-banner">{gitError}</div>
@@ -762,7 +773,10 @@ export const RightSidebar = memo(function RightSidebar({
                     Inspecting Git repositories…
                   </div>
                 ) : gitRepos.length === 0 ? (
-                  <div style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}>
+                  <div
+                    data-testid="git-empty-state"
+                    style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}
+                  >
                     No Git repositories detected in this directory.
                   </div>
                 ) : (

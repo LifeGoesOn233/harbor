@@ -770,7 +770,7 @@ pub async fn get_file_line_changes(
 ) -> CoreResult<GitFileLineChangesResponse> {
     validate_rel_subpath(rel_path)?;
     let norm = rel_path.trim().trim_start_matches("./");
-    let (_, repos) = crate::discovery::discover_project_repos(project_root)?;
+    let repos = crate::discovery::discover_project_repos(project_root)?;
 
     let mut best: Option<(&str, &str)> = None;
     for repo in &repos {
@@ -1404,7 +1404,7 @@ mod tests {
         std::fs::write(dir.path().join("hello.txt"), "line1\nline2-edited\n").unwrap();
         std::fs::write(dir.path().join("fresh.txt"), "brand new\n").unwrap();
 
-        let (_, repos) = crate::discovery::discover_project_repos(dir.path()).unwrap();
+        let repos = crate::discovery::discover_project_repos(dir.path()).unwrap();
         let statuses = collect_project_git_status(dir.path(), &repos).await.unwrap();
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].branch.as_deref(), Some("main"));
@@ -1470,7 +1470,7 @@ mod tests {
         stage_repo_paths(dir.path(), ".", &["测试.txt".into()])
             .await
             .unwrap();
-        let (_, repos) = crate::discovery::discover_project_repos(dir.path()).unwrap();
+        let repos = crate::discovery::discover_project_repos(dir.path()).unwrap();
         let st = collect_project_git_status(dir.path(), &repos).await.unwrap();
         assert!(st[0].changes.iter().any(|c| c.path == "测试.txt" && c.staged));
 

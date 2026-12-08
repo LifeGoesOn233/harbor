@@ -47,10 +47,10 @@ export function QuickOpenModal({
 
   useEffect(() => {
     if (!open || !session) return;
-    if (session.node.kind === "ssh") {
+    if (!session.capabilities.fs_search) {
       setFiles([]);
       setMatches([]);
-      setError("Workspace-wide search requires Local or Harbor Node session");
+      setError("Workspace-wide search is not supported for this session.");
       return;
     }
 

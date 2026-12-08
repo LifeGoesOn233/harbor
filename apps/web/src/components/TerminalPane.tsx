@@ -28,6 +28,7 @@ import { MenuAction, ViewportContextMenu } from "./ViewportContextMenu";
 import { containTerminalIme } from "../utils/terminalIme";
 import { fitTerminalSafely } from "../utils/terminalFit";
 import { shouldBypassTerminalKeyEvent } from "../utils/shortcuts";
+import { displayState, sessionExitCode } from "../utils/sessionStatus";
 import { getTerminalTheme } from "../utils/terminalThemes";
 
 interface TerminalPaneProps {
@@ -161,7 +162,8 @@ export const TerminalPane = memo(function TerminalPane({
     [searchQuery, searchCaseSensitive, searchRegex],
   );
 
-  const isStopped = session.state === "stopped";
+  const isStopped = session.facts.process === "stopped";
+  const exitCode = sessionExitCode(session);
   const isStoppedRef = useRef(isStopped);
   isStoppedRef.current = isStopped;
 
@@ -718,7 +720,7 @@ export const TerminalPane = memo(function TerminalPane({
     const imgItem = Array.from(items).find(
       (item) => item.kind === "file" && item.type.startsWith("image/"),
     );
-    if (!imgItem || hasPlainText || session.node.kind === "ssh") return;
+    if (!imgItem || hasPlainText || !session.capabilities.paste_image) return;
     const file = imgItem.getAsFile();
     if (!file) return;
     e.preventDefault();
@@ -744,7 +746,7 @@ export const TerminalPane = memo(function TerminalPane({
       const localPath = desktopOwnsPaths(session.node.kind) ? getDroppedFilePath(file) : null;
       if (localPath) {
         injected.push(shellQuotePath(localPath));
-      } else if (file.type.startsWith("image/") && session.node.kind !== "ssh") {
+      } else if (file.type.startsWith("image/") && session.capabilities.paste_image) {
         try {
           const saved = await harborApi.pasteSessionImage(session.id, file);
           injected.push(shellQuotePath(saved.path));
@@ -802,7 +804,7 @@ export const TerminalPane = memo(function TerminalPane({
       className={`terminal-pane-wrap ${focused ? "focused" : ""}`}
       style={{ display: visible ? "flex" : "none" }}
       data-session-id={session.id}
-      data-session-state={session.state}
+      data-session-state={displayState(session)}
       onMouseDown={() => onFocusRef.current(session.id)}
       onPasteCapture={(e) => void handlePasteCapture(e)}
       onDragOver={(e) => {
@@ -997,16 +999,16 @@ export const TerminalPane = memo(function TerminalPane({
         </div>
       )}
 
-      {(session.state === "exited" || session.state === "stopped") && (
+      {session.facts.process !== "running" && (
         <div className="exited-banner">
           <span>
-            {session.state === "stopped"
+            {session.facts.process === "stopped"
               ? session.node.kind === "ssh"
                 ? "SSH session disconnected"
                 : "Session stopped"
               : session.node.kind === "ssh"
-                ? `SSH disconnected${session.exit_code !== null ? ` (code ${session.exit_code}${session.exit_code === 255 ? " — check host/key/network" : ""})` : ""}.`
-                : `Process exited${session.exit_code !== null ? ` (code ${session.exit_code})` : ""}.`}
+                ? `SSH disconnected${exitCode !== null ? ` (code ${exitCode}${exitCode === 255 ? " — check host/key/network" : ""})` : ""}.`
+                : `Process exited${exitCode !== null ? ` (code ${exitCode})` : ""}.`}
           </span>
           <div style={{ display: "flex", gap: 6 }}>
             <button

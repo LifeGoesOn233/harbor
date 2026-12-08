@@ -47,7 +47,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', () =
     const id = await launchSessionAndWait(page, () =>
       page.locator(".agent-stage-body").getByRole("button", { name: "Claude Code", exact: true }).click());
     const row = page.locator(`.sidebar-session-row[data-session-id="${id}"]`);
-    await expect(row).toHaveAttribute("data-session-state", "idle");
+    await expect(row).toHaveAttribute("data-session-state", "running");
     expect(notifications).toEqual([]);
     for (let turn = 1; turn <= 2; turn++) {
       await typeInActiveTerminal(page, `turn ${turn}`, id);

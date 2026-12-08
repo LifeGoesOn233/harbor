@@ -7,8 +7,9 @@ use chrono::Utc;
 use harbor_core::config::load_project_config;
 use harbor_core::discovery::discover_project_repos;
 use harbor_protocol::{
-    CommandSpec, NodeRef, PortForwardSpec, Project, RegisterProjectRequest, SessionKind,
-    SessionLocation, SessionState, SessionSummary, UpdateProjectRequest, WsServerEvent,
+    CommandSpec, NodeRef, PortForwardSpec, ProcessState, Project, RegisterProjectRequest,
+    SessionCapabilities, SessionFacts, SessionLocation, SessionSummary, SessionWorkload,
+    TurnSource, TurnState, UpdateProjectRequest, WsServerEvent,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::sync::broadcast;
@@ -49,7 +50,7 @@ impl AppState {
 
         init_and_migrate_db(&conn)?;
 
-        let (events_tx, _) = broadcast::channel(256);
+        let (events_tx, _) = broadcast::channel(1024);
         let db = Arc::new(Mutex::new(conn));
         let exit_db = db.clone();
         let mut pty = PtyManager::new(events_tx.clone(), daemon_url);
@@ -73,12 +74,10 @@ impl AppState {
                                 );
                             }
                         }
-                        Ok(WsServerEvent::SessionStateChanged {
-                            session_id,
-                            facts: Some(f),
-                            ..
-                        }) if f.process != harbor_protocol::ProcessState::Running => {
-                            persist_exit(&db_bg, &session_id, &f);
+                        Ok(WsServerEvent::SessionStateChanged { session_id, facts })
+                            if facts.process != ProcessState::Running =>
+                        {
+                            persist_exit(&db_bg, &session_id, &facts);
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -418,9 +417,7 @@ impl AppState {
                         let client = self.nodes.client_for(endpoint);
                         if let Ok((_, Some(stopped))) = client.kill_session(uuid).await {
                             let mut summary = s.clone();
-                            summary.state = stopped.state;
                             summary.facts = stopped.facts;
-                            summary.exit_code = stopped.exit_code;
                             self.upsert_session(&summary).map_err(|msg| (500, msg))?;
                         }
                         self.nodes.unregister_session(uuid);
@@ -502,9 +499,9 @@ impl AppState {
         root_path: &str,
         commands: &[CommandSpec],
         forwards: &[PortForwardSpec],
-    ) {
+    ) -> bool {
         let Ok(conn) = self.db.lock() else {
-            return;
+            return false;
         };
         let now = Utc::now().to_rfc3339();
         let loc = PendingLocation {
@@ -514,7 +511,7 @@ impl AppState {
             commands: commands.to_vec(),
             forwards: forwards.to_vec(),
         };
-        let _ = insert_or_update_location_conn(&conn, project_id, &loc, &now);
+        insert_or_update_location_conn(&conn, project_id, &loc, &now).unwrap_or(false)
     }
 
     pub fn persist_terminal_facts(&self, id: &str, facts: &harbor_protocol::SessionFacts) {
@@ -524,10 +521,11 @@ impl AppState {
     pub fn upsert_session(&self, summary: &SessionSummary) -> Result<(), String> {
         let conn = self.db.lock().map_err(|e| e.to_string())?;
         let (node_kind, node_target) = encode_node_ref(&summary.node);
-        let kind_str = encode_session_kind(summary.kind);
+        let kind_str = encode_session_workload(summary.workload);
         let args_json = serde_json::to_string(&summary.args).unwrap_or_else(|_| "[]".into());
         let cmds_json = serde_json::to_string(&summary.commands).unwrap_or_else(|_| "[]".into());
         let fwds_json = serde_json::to_string(&summary.forwards).unwrap_or_else(|_| "[]".into());
+        let facts_json = serde_json::to_string(&summary.facts).expect("serialize facts");
 
         conn.execute(
             "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at, terminal_facts)
@@ -565,7 +563,7 @@ impl AppState {
                 &fwds_json,
                 i64::from(summary.archived),
                 &summary.created_at,
-                summary.facts.as_ref().map(|f| serde_json::to_string(f).expect("serialize facts"))
+                facts_json
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -603,6 +601,34 @@ impl AppState {
         )
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    /// Returns the persisted remote node endpoint when a session may still be live on that node.
+    pub fn remote_owner_for_kill(&self, id: &str) -> Option<String> {
+        let conn = self.db.lock().ok()?;
+        let (node_kind, node_target, facts_raw): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT node_kind, node_target, terminal_facts FROM sessions WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .ok()??;
+        if node_kind != "remote_daemon" {
+            return None;
+        }
+        let endpoint = normalize_endpoint(&node_target);
+        if endpoint.is_empty() {
+            return None;
+        }
+        if let Some(raw) = facts_raw
+            && let Ok(facts) = serde_json::from_str::<SessionFacts>(&raw)
+            && facts.process == ProcessState::Stopped
+            && !facts.generation.starts_with("stored-")
+        {
+            return None;
+        }
+        Some(endpoint)
     }
 
     pub fn set_session_archived(&self, id: &str, archived: bool) -> Result<bool, String> {
@@ -660,12 +686,13 @@ impl AppState {
     }
 
     pub async fn hydrate_session(&self, mut s: SessionSummary) -> SessionSummary {
+        s.capabilities = SessionCapabilities::for_node(&s.node);
         match &s.node {
             NodeRef::Local => {
                 let root = PathBuf::from(&s.root_path);
                 if root.is_dir() {
                     if s.repos.is_empty()
-                        && let Ok((_, repos)) = discover_project_repos(&root)
+                        && let Ok(repos) = discover_project_repos(&root)
                     {
                         s.repos = repos;
                     }
@@ -730,9 +757,8 @@ impl AppState {
         for session in self.pty.list_sessions(None) {
             if let Ok(id) = Uuid::parse_str(&session.id)
                 && let Ok(Some(stopped)) = self.pty.kill_session(id)
-                && let Some(facts) = &stopped.facts
             {
-                self.persist_terminal_facts(&session.id, facts);
+                self.persist_terminal_facts(&session.id, &stopped.facts);
             }
         }
         self.pty.kill_all_sessions();
@@ -962,57 +988,72 @@ fn decode_node_ref(kind: &str, target: &str) -> NodeRef {
     }
 }
 
-fn encode_session_kind(kind: SessionKind) -> &'static str {
-    match kind {
-        SessionKind::LocalAgentTui => "local_agent_tui",
-        SessionKind::LocalShell => "local_shell",
-        SessionKind::RemoteSshShell => "remote_ssh_shell",
-        SessionKind::RemoteNodePty => "remote_node_pty",
+fn encode_session_workload(workload: SessionWorkload) -> &'static str {
+    match workload {
+        SessionWorkload::AgentCli => "agent_cli",
+        SessionWorkload::Shell => "shell",
     }
 }
 
-fn decode_session_kind(kind: &str) -> SessionKind {
+fn decode_session_workload(kind: &str, preset_id: Option<&str>) -> SessionWorkload {
     match kind {
-        "local_agent_tui" => SessionKind::LocalAgentTui,
-        "remote_ssh_shell" => SessionKind::RemoteSshShell,
-        "remote_node_pty" => SessionKind::RemoteNodePty,
-        _ => SessionKind::LocalShell,
+        "agent_cli" | "local_agent_tui" => SessionWorkload::AgentCli,
+        "shell" | "local_shell" => SessionWorkload::Shell,
+        "remote_ssh_shell" | "remote_node_pty" => {
+            if preset_id == Some("shell") {
+                SessionWorkload::Shell
+            } else {
+                SessionWorkload::AgentCli
+            }
+        }
+        _ => SessionWorkload::Shell,
+    }
+}
+
+fn synthesized_stopped_facts(id: &str) -> SessionFacts {
+    SessionFacts {
+        generation: format!("stored-{id}"),
+        seq: 0,
+        process: ProcessState::Stopped,
+        turn: TurnState::Unknown,
+        source: TurnSource::None,
+        exit_code: None,
+        turn_id: None,
+        request_id: None,
+        last_turn_outcome: None,
+        activity: None,
     }
 }
 
 fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let id: String = row.get(0)?;
+    let kind_raw: String = row.get(3)?;
     let node_kind: String = row.get(4)?;
     let node_target: String = row.get(5)?;
+    let preset_id: Option<String> = row.get(8)?;
     let args_json: String = row.get(10)?;
     let cmds_json: String = row.get(11)?;
     let fwds_json: String = row.get(12)?;
     let archived: i64 = row.get(14)?;
-    let facts: Option<harbor_protocol::SessionFacts> = row
+    let facts = row
         .get::<_, Option<String>>(15)?
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(|f: &harbor_protocol::SessionFacts| {
-            f.process != harbor_protocol::ProcessState::Running
-        });
+        .and_then(|s| serde_json::from_str::<SessionFacts>(&s).ok())
+        .filter(|f| f.process != ProcessState::Running)
+        .unwrap_or_else(|| synthesized_stopped_facts(&id));
+    let node = decode_node_ref(&node_kind, &node_target);
+    let capabilities = SessionCapabilities::for_node(&node);
     Ok(SessionSummary {
-        id: row.get(0)?,
+        id,
         project_id: row.get(1)?,
         title: row.get(2)?,
-        kind: decode_session_kind(&row.get::<_, String>(3)?),
-        node: decode_node_ref(&node_kind, &node_target),
+        workload: decode_session_workload(&kind_raw, preset_id.as_deref()),
+        capabilities,
+        node,
         root_path: row.get(6)?,
         cwd: row.get(7)?,
-        preset_id: row.get(8)?,
+        preset_id,
         command: row.get(9)?,
         args: serde_json::from_str(&args_json).unwrap_or_default(),
-        state: if facts
-            .as_ref()
-            .is_some_and(|f| f.process == harbor_protocol::ProcessState::Exited)
-        {
-            SessionState::Exited
-        } else {
-            SessionState::Stopped
-        },
-        exit_code: facts.as_ref().and_then(|f| f.exit_code),
         facts,
         repos: Vec::new(),
         commands: serde_json::from_str(&cmds_json).unwrap_or_default(),
@@ -1035,18 +1076,49 @@ fn insert_or_update_location_conn(
     project_id: &str,
     loc: &PendingLocation,
     created_at: &str,
-) -> Result<(), String> {
-    let id = Uuid::new_v4().to_string();
+) -> Result<bool, String> {
     let (node_kind, node_target) = encode_node_ref(&loc.node);
     let cmd_json = serde_json::to_string(&loc.commands).unwrap_or_else(|_| "[]".into());
     let fwd_json = serde_json::to_string(&loc.forwards).unwrap_or_else(|_| "[]".into());
+    let existing = conn
+        .query_row(
+            "SELECT commands_json, forwards_json
+             FROM project_locations
+             WHERE project_id = ?1 AND node_kind = ?2 AND node_target = ?3 AND root_path = ?4",
+            params![project_id, &node_kind, &node_target, &loc.root_path],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some((prev_cmd, prev_fwd)) = existing {
+        let next_cmd = if cmd_json != "[]" { &cmd_json } else { &prev_cmd };
+        let next_fwd = if fwd_json != "[]" { &fwd_json } else { &prev_fwd };
+        if next_cmd == &prev_cmd && next_fwd == &prev_fwd {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE project_locations
+             SET commands_json = ?1, forwards_json = ?2
+             WHERE project_id = ?3 AND node_kind = ?4 AND node_target = ?5 AND root_path = ?6",
+            params![
+                next_cmd,
+                next_fwd,
+                project_id,
+                &node_kind,
+                &node_target,
+                &loc.root_path
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+
+    let id = Uuid::new_v4().to_string();
     conn.execute(
         "INSERT INTO project_locations
             (id, project_id, label, node_kind, node_target, root_path, commands_json, forwards_json, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(project_id, node_kind, node_target, root_path) DO UPDATE SET
-            commands_json = CASE WHEN excluded.commands_json != '[]' THEN excluded.commands_json ELSE project_locations.commands_json END,
-            forwards_json = CASE WHEN excluded.forwards_json != '[]' THEN excluded.forwards_json ELSE project_locations.forwards_json END",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             &id,
             project_id,
@@ -1060,7 +1132,7 @@ fn insert_or_update_location_conn(
         ],
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(true)
 }
 
 fn load_project_locations(
@@ -1260,19 +1332,18 @@ mod tests {
         let sid = Uuid::new_v4().to_string();
         state
             .upsert_session(&SessionSummary {
-                facts: None,
+                facts: synthesized_stopped_facts(&sid),
+                capabilities: SessionCapabilities::for_node(&NodeRef::Local),
                 id: sid.clone(),
                 project_id: p1.id.clone(),
                 title: "Shell".into(),
-                kind: SessionKind::LocalShell,
+                workload: SessionWorkload::Shell,
                 node: NodeRef::Local,
                 root_path: dir.to_string_lossy().into_owned(),
                 preset_id: Some("shell".into()),
                 command: "/bin/bash".into(),
                 args: vec!["-l".into()],
                 cwd: dir.to_string_lossy().into_owned(),
-                state: SessionState::Stopped,
-                exit_code: None,
                 repos: Vec::new(),
                 commands: Vec::new(),
                 forwards: Vec::new(),
@@ -1316,6 +1387,166 @@ mod tests {
         assert_eq!(after[0].id, p2.id);
         assert_eq!(after[1].id, p1.id);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn reads_legacy_v3_session_rows_with_synthesized_facts_and_capabilities() {
+        let dir = std::env::temp_dir().join(format!("hb-legacy-sess-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, pinned, sort_order, created_at)
+                 VALUES ('p-leg', 'legacy-proj', 0, 1, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, created_at, terminal_facts)
+                 VALUES
+                 ('s-agent', 'p-leg', 'Claude Legacy', 'local_agent_tui', 'local', '', '/tmp', '/tmp', 'claude-code', 'claude', '2026-01-01T00:00:00Z', NULL),
+                 ('s-ssh', 'p-leg', 'GPU SSH', 'remote_ssh_shell', 'ssh', 'gpu-box', '/data', '/data', 'shell', 'ssh gpu-box', '2026-01-01T00:01:00Z', NULL),
+                 ('s-ssh-custom', 'p-leg', 'SSH Claude', 'remote_ssh_shell', 'ssh', 'gpu-box', '/data', '/data', NULL, 'claude --continue', '2026-01-01T00:02:00Z', NULL),
+                 ('s-node-custom', 'p-leg', 'Node Codex', 'remote_node_pty', 'remote_daemon', 'http://127.0.0.1:4748', '/data', '/data', NULL, 'codex', '2026-01-01T00:03:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let sessions = state.list_stored_sessions(Some("p-leg")).unwrap();
+        assert_eq!(sessions.len(), 4);
+
+        let agent = sessions.iter().find(|s| s.id == "s-agent").unwrap();
+        assert_eq!(agent.workload, SessionWorkload::AgentCli);
+        assert_eq!(agent.facts.process, ProcessState::Stopped);
+        assert_eq!(agent.facts.generation, "stored-s-agent");
+        assert!(agent.capabilities.git && agent.capabilities.fs_write);
+
+        let ssh = sessions.iter().find(|s| s.id == "s-ssh").unwrap();
+        assert_eq!(ssh.workload, SessionWorkload::Shell);
+        assert_eq!(ssh.facts.process, ProcessState::Stopped);
+        assert!(ssh.capabilities.fs_list && ssh.capabilities.forwards && !ssh.capabilities.git);
+
+        let ssh_custom = sessions.iter().find(|s| s.id == "s-ssh-custom").unwrap();
+        assert_eq!(ssh_custom.workload, SessionWorkload::AgentCli);
+
+        let node_custom = sessions.iter().find(|s| s.id == "s-node-custom").unwrap();
+        assert_eq!(node_custom.workload, SessionWorkload::AgentCli);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_natural_exit_persists_across_hub_restart_and_rejects_stale_generation() {
+        let dir = std::env::temp_dir().join(format!("hb-exit-persist-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (session_id, old_exit_facts, mut restarted_summary) = {
+            let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+            let project = state
+                .register_project(RegisterProjectRequest {
+                    name: Some("exit-persist".into()),
+                    root_path: None,
+                    node: None,
+                })
+                .await
+                .unwrap();
+
+            let mut rx = state.events_tx.subscribe();
+            let spawned = state
+                .pty
+                .spawn_session(
+                    crate::pty::SpawnSessionTarget {
+                        forced_session_id: None,
+                        node: NodeRef::Local,
+                        root_path: dir.to_string_lossy().into_owned(),
+                        title_locked: false,
+                        repos: Vec::new(),
+                        commands: Vec::new(),
+                        forwards: Vec::new(),
+                    },
+                    harbor_protocol::CreateSessionRequest {
+                        project_id: project.id.clone(),
+                        node: Some(NodeRef::Local),
+                        root_path: Some(dir.to_string_lossy().into_owned()),
+                        preset_id: None,
+                        command: Some("/bin/sh".into()),
+                        args: Some(vec!["-c".into(), "exit 7".into()]),
+                        cwd_rel: None,
+                        title: Some("Exit 7".into()),
+                        commands: Vec::new(),
+                        forwards: Vec::new(),
+                        cols: Some(80),
+                        rows: Some(24),
+                    },
+                )
+                .unwrap();
+            state.upsert_session(&spawned).unwrap();
+            if let Ok(uuid) = Uuid::parse_str(&spawned.id)
+                && let Some(live) = state.pty.session_summary(uuid)
+                && live.facts.process != ProcessState::Running
+                && live.facts.generation == spawned.facts.generation
+            {
+                state.persist_terminal_facts(&spawned.id, &live.facts);
+            }
+
+            let exited_facts = if let Some(stored) = state.get_stored_session(&spawned.id).unwrap()
+                && stored.facts.process == ProcessState::Exited
+            {
+                stored.facts
+            } else {
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        if let Ok(WsServerEvent::SessionStateChanged { session_id, facts }) =
+                            rx.recv().await
+                            && session_id == spawned.id
+                            && facts.process == ProcessState::Exited
+                        {
+                            break facts;
+                        }
+                    }
+                })
+                .await
+                .unwrap()
+            };
+            assert_eq!(exited_facts.process, ProcessState::Exited);
+            assert_eq!(exited_facts.exit_code, Some(7));
+            state.shutdown().await;
+            let sid = spawned.id.clone();
+            (sid, exited_facts, spawned)
+        };
+
+        // Reopen database cleanly: Exited(7) must survive Hub restart.
+        let reopened = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let after_restart = reopened.get_stored_session(&session_id).unwrap().unwrap();
+        assert_eq!(after_restart.facts.process, ProcessState::Exited);
+        assert_eq!(after_restart.facts.exit_code, Some(7));
+
+        // Simulate session restart with a new generation: stale callbacks from old generation must be ignored.
+        restarted_summary.facts.generation = "gen-restarted-2".into();
+        restarted_summary.facts.seq = 0;
+        restarted_summary.facts.process = ProcessState::Running;
+        restarted_summary.facts.exit_code = None;
+        reopened.upsert_session(&restarted_summary).unwrap();
+
+        let mut stale_exit = old_exit_facts.clone();
+        stale_exit.seq += 100;
+        reopened.persist_terminal_facts(&session_id, &stale_exit);
+        reopened.shutdown().await;
+
+        let reopened_again = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let after_second_restart = reopened_again
+            .get_stored_session(&session_id)
+            .unwrap()
+            .unwrap();
+        // Raw row was still gen-restarted-2 (Running), so reopened maps Running -> synthesized Stopped,
+        // never leaking the stale Exited(7) from the old generation.
+        assert_eq!(after_second_restart.facts.process, ProcessState::Stopped);
+        assert_eq!(after_second_restart.facts.exit_code, None);
+        reopened_again.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 }
