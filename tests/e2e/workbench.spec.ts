@@ -172,6 +172,71 @@ test.describe("Harbor Web Workbench", () => {
     await expect(image).toBeVisible();
   });
 
+  test("context menu action icons align across project, session and terminal", async ({ page }, info) => {
+    await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+    await gotoHarbor(page, vite.url);
+    await focusProject(page, "proj-alpha");
+    if (!(await page.locator(".terminal-pane-wrap:visible").count())) {
+      await launchSessionAndWait(page, () => page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click());
+    }
+    const group = page.locator(".project-group", { hasText: "proj-alpha" });
+    const menu = page.getByRole("menu");
+    for (const [trigger, name] of [
+      [group.locator(".project-card"), "project"],
+      [group.locator(".sidebar-session-row").first(), "session"],
+      [page.locator(".xterm-host:visible").first(), "terminal"],
+    ] as const) {
+      await trigger.click({ button: "right" });
+      await expect(menu).toBeVisible();
+      const buttons = menu.getByRole("button");
+      const icons = buttons.locator(':scope > svg:first-child[aria-hidden="true"]');
+      await expect(icons).toHaveCount(await buttons.count());
+      const positions = await icons.evaluateAll(elements => elements.map(element => {
+        const icon = element.getBoundingClientRect();
+        const row = element.parentElement!.getBoundingClientRect();
+        return { left: icon.left, centerOffset: (icon.top + icon.bottom - row.top - row.bottom) / 2 };
+      }));
+      for (const position of positions) {
+        expect(position.left).toBeCloseTo(positions[0].left, 1);
+        expect(Math.abs(position.centerOffset)).toBeLessThan(1);
+      }
+      if (name === "terminal") {
+        await expect(menu.getByRole("button", { name: /^Copy/ })).toBeDisabled();
+        await expect(menu.getByRole("button", { name: /^Split Right/ }).locator("svg.lucide-columns-2")).toBeVisible();
+        await expect(menu.getByRole("button", { name: /^Split Down/ }).locator("svg.lucide-rows-2")).toBeVisible();
+        const edges = await menu.locator(".kbd").evaluateAll(keys => keys.map(key => key.getBoundingClientRect().right));
+        expect(edges).toHaveLength(3);
+        expect(Math.max(...edges) - Math.min(...edges)).toBeLessThan(1);
+      } else {
+        await expect(menu.getByRole("button", { name: /^Delete/ })).toHaveClass(/danger/);
+      }
+      await menu.screenshot({ path: info.outputPath(`${name}-menu.png`) });
+      if (name === "terminal") {
+        await menu.getByRole("button", { name: /^Find in Terminal/ }).click();
+        await expect(page.getByPlaceholder("Find in terminal…")).toBeVisible();
+      } else {
+        await page.keyboard.press("Escape");
+      }
+      await expect(menu).toBeHidden();
+    }
+
+    const created = await page.request.post(`${daemon.url}/api/sessions`, { data: {
+      project_id: await group.locator(".project-card").getAttribute("data-project-id"),
+      node: { kind: "local" }, root_path: fixtures.alphaPath, preset_id: "shell", title: "Inactive target", cols: 80, rows: 24,
+    } });
+    expect(created.ok()).toBeTruthy();
+    const { id } = await created.json();
+    try {
+      const inactive = group.locator(`.sidebar-session-row[data-session-id="${id}"]`);
+      await inactive.click({ button: "right" });
+      await menu.getByRole("button", { name: "Rename Session" }).click();
+      await expect(inactive.getByRole("textbox")).toHaveValue("Inactive target");
+      await expect(inactive).not.toHaveClass(/\bactive\b/);
+    } finally {
+      await page.request.delete(`${daemon.url}/api/sessions/${id}`);
+    }
+  });
+
   test("workbench font family and size preview, persist and reset independently of terminal, code and zoom", async ({ page }, info) => {
     await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
     await gotoHarbor(page, vite.url);
@@ -217,6 +282,7 @@ test.describe("Harbor Web Workbench", () => {
     })));
     const terminalMenu = page.getByRole("menu", { name: "Terminal Context Menu" });
     await expect(terminalMenu.getByText("Export Session Log", { exact: false })).toBeInViewport({ ratio: 1 });
+    expect(await terminalMenu.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     await page.keyboard.press("Escape");
     await expect(terminalMenu).toBeHidden();
     await tab.click({ button: "right" });

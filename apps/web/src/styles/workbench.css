@@ -591,3 +591,17 @@
   background: var(--bg-hover);
   color: var(--text-primary);
 }
+
+.wb-tab-context-menu:has(.term-ctx-item > .kbd) {
+  width: max-content;
+}
+
+.wb-tab-context-menu .term-ctx-item > .kbd {
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+.wb-tab-context-menu .term-ctx-item.danger,
+.wb-tab-context-menu .term-ctx-item.danger:is(:hover, :focus-visible) {
+  color: var(--status-err);
+}
