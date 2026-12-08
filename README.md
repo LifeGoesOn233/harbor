@@ -4,7 +4,7 @@
 
 It puts TUI coding agents (`claude`, `codex`, `agy`, and any CLI harness) at the center, natively supports **single-repo, multi-repo, and bare-repo-pool worktree** project layouts without rigid directory rules, and unifies **local development with zero-invasion SSH/SFTP remote inspection & deployment**.
 
-## What Works Today (v0.2.0 · Protocol v3)
+## What Works Today (v0.2.1 · Protocol v3)
 
 - **Hub + Node Rust Daemon (`harbor-daemon`)**: A single binary supporting `--mode hub` (control plane, SQLite state, local PTYs, SSH/SFTP, deduplicated node clients) and `--mode node` (stateless remote worker). Owns POSIX PTYs (`portable-pty`) with a 2 MiB scrollback buffer, 4 ms / 64 KiB output coalescing, Binary WebSocket multiplexing, and Hub-restart session continuity — closing or reloading the UI never interrupts running TUI agents.
 - **Per-Project Unified Workbench (`apps/web` + Thin Frameless Electron Shell `apps/desktop`)**:
@@ -14,15 +14,17 @@ It puts TUI coding agents (`claude`, `codex`, `agy`, and any CLI harness) at the
   4. **CodeMirror 6 Preview, Diff & Review (macOS: `Cmd+E`)**: Lifted single-row pane actions (`To TUI`, `Edit`, `Annotate`, `Copy`), `@codemirror/merge` per-file collapsible Diff (`Unified | Split`), Git line gutter markers, clickable line selection & inline review annotations pasted via **Bracketed Paste**, plus GFM Markdown + image lightbox, JSON Tree, and SVG views.
   5. **Right Context Explorer** (macOS: `Cmd+J`): Session-bound `Files`, multi-repo `Git` (Stage / Unstage / Discard / Commit, branches, Recent Commits diff, Fetch / Pull / Push), and `TODO` (`TODO.md` checklist toggles & `To TUI`), remaining browsable even when a Session is `stopped`.
 - **Seamless Local + Remote Targets (SSH/SFTP + Harbor Node)**: OpenSSH config host discovery & SSH command parser (`SshTargetPicker`), SFTP file browsing (`russh-sftp` over `ssh -T -s sftp` + `ControlMaster`), interactive SSH PTYs, target-deduplicated `ssh -N -L` port forwards, remote `OSC` auto-rename, and persistent remote `harbor-daemon --mode node` workers (`docker/dev-remote/` included for local dev testing).
-- **Three-Layer Agent State Machine & Native Notifications**: L1 `harbor hook <working|waiting_approval|idle|done>` (`$HARBOR_SESSION_ID` / `$HARBOR_HOOK_URL`), L2 streaming `vte` bypass parser (`OSC 7501` / `OSC 9` / `OSC 777;notify`), L3 3s idle watchdog + exit code, surfaced as sidebar/tab status dots and click-to-focus Electron desktop notifications.
+- **Session status & notifications**: Hooks and structured OSC 7501 distinguish working turns, human requests and outcomes; ordinary terminal activity does not resolve a request. Per-client unread results survive idle, and a reconnecting Hub restores the Remote Node snapshot.
 - **Zero-Drift Type Contract (`harbor-protocol`)**: Rust structs auto-export TypeScript definitions via `ts-rs`.
 - **CLI Control Client (`harbor-cli`)**: `harbor status`, `harbor projects ls/add/rm`, `harbor sessions ls/new/kill`, `harbor hook <state>`.
 
-## Current v0.2.x priorities (planned, not release claims)
+## Using the Linux release archive
 
-1. Fix false-success review delivery and line-range targeting, misplaced tab menus, and lingering terminal selection after Ctrl+Click.
-2. Finish everyday file actions, static HTML gallery preview with isolated relative assets, standalone video file playback/seeking (no embedded MP4 player in Markdown), and consistent solid focus indicators. Mermaid diagram rendering is a separate, non-blocking enhancement; a dev-server browser belongs to Phase 3.
-3. Only after the agreed Phase 1 fixes and features are complete, review the entire architecture: UI and desktop shell, daemon and remote nodes, protocols and storage, build and tests. Simplify, refactor, replace the stack, or rewrite if warranted; finish the chosen migration and verify existing behavior before Phase 2. Persistent task drafts, handoff and exact resume belong to Phase 2.
+Verify the accompanying checksum with `sha256sum -c harbor-v0.2.1-linux-x64.tar.gz.sha256`, then extract the archive. Run `./harbor-daemon` to start a local Hub and `./harbor status` to inspect it. To open the desktop workbench, run `electron apps/desktop/electron/main.mjs` from the extracted directory with Electron 45 installed. Keep the directory structure intact; Electron is not bundled.
+
+## Next steps
+
+The Phase 1 follow-up fixes are documented in [the changelog](CHANGELOG.md). Architecture review precedes Phase 2; persistent task drafts, handoff and exact resume remain future work.
 
 See the [ordered checklist](TODO.md) and [behavioral baseline](docs/e2e-baseline.md) for acceptance criteria. In the current worktree the command palette and Quick Open use `Ctrl+Shift+K` and `Ctrl+Shift+O` on Linux/Windows, or `Cmd+K` and `Cmd+P` on macOS. See **Settings → Shortcuts** for the full list.
 
