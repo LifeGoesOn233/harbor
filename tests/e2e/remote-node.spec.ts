@@ -34,6 +34,7 @@ const test = base.extend<{ remote: RemoteWorkbench }>({
       daemon = await startIsolatedDaemon({
         port: await findFreePort(),
         dataDir: fixtures.dataDir,
+        extraEnv: { HARBOR_NODE_AUTH_TOKEN: fakeNode.authToken },
       });
       vite = await startIsolatedVite({ webPort: await findFreePort(), daemonUrl: daemon.url });
       await use({ fakeNode, fixtures, daemonUrl: daemon.url, webUrl: vite.url });
@@ -69,6 +70,64 @@ async function openRemoteProject(page: Page, { fakeNode, webUrl }: RemoteWorkben
 }
 
 test.describe("Harbor Docker remote-node workbench", () => {
+  test("enforces Bearer token auth on /node/* and /node/ws while keeping health public", async ({
+    remote,
+  }) => {
+    const { endpoint, authToken } = remote.fakeNode;
+
+    const healthRes = await fetch(`${endpoint}/node/health`);
+    expect(healthRes.status).toBe(200);
+    expect((await healthRes.json()) as { mode: string; protocol_version: number }).toMatchObject({
+      mode: "node",
+      protocol_version: 4,
+    });
+
+    const unauthSessions = await fetch(`${endpoint}/node/sessions`);
+    expect(unauthSessions.status).toBe(401);
+    expect((await unauthSessions.json()) as { code: string }).toMatchObject({
+      code: "unauthorized",
+    });
+
+    const wrongTokenRes = await fetch(`${endpoint}/node/sessions`, {
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    expect(wrongTokenRes.status).toBe(401);
+
+    const validRes = await fetch(`${endpoint}/node/sessions`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    expect(validRes.status).toBe(200);
+
+    // Unauthenticated WebSocket upgrade must be rejected with HTTP 401.
+    const wsUrl = endpoint.replace(/^http:/, "ws:") + "/node/ws";
+    const wsRejectStatus = await new Promise<number>((resolve, reject) => {
+      import("node:http").then(({ default: http }) => {
+        const u = new URL(endpoint);
+        const req = http.request({
+          hostname: u.hostname,
+          port: Number(u.port),
+          path: "/node/ws",
+          method: "GET",
+          headers: {
+            Connection: "Upgrade",
+            Upgrade: "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": Buffer.from("harbor-test-key-0").toString("base64"),
+          },
+        });
+        req.on("response", (res) => {
+          resolve(res.statusCode ?? 0);
+          req.destroy();
+        });
+        req.on("error", (err) => {
+          reject(err);
+        });
+        req.end();
+      });
+    });
+    expect(wsRejectStatus, `Expected 401 rejecting WS ${wsUrl}`).toBe(401);
+  });
+
   test("standalone MP4 decodes, plays, pauses and seeks on a remote node", async ({ page, remote }) => {
     // A private MP4 sample-entry type (hbrX) marks the MPEG-2 negative fixture,
     // so its rejection does not depend on the browser's optional decoders.
@@ -216,6 +275,7 @@ test.describe("Harbor Docker remote-node workbench", () => {
     let daemon = await startIsolatedDaemon({
       port: daemonPort,
       dataDir: fixtures.dataDir,
+      extraEnv: { HARBOR_NODE_AUTH_TOKEN: fakeNode.authToken },
     });
     const vite = await startIsolatedVite({
       webPort,
@@ -267,6 +327,7 @@ test.describe("Harbor Docker remote-node workbench", () => {
       daemon = await startIsolatedDaemon({
         port: daemonPort,
         dataDir: fixtures.dataDir,
+        extraEnv: { HARBOR_NODE_AUTH_TOKEN: fakeNode.authToken },
       });
 
       await gotoHarbor(page, vite.url);

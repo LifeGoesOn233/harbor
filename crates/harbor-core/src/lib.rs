@@ -2,6 +2,7 @@ pub mod config;
 pub mod discovery;
 pub mod fs;
 pub mod git;
+pub mod path;
 pub mod preset;
 pub mod search;
 pub mod ssh_config;

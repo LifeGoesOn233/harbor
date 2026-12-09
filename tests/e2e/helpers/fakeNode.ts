@@ -6,6 +6,7 @@ import { repoRoot, resolveBinary } from "./harborEnv";
 
 export interface FakeNodeInstance {
   endpoint: string;
+  authToken: string;
   remotePath: string;
   containerName: string;
   networkName: string;
@@ -37,6 +38,7 @@ export async function startFakeNode(): Promise<FakeNodeInstance> {
   const suffix = crypto.randomBytes(4).toString("hex");
   const containerName = `harbor-fake-node-${suffix}`;
   const networkName = `harbor-e2e-net-${suffix}`;
+  const authToken = crypto.randomBytes(16).toString("hex");
   const remotePath = "/workspace/remote-proj";
 
   const extraMounts: string[] = [];
@@ -77,6 +79,8 @@ export async function startFakeNode(): Promise<FakeNodeInstance> {
         networkName,
         "-p",
         "127.0.0.1:0:4748",
+        "-e",
+        `HARBOR_NODE_AUTH_TOKEN=${authToken}`,
         "-v",
         `${daemonBin}:/usr/local/bin/harbor-daemon:ro`,
         "-v",
@@ -130,6 +134,7 @@ export async function startFakeNode(): Promise<FakeNodeInstance> {
 
     return {
       endpoint,
+      authToken,
       remotePath,
       containerName,
       networkName,

@@ -26,7 +26,8 @@ export function StatusRunPopover({
   const [tailPath, setTailPath] = useState("app.log");
 
   const supportsForwards = session.capabilities.forwards;
-  const sshHost = session.node.kind === "ssh" ? session.node.ssh_host : "";
+  const sshHost =
+    session.node.kind === "ssh" ? session.node.ssh_host : (session.forward_ssh_host ?? "");
 
   const loadForwards = useCallback(async () => {
     if (!supportsForwards) {

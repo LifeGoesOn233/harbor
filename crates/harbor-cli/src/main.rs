@@ -94,7 +94,18 @@ enum SessionAction {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let client = reqwest::Client::new();
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    if let Ok(token) = std::env::var("HARBOR_AUTH_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty()
+            && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {trimmed}"))
+        {
+            default_headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
+    let client = reqwest::Client::builder()
+        .default_headers(default_headers)
+        .build()?;
     let base = cli.daemon_url.trim_end_matches('/');
 
     match cli.command {
@@ -147,6 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         name,
                         root_path: Some(path),
                         node: Some(NodeRef::Local),
+                        forward_ssh_host: None,
                     })
                     .send()
                     .await?
@@ -223,6 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .json(&CreateSessionRequest {
                         project_id,
                         node: path.as_ref().map(|_| node_ref),
+                        forward_ssh_host: None,
                         root_path: path,
                         preset_id: Some(preset),
                         command: None,

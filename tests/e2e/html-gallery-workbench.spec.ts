@@ -14,7 +14,12 @@ for (const remote of [false, true]) {
     let node: RunningDaemon | undefined;
     let vite: RunningVite | undefined;
     try {
-      hub = await startIsolatedDaemon({ port: await findFreePort(), dataDir: fixtures.dataDir });
+      const nodeAuthToken = "gallery-node-secret";
+      hub = await startIsolatedDaemon({
+        port: await findFreePort(),
+        dataDir: fixtures.dataDir,
+        extraEnv: remote ? { HARBOR_NODE_AUTH_TOKEN: nodeAuthToken } : undefined,
+      });
       vite = await startIsolatedVite({ webPort: await findFreePort(), daemonUrl: hub.url });
       const project = remote ? fixtures.betaPath : fixtures.alphaPath;
       const gallery = path.join(project, "gallery");
@@ -36,7 +41,11 @@ for (const remote of [false, true]) {
         <iframe src="${probe}"></iframe><a href="${probe}" target="_blank">Project link</a></body>`);
       fs.writeFileSync(path.join(gallery, "index.html"), document);
       if (remote) {
-        node = await startIsolatedDaemon({ port: await findFreePort(), dataDir: path.join(fixtures.rootDir, "node-data"), extraEnv: { HARBOR_MODE: "node" } });
+        node = await startIsolatedDaemon({
+          port: await findFreePort(),
+          dataDir: path.join(fixtures.rootDir, "node-data"),
+          extraEnv: { HARBOR_MODE: "node", HARBOR_NODE_AUTH_TOKEN: nodeAuthToken },
+        });
       } else {
         await ensureProjectRegistered(hub.url, project, "Gallery fixture");
       }
@@ -83,7 +92,7 @@ for (const remote of [false, true]) {
       await expect(frame.getByAltText("Workbench screenshot")).toHaveJSProperty("naturalWidth", 1440);
       const images = assetResponses.filter(response => response.path === "gallery/workbench shot.png");
       expect(images).toHaveLength(1);
-      expect(assetResponses.find(response => response.path === "gallery/escape.css")?.status).toBe(remote ? 502 : 400);
+      expect(assetResponses.find(response => response.path === "gallery/escape.css")?.status).toBe(400);
       await expect(frame.locator("html")).not.toHaveAttribute("data-executed", "yes");
       expect(await title.evaluate(() => { try { return !!window.parent.document; } catch { return false; } })).toBe(false);
       await frame.getByText("Project link").click();

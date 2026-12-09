@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
+import { startFakeNode, type FakeNodeInstance } from "./helpers/fakeNode";
 import { startFakeSsh, type FakeSshInstance } from "./helpers/fakeSsh";
 import {
   createTempFixtures,
@@ -7,6 +8,7 @@ import {
   findFreePort,
   gotoHarbor,
   launchSessionAndWait,
+  readTerminalBuffer,
   startIsolatedDaemon,
   startIsolatedVite,
   type RunningDaemon,
@@ -119,6 +121,47 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     await page.locator(".tree-row", { hasText: "large.log" }).click();
     await expect(preview.locator(".tag-accent", { hasText: "truncated" })).toBeVisible();
     await expect(preview).toContainText("HARBOR_LARGE_LOG_LINE");
+
+    // Wave 2 NodeCore over SSH: Quick Open, text search, inline file write, and Git diff.
+    const sessionsRes = await page.request.get(`${daemon.url}/api/sessions`);
+    const sessionsList = (await sessionsRes.json()) as Array<{
+      id: string;
+      capabilities: { git: boolean; fs_write: boolean; fs_search: boolean; forwards: boolean };
+    }>;
+    const sshSess = sessionsList.find((s) => s.capabilities.forwards && s.capabilities.git);
+    expect(sshSess).toBeDefined();
+
+    const quickOpenRes = await page.request.get(
+      `${daemon.url}/api/sessions/${sshSess!.id}/fs/files?q=app.py`,
+    );
+    expect(quickOpenRes.ok()).toBe(true);
+    const quickOpen = (await quickOpenRes.json()) as { files: string[] };
+    expect(quickOpen.files).toContain("src/app.py");
+
+    const searchRes = await page.request.get(
+      `${daemon.url}/api/sessions/${sshSess!.id}/fs/search?q=harbor_remote_hello`,
+    );
+    expect(searchRes.ok()).toBe(true);
+    const searchJson = (await searchRes.json()) as { matches: Array<{ rel_path: string }> };
+    expect(searchJson.matches.some((m) => m.rel_path === "src/app.py")).toBe(true);
+
+    const writeRes = await page.request.post(`${daemon.url}/api/sessions/${sshSess!.id}/fs/write`, {
+      data: { path: "wave2-ssh-edit.txt", content: "ssh-node-write-ok\n" },
+    });
+    expect(writeRes.ok()).toBe(true);
+    const persistedContent = execFileSync(
+      "docker",
+      ["exec", fakeSsh.containerName, "cat", `${fakeSsh.remotePath}/wave2-ssh-edit.txt`],
+      { encoding: "utf8" },
+    );
+    expect(persistedContent).toBe("ssh-node-write-ok\n");
+
+    // Git panel over SSH shows src/app.py unstaged diff from fake-ssh repo.
+    await page.locator(".seg-tabs button", { hasText: /^Git/ }).click();
+    const gitRow = page.locator(".repo-card .tree-row", { hasText: "src/app.py" }).first();
+    await expect(gitRow).toBeVisible({ timeout: 10000 });
+    await gitRow.click();
+    await expect(preview).toContainText("harbor-ssh-git-diff");
   });
 
   test("SSH defaults to the login home in both dialogs and opens that directory", async ({ page }) => {
@@ -208,5 +251,296 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
         }
       })
       .toBe("closed");
+  });
+
+  test("fails fast on unreachable SSH host without fallback shell", async ({ request }) => {
+    const projs = (await (await request.get(`${daemon.url}/api/projects`)).json()) as Array<{
+      id: string;
+    }>;
+    const res = await request.post(`${daemon.url}/api/sessions`, {
+      data: {
+        project_id: projs[0].id,
+        node: { kind: "ssh", ssh_host: "unreachable-ssh-host-invalid" },
+        root_path: "~/workspace",
+        preset_id: "shell",
+      },
+    });
+    expect(res.status()).toBe(502);
+    const err = (await res.json()) as { code: string; message: string };
+    expect(err.code).toBe("ssh_bootstrap_error");
+    expect(err.message.toLowerCase()).toContain("ssh");
+  });
+
+  test("SSH NodeCore survives Hub restart with scrollback and auto-shuts down cleanly when idle", async ({
+    page,
+    request,
+  }) => {
+    const isoFixtures = createTempFixtures({
+      remote: {
+        sshHost: fakeSsh.hostAlias,
+        remotePath: fakeSsh.remotePath,
+        localForwardPort: await findFreePort(),
+      },
+    });
+    const daemonPort = await findFreePort();
+    const webPort = await findFreePort();
+    const remoteNodeDataDir = "/home/harbor/.local/share/harbor/node-idle-test";
+    const extraEnv = {
+      HARBOR_SSH_CONFIG: fakeSsh.sshConfigPath,
+      HARBOR_SSH_CONTROL_DIR: fakeSsh.controlDir,
+      HARBOR_SSH_NODE_DATA_DIR: remoteNodeDataDir,
+      HARBOR_SSH_NODE_IDLE_SECS: "3",
+    };
+
+    let isoDaemon = await startIsolatedDaemon({
+      port: daemonPort,
+      dataDir: isoFixtures.dataDir,
+      extraEnv,
+    });
+    const isoVite = await startIsolatedVite({
+      webPort,
+      daemonUrl: isoDaemon.url,
+    });
+
+    try {
+      await ensureProjectRegistered(isoDaemon.url, isoFixtures.alphaPath, "ssh-persist");
+      await gotoHarbor(page, isoVite.url);
+      await page.locator('button[aria-label^="Quick New Session"]').click();
+      await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
+      const sid = await launchSessionAndWait(page, () =>
+        page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
+      );
+
+      await typeInActiveTerminal(page, "echo SSH_SURVIVES_HUB_RESTART", sid);
+      await waitForTerminalText(page, sid, "SSH_SURVIVES_HUB_RESTART");
+
+      // Remote daemon.json and auth.token must exist inside fake-ssh container.
+      const filesOut = execFileSync(
+        "docker",
+        ["exec", fakeSsh.containerName, "ls", remoteNodeDataDir],
+        { encoding: "utf8" },
+      );
+      expect(filesOut).toContain("daemon.json");
+      expect(filesOut).toContain("auth.token");
+
+      // Restart Hub cleanly; live SSH session and scrollback must survive.
+      await isoDaemon.stop();
+      isoDaemon = await startIsolatedDaemon({
+        port: daemonPort,
+        dataDir: isoFixtures.dataDir,
+        extraEnv,
+      });
+
+      await gotoHarbor(page, isoVite.url);
+      const row = page.locator(`.sidebar-session-row[data-session-id="${sid}"]`);
+      await expect(row).toBeVisible({ timeout: 10000 });
+      await expect(row).not.toHaveAttribute("data-session-state", "stopped");
+      await row.click();
+      await waitForTerminalText(page, sid, "SSH_SURVIVES_HUB_RESTART");
+      await typeInActiveTerminal(page, "echo AFTER_SSH_RESTART_OK", sid);
+      await waitForTerminalText(page, sid, "AFTER_SSH_RESTART_OK");
+
+      // Delete session (live PTY -> 0) and stop Hub (Hub WS -> 0): idle watchdog exits in ~3s.
+      const delRes = await request.delete(`${isoDaemon.url}/api/sessions/${sid}`);
+      expect(delRes.status()).toBe(204);
+      await isoDaemon.stop();
+
+      await expect
+        .poll(
+          () => {
+            const check = execFileSync(
+              "docker",
+              [
+                "exec",
+                fakeSsh.containerName,
+                "sh",
+                "-c",
+                `test ! -e '${remoteNodeDataDir}/daemon.json' && test ! -e '${remoteNodeDataDir}/auth.token' && echo CLEAN || echo STILL_THERE`,
+              ],
+              { encoding: "utf8" },
+            ).trim();
+            return check;
+          },
+          { timeout: 12000 },
+        )
+        .toBe("CLEAN");
+    } finally {
+      await isoVite.stop();
+      await isoDaemon.stop();
+      isoFixtures.cleanup();
+    }
+  });
+
+  test("live browser tab survives SSH control tunnel rebuild without duplicating scrollback", async ({
+    page,
+  }) => {
+    const findTunnelPids = () => {
+      const out = execFileSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" });
+      const pids: number[] = [];
+      for (const line of out.split("\n")) {
+        if (
+          line.includes(fakeSsh.sshConfigPath) &&
+          line.includes(" -N ") &&
+          line.includes(" -L ") &&
+          line.includes("127.0.0.1:")
+        ) {
+          const m = line.trim().match(/^(\d+)\s+/);
+          if (m) pids.push(Number(m[1]));
+        }
+      }
+      return pids;
+    };
+
+    await gotoHarbor(page, vite.url);
+    await page.locator('button[aria-label^="Quick New Session"]').click();
+    await page.locator(".modal .location-chip", { hasText: "Fake GPU" }).click();
+    const sid = await launchSessionAndWait(page, () =>
+      page.locator(".modal").getByRole("button", { name: "Launch Session", exact: true }).click(),
+    );
+
+    await typeInActiveTerminal(page, "printf '%s%s\\n' BEFORE_TUNNEL_ DROP_UNIQUE", sid);
+    await waitForTerminalText(page, sid, "BEFORE_TUNNEL_DROP_UNIQUE");
+
+    const oldPids = findTunnelPids();
+    expect(oldPids.length).toBeGreaterThan(0);
+    for (const pid of oldPids) {
+      process.kill(pid, "SIGKILL");
+    }
+
+    // Supervisor detects dead control tunnel and spawns a replacement automatically.
+    await expect
+      .poll(
+        () => findTunnelPids().filter((p) => !oldPids.includes(p)).length,
+        { timeout: 15000, message: "Waiting for SSH control tunnel supervisor to rebuild tunnel" },
+      )
+      .toBeGreaterThan(0);
+
+    // Give Hub->Node client a brief moment to complete WebSocket hello + cursor resume.
+    await typeInActiveTerminal(page, "printf '%s%s\\n' AFTER_TUNNEL_ REBUILD_UNIQUE", sid);
+    await waitForTerminalText(page, sid, "AFTER_TUNNEL_REBUILD_UNIQUE", 15000);
+
+    const buf = await readTerminalBuffer(page, sid);
+    const beforeMatches = buf.match(/BEFORE_TUNNEL_DROP_UNIQUE/g) ?? [];
+    const afterMatches = buf.match(/AFTER_TUNNEL_REBUILD_UNIQUE/g) ?? [];
+    expect(beforeMatches).toHaveLength(1);
+    expect(afterMatches).toHaveLength(1);
+  });
+
+  test("HTTP remote_daemon session with decoupled forward_ssh_host flows traffic and stops cleanly", async ({
+    request,
+  }) => {
+    const fakeNode: FakeNodeInstance = await startFakeNode();
+    const isoFixtures = createTempFixtures();
+    const daemonPort = await findFreePort();
+    const fwdPort = await findFreePort();
+    const isoDaemon = await startIsolatedDaemon({
+      port: daemonPort,
+      dataDir: isoFixtures.dataDir,
+      extraEnv: {
+        HARBOR_SSH_CONFIG: fakeSsh.sshConfigPath,
+        HARBOR_SSH_CONTROL_DIR: fakeSsh.controlDir,
+        HARBOR_NODE_AUTH_TOKENS: JSON.stringify({ [fakeNode.endpoint]: fakeNode.authToken }),
+      },
+    });
+
+    try {
+      const projRes = await request.post(`${isoDaemon.url}/api/projects`, {
+        data: { name: "http-node-fwd" },
+      });
+      expect(projRes.status()).toBe(201);
+      const proj = (await projRes.json()) as { id: string };
+
+      const sessRes = await request.post(`${isoDaemon.url}/api/sessions`, {
+        data: {
+          project_id: proj.id,
+          node: { kind: "remote_daemon", endpoint: fakeNode.endpoint },
+          forward_ssh_host: fakeSsh.hostAlias,
+          root_path: fakeNode.remotePath,
+          preset_id: "shell",
+          forwards: [{ name: "Fake HTTP", local_port: fwdPort, remote_port: 8080 }],
+        },
+      });
+      expect(sessRes.status()).toBe(201);
+      const session = (await sessRes.json()) as {
+        id: string;
+        forward_ssh_host?: string;
+        capabilities: { forwards: boolean };
+      };
+      expect(session.forward_ssh_host).toBe(fakeSsh.hostAlias);
+      expect(session.capabilities.forwards).toBe(true);
+
+      const startFwdRes = await request.post(
+        `${isoDaemon.url}/api/sessions/${session.id}/forwards/${encodeURIComponent("Fake HTTP")}/start`,
+      );
+      expect(startFwdRes.status()).toBe(200);
+      const startedFwd = (await startFwdRes.json()) as { active: boolean; local_port: number };
+      expect(startedFwd.active).toBe(true);
+      expect(startedFwd.local_port).toBe(fwdPort);
+
+      await expect
+        .poll(
+          async () => {
+            try {
+              const r = await fetch(`http://127.0.0.1:${fwdPort}/`);
+              if (!r.ok) return null;
+              return (await r.json()) as { status: string; service: string; port: number };
+            } catch {
+              return null;
+            }
+          },
+          { timeout: 10000 },
+        )
+        .toEqual({ status: "ok", service: "harbor-fake-ssh-http", port: 8080 });
+
+      // A second bare session at the same location with explicit "" forward_ssh_host keeps forwards disabled.
+      const bareRes = await request.post(`${isoDaemon.url}/api/sessions`, {
+        data: {
+          project_id: proj.id,
+          node: { kind: "remote_daemon", endpoint: fakeNode.endpoint },
+          forward_ssh_host: "",
+          root_path: fakeNode.remotePath,
+          preset_id: "shell",
+        },
+      });
+      expect(bareRes.status()).toBe(201);
+      const bare = (await bareRes.json()) as {
+        id: string;
+        forward_ssh_host?: string;
+        capabilities: { forwards: boolean };
+      };
+      expect(bare.forward_ssh_host ?? "").toBe("");
+      expect(bare.capabilities.forwards).toBe(false);
+
+      const listed = (await (
+        await request.get(`${isoDaemon.url}/api/sessions?project_id=${proj.id}`)
+      ).json()) as Array<{ id: string; capabilities: { forwards: boolean } }>;
+      expect(listed.find((s) => s.id === bare.id)?.capabilities.forwards).toBe(false);
+
+      const bareFwdRes = await request.get(`${isoDaemon.url}/api/sessions/${bare.id}/forwards`);
+      expect(bareFwdRes.status()).toBe(501);
+
+      // Stop tunnel and confirm port closes.
+      const stopFwdRes = await request.post(
+        `${isoDaemon.url}/api/sessions/${session.id}/forwards/${encodeURIComponent("Fake HTTP")}/stop`,
+      );
+      expect(stopFwdRes.status()).toBe(200);
+      const stoppedFwd = (await stopFwdRes.json()) as { active: boolean };
+      expect(stoppedFwd.active).toBe(false);
+
+      await expect
+        .poll(async () => {
+          try {
+            await fetch(`http://127.0.0.1:${fwdPort}/`);
+            return "open";
+          } catch {
+            return "closed";
+          }
+        })
+        .toBe("closed");
+    } finally {
+      await isoDaemon.stop();
+      fakeNode.cleanup();
+      isoFixtures.cleanup();
+    }
   });
 });

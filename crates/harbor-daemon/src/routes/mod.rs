@@ -6,7 +6,7 @@ mod projects;
 mod sessions;
 mod ws;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -16,24 +16,18 @@ use harbor_core::fs::{MAX_RAW_FILE_BYTES, MAX_WRITE_FILE_BYTES};
 use harbor_core::preset::builtin_presets;
 use harbor_core::ssh_config::{discover_ssh_hosts, resolve_ssh_config_path, save_ssh_host_to};
 use harbor_protocol::{
-    AgentPreset, ApiError, HealthResponse, NodeRef, NodeRuntimeStatus, PROTOCOL_VERSION,
-    ProcessState, RuntimeStatusResponse, SaveSshHostRequest, SshHostEntry,
+    AgentPreset, ApiError, HealthResponse, NodeRef, NodeRuntimeStatus, ProcessState,
+    RuntimeStatusResponse, SaveSshHostRequest, SshHostEntry,
 };
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::hub::remote_node::normalize_endpoint;
 use crate::state::AppState;
-
-pub use fs::serve_local_raw_file;
-pub use ws::serve_ws;
 
 pub(super) type ApiErr = (StatusCode, Json<ApiError>);
 
-pub(super) fn api_err(
-    status: StatusCode,
-    code: &str,
-    message: impl Into<String>,
-) -> ApiErr {
+pub(super) fn api_err(status: StatusCode, code: &str, message: impl Into<String>) -> ApiErr {
     (
         status,
         Json(ApiError {
@@ -61,7 +55,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runtime/status", get(runtime_status))
         .route("/api/presets", get(list_presets))
         .route("/api/ssh/hosts", get(list_ssh_hosts).post(save_ssh_host))
-        .route("/api/projects", get(projects::list_projects).post(projects::register_project))
+        .route(
+            "/api/projects",
+            get(projects::list_projects).post(projects::register_project),
+        )
         .route("/api/projects/reorder", post(projects::reorder_projects))
         .route(
             "/api/projects/{id}",
@@ -74,29 +71,42 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(project_icons::delete)
                 .layer(DefaultBodyLimit::max(project_icons::MAX_BYTES)),
         )
-        .route("/api/sessions", get(sessions::list_sessions).post(sessions::create_session))
+        .route(
+            "/api/sessions",
+            get(sessions::list_sessions).post(sessions::create_session),
+        )
         .route(
             "/api/sessions/{id}",
             patch(sessions::update_session).delete(sessions::delete_session),
         )
         .route("/api/sessions/{id}/stop", post(sessions::stop_session))
-        .route("/api/sessions/{id}/restart", post(sessions::restart_session))
+        .route(
+            "/api/sessions/{id}/restart",
+            post(sessions::restart_session),
+        )
         .route("/api/sessions/{id}/paste", post(sessions::paste_session))
         .route("/api/sessions/{id}/fs/list", get(fs::list_session_files))
         .route("/api/sessions/{id}/fs/read", get(fs::read_session_file))
         .route("/api/sessions/{id}/fs/raw", get(fs::read_session_raw_file))
-        .route("/api/sessions/{id}/fs/gallery-asset", get(fs::read_session_raw_file))
-        .route("/api/sessions/{id}/fs/files", get(fs::quick_open_session_files))
-        .route("/api/sessions/{id}/fs/search", get(fs::search_session_files))
+        .route(
+            "/api/sessions/{id}/fs/gallery-asset",
+            get(fs::read_session_raw_file),
+        )
+        .route(
+            "/api/sessions/{id}/fs/files",
+            get(fs::quick_open_session_files),
+        )
+        .route(
+            "/api/sessions/{id}/fs/search",
+            get(fs::search_session_files),
+        )
         .route(
             "/api/sessions/{id}/fs/write",
-            post(fs::write_session_file)
-                .layer(DefaultBodyLimit::max(MAX_WRITE_FILE_BYTES + 4096)),
+            post(fs::write_session_file).layer(DefaultBodyLimit::max(MAX_WRITE_FILE_BYTES + 4096)),
         )
         .route(
             "/api/sessions/{id}/fs/paste-image",
-            post(fs::paste_session_image)
-                .layer(DefaultBodyLimit::max(MAX_RAW_FILE_BYTES + 4096)),
+            post(fs::paste_session_image).layer(DefaultBodyLimit::max(MAX_RAW_FILE_BYTES + 4096)),
         )
         .route("/api/sessions/{id}/git/status", get(git::session_git_status))
         .route("/api/sessions/{id}/git/diff", get(git::session_git_diff))
@@ -113,12 +123,24 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sessions/{id}/git/commit-diff",
             get(git::session_git_commit_diff),
         )
-        .route("/api/sessions/{id}/git/branches", get(git::session_git_branches))
+        .route(
+            "/api/sessions/{id}/git/branches",
+            get(git::session_git_branches),
+        )
         .route("/api/sessions/{id}/git/stage", post(git::session_git_stage))
-        .route("/api/sessions/{id}/git/unstage", post(git::session_git_unstage))
-        .route("/api/sessions/{id}/git/discard", post(git::session_git_discard))
+        .route(
+            "/api/sessions/{id}/git/unstage",
+            post(git::session_git_unstage),
+        )
+        .route(
+            "/api/sessions/{id}/git/discard",
+            post(git::session_git_discard),
+        )
         .route("/api/sessions/{id}/git/commit", post(git::session_git_commit))
-        .route("/api/sessions/{id}/git/checkout", post(git::session_git_checkout))
+        .route(
+            "/api/sessions/{id}/git/checkout",
+            post(git::session_git_checkout),
+        )
         .route("/api/sessions/{id}/git/sync", post(git::session_git_sync))
         .route(
             "/api/sessions/{id}/forwards",
@@ -140,15 +162,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok".into(),
-        mode: "hub".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        protocol_version: PROTOCOL_VERSION,
-        pid: std::process::id(),
-        uptime_secs: state.started_at.elapsed().as_secs(),
-        data_dir: state.data_dir.to_string_lossy().into_owned(),
-    })
+    Json(state.local_core.health("hub"))
 }
 
 async fn runtime_status(State(state): State<AppState>) -> Json<RuntimeStatusResponse> {
@@ -161,11 +175,22 @@ async fn runtime_status(State(state): State<AppState>) -> Json<RuntimeStatusResp
     for s in &active_sessions {
         let live = u32::from(s.facts.process == ProcessState::Running);
         live_session_count += live;
-        if let NodeRef::RemoteDaemon { endpoint } = &s.node {
-            let norm = crate::node::normalize_endpoint(endpoint);
-            let entry = per_node_counts.entry(norm).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += live;
+        match &s.node {
+            NodeRef::RemoteDaemon { endpoint } => {
+                let norm = normalize_endpoint(endpoint);
+                let entry = per_node_counts.entry(norm).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += live;
+            }
+            NodeRef::Ssh { ssh_host } => {
+                if let Some((ep, _)) = state.ssh_bootstrap.endpoint_for_host(ssh_host).await {
+                    let norm = normalize_endpoint(&ep);
+                    let entry = per_node_counts.entry(norm).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += live;
+                }
+            }
+            NodeRef::Local => {}
         }
     }
 
@@ -186,15 +211,21 @@ async fn runtime_status(State(state): State<AppState>) -> Json<RuntimeStatusResp
         })
         .collect();
 
-    let active_forwards = state.ssh.list_all_active_forwards().await;
-    let active_ssh_hosts = state.ssh.active_ssh_hosts().await;
+    let active_forwards = state.tunnels.list_all_active_forwards().await;
+    let mut ssh_hosts = BTreeSet::new();
+    for h in state.tunnels.active_ssh_hosts().await {
+        ssh_hosts.insert(h);
+    }
+    for h in state.ssh_bootstrap.active_ssh_hosts().await {
+        ssh_hosts.insert(h);
+    }
 
     Json(RuntimeStatusResponse {
         version: env!("CARGO_PKG_VERSION").into(),
         live_session_count,
         total_session_count,
         active_forward_count: active_forwards.len() as u32,
-        active_ssh_hosts,
+        active_ssh_hosts: ssh_hosts.into_iter().collect(),
         nodes,
     })
 }
@@ -232,15 +263,18 @@ mod tests {
     use super::*;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
+    use futures_util::{SinkExt, StreamExt};
     use harbor_protocol::{
-        ProcessState, RegisterProjectRequest, SessionCapabilities, SessionFacts, SessionSummary,
-        SessionWorkload, TurnSource, TurnState,
+        FRAME_PTY_OUTPUT, ProcessState, RegisterProjectRequest, SessionCapabilities, SessionFacts,
+        SessionSummary, SessionWorkload, TurnSource, TurnState, WsClientEvent, WsServerEvent,
     };
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
     use tower::ServiceExt;
     use uuid::Uuid;
 
     #[tokio::test]
-    async fn removes_fonts_and_enforces_capability_unsupported_501() {
+    async fn enforces_capabilities_including_decoupled_forward_ssh_host() {
         let dir = std::env::temp_dir().join(format!("hb-routes-cap-{}", Uuid::new_v4()));
         let plain_root = dir.join("plain");
         std::fs::create_dir_all(&plain_root).unwrap();
@@ -251,46 +285,9 @@ mod tests {
                 name: Some("cap-test".into()),
                 root_path: Some(plain_root.to_string_lossy().into_owned()),
                 node: Some(NodeRef::Local),
+                forward_ssh_host: None,
             })
             .await
-            .unwrap();
-
-        let ssh_sid = Uuid::new_v4().to_string();
-        state
-            .upsert_session(&SessionSummary {
-                id: ssh_sid.clone(),
-                project_id: project.id.clone(),
-                title: "SSH".into(),
-                workload: SessionWorkload::Shell,
-                capabilities: SessionCapabilities::for_node(&NodeRef::Ssh {
-                    ssh_host: "gpu-box".into(),
-                }),
-                node: NodeRef::Ssh {
-                    ssh_host: "gpu-box".into(),
-                },
-                root_path: "/data/app".into(),
-                preset_id: Some("shell".into()),
-                command: "ssh gpu-box".into(),
-                args: Vec::new(),
-                cwd: "gpu-box:/data/app".into(),
-                facts: SessionFacts {
-                    generation: "g-ssh".into(),
-                    seq: 0,
-                    process: ProcessState::Stopped,
-                    turn: TurnState::Unknown,
-                    source: TurnSource::None,
-                    exit_code: None,
-                    turn_id: None,
-                    request_id: None,
-                    last_turn_outcome: None,
-                    activity: None,
-                },
-                repos: Vec::new(),
-                commands: Vec::new(),
-                forwards: Vec::new(),
-                archived: false,
-                created_at: chrono::Utc::now().to_rfc3339(),
-            })
             .unwrap();
 
         let local_sid = Uuid::new_v4().to_string();
@@ -302,6 +299,7 @@ mod tests {
                 workload: SessionWorkload::Shell,
                 capabilities: SessionCapabilities::for_node(&NodeRef::Local),
                 node: NodeRef::Local,
+                forward_ssh_host: None,
                 root_path: plain_root.to_string_lossy().into_owned(),
                 preset_id: Some("shell".into()),
                 command: "/bin/sh".into(),
@@ -325,6 +323,82 @@ mod tests {
                 archived: false,
                 created_at: chrono::Utc::now().to_rfc3339(),
             })
+            .await
+            .unwrap();
+
+        let bare_node = NodeRef::RemoteDaemon {
+            endpoint: "http://127.0.0.1:49991".into(),
+        };
+        let bare_sid = Uuid::new_v4().to_string();
+        state
+            .upsert_session(&SessionSummary {
+                id: bare_sid.clone(),
+                project_id: project.id.clone(),
+                title: "Bare HTTP Node".into(),
+                workload: SessionWorkload::Shell,
+                capabilities: SessionCapabilities::for_target(&bare_node, None),
+                node: bare_node.clone(),
+                forward_ssh_host: None,
+                root_path: "/workspace".into(),
+                preset_id: Some("shell".into()),
+                command: "sh".into(),
+                args: Vec::new(),
+                cwd: "/workspace".into(),
+                facts: SessionFacts {
+                    generation: "g-bare".into(),
+                    seq: 0,
+                    process: ProcessState::Stopped,
+                    turn: TurnState::Unknown,
+                    source: TurnSource::None,
+                    exit_code: None,
+                    turn_id: None,
+                    request_id: None,
+                    last_turn_outcome: None,
+                    activity: None,
+                },
+                repos: Vec::new(),
+                commands: Vec::new(),
+                forwards: Vec::new(),
+                archived: false,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+        let tunneled_sid = Uuid::new_v4().to_string();
+        state
+            .upsert_session(&SessionSummary {
+                id: tunneled_sid.clone(),
+                project_id: project.id.clone(),
+                title: "HTTP Node + SSH Forward Host".into(),
+                workload: SessionWorkload::Shell,
+                capabilities: SessionCapabilities::for_target(&bare_node, Some("bastion")),
+                node: bare_node,
+                forward_ssh_host: Some("bastion".into()),
+                root_path: "/workspace".into(),
+                preset_id: Some("shell".into()),
+                command: "sh".into(),
+                args: Vec::new(),
+                cwd: "/workspace".into(),
+                facts: SessionFacts {
+                    generation: "g-tun".into(),
+                    seq: 0,
+                    process: ProcessState::Stopped,
+                    turn: TurnState::Unknown,
+                    source: TurnSource::None,
+                    exit_code: None,
+                    turn_id: None,
+                    request_id: None,
+                    last_turn_outcome: None,
+                    activity: None,
+                },
+                repos: Vec::new(),
+                commands: Vec::new(),
+                forwards: Vec::new(),
+                archived: false,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
             .unwrap();
 
         let app = build_router(state.clone());
@@ -337,36 +411,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
-        // 2. SSH session returns 501 capability_unsupported for git, fs/raw, fs/files, fs/search, fs/write, paste-image
-        for (method, path, body) in [
-            ("GET", format!("/api/sessions/{ssh_sid}/git/status"), Body::empty()),
-            ("GET", format!("/api/sessions/{ssh_sid}/git/file-changes?path=a.txt"), Body::empty()),
-            ("GET", format!("/api/sessions/{ssh_sid}/fs/raw?path=a.png"), Body::empty()),
-            ("GET", format!("/api/sessions/{ssh_sid}/fs/files"), Body::empty()),
-            ("GET", format!("/api/sessions/{ssh_sid}/fs/search?q=foo"), Body::empty()),
-            (
-                "POST",
-                format!("/api/sessions/{ssh_sid}/fs/write"),
-                Body::from(r#"{"path":"a.txt","content":"hi"}"#),
-            ),
-            (
-                "POST",
-                format!("/api/sessions/{ssh_sid}/fs/paste-image"),
-                Body::from("png"),
-            ),
-        ] {
-            let mut req = Request::builder().method(method).uri(&path);
-            if method == "POST" && path.ends_with("/fs/write") {
-                req = req.header("content-type", "application/json");
-            }
-            let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "expected 501 for {method} {path}");
-            let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
-            let err: ApiError = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(err.code, "capability_unsupported");
-        }
-
-        // 3. Local plain dir returns 200 { repos: [] } for /git/status, and 501 for /forwards
+        // 2. Local plain dir returns 200 { repos: [] } for /git/status, and 501 for /forwards
         let git_resp = app
             .clone()
             .oneshot(
@@ -382,20 +427,40 @@ mod tests {
         let git_json: serde_json::Value = serde_json::from_slice(&git_bytes).unwrap();
         assert_eq!(git_json["repos"], serde_json::json!([]));
 
-        let fwd_resp = app
+        for sid in [&local_sid, &bare_sid] {
+            let fwd_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/sessions/{sid}/forwards"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(fwd_resp.status(), StatusCode::NOT_IMPLEMENTED);
+            let fwd_bytes = to_bytes(fwd_resp.into_body(), 16 * 1024).await.unwrap();
+            let fwd_err: ApiError = serde_json::from_slice(&fwd_bytes).unwrap();
+            assert_eq!(fwd_err.code, "capability_unsupported");
+        }
+
+        // 3. RemoteDaemon with decoupled forward_ssh_host supports /forwards -> 200 []
+        let fwd_ok = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/sessions/{local_sid}/forwards"))
+                    .uri(format!("/api/sessions/{tunneled_sid}/forwards"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(fwd_resp.status(), StatusCode::NOT_IMPLEMENTED);
-        let fwd_bytes = to_bytes(fwd_resp.into_body(), 16 * 1024).await.unwrap();
-        let fwd_err: ApiError = serde_json::from_slice(&fwd_bytes).unwrap();
-        assert_eq!(fwd_err.code, "capability_unsupported");
+        assert_eq!(fwd_ok.status(), StatusCode::OK);
+        let ok_bytes = to_bytes(fwd_ok.into_body(), 16 * 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok_bytes).unwrap(),
+            serde_json::json!([])
+        );
 
         state.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
@@ -403,9 +468,134 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn remote_proxy_preserves_upstream_status_and_multiplexes_ws_subscribers() {
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
+
+        let dir = std::env::temp_dir().join(format!("hb-proxy-mplex-{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote-ws");
+        std::fs::create_dir_all(&remote_root).unwrap();
+
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: Some("node-secret".into()),
+                ..Default::default()
+            },
+        );
+        let node_app = build_node_router(node_runtime.clone());
+        let node_server = tokio::spawn(async move {
+            axum::serve(node_listener, node_app).await.unwrap();
+        });
+
+        let state = AppState::open_with_node_auth(
+            dir.clone(),
+            "http://127.0.0.1:4747".into(),
+            std::collections::HashMap::new(),
+            Some("node-secret".into()),
+        )
+        .unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("proxy-ws".into()),
+                root_path: None,
+                node: None,
+                forward_ssh_host: None,
+            })
+            .await
+            .unwrap();
+
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let hub_server = tokio::spawn(async move {
+            axum::serve(hub_listener, app.clone()).await.unwrap();
+        });
+
+        let create_res = reqwest::Client::new()
+            .post(format!("http://{hub_addr}/api/sessions"))
+            .json(&serde_json::json!({
+                "project_id": project.id,
+                "node": { "kind": "remote_daemon", "endpoint": node_endpoint },
+                "root_path": remote_root.to_string_lossy(),
+                "command": "/bin/sh",
+                "args": ["-c", "echo MULTIPLEX_OK; sleep 3"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: SessionSummary = create_res.json().await.unwrap();
+
+        // 1. Proxy preserves upstream 400 status (missing file), never collapsing to 502.
+        let read_missing = reqwest::get(format!(
+            "http://{hub_addr}/api/sessions/{}/fs/read?path=does-not-exist.txt",
+            created.id
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_missing.status(), StatusCode::BAD_REQUEST);
+        let err_json: ApiError = read_missing.json().await.unwrap();
+        assert_eq!(err_json.code, "fs_error");
+
+        // 2. Two independent browser WebSocket tabs subscribe to the same remote session via 1 Hub->Node WS.
+        let (mut ws1, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
+        let (mut ws2, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
+        let _ = ws1.next().await;
+        let _ = ws2.next().await;
+
+        let sub_msg = serde_json::to_string(&WsClientEvent::SubscribeSession {
+            session_id: created.id.clone(),
+            from_offset: None,
+        })
+        .unwrap();
+        ws1.send(TungsteniteMsg::Text(sub_msg.clone().into()))
+            .await
+            .unwrap();
+        ws2.send(TungsteniteMsg::Text(sub_msg.into()))
+            .await
+            .unwrap();
+
+        assert_eq!(node_runtime.active_ws_count(), 1);
+
+        let sid_bytes = Uuid::parse_str(&created.id).unwrap();
+        for ws in [&mut ws1, &mut ws2] {
+            let found = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                let mut acc = Vec::new();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let TungsteniteMsg::Binary(bin) = msg
+                        && bin.first() == Some(&FRAME_PTY_OUTPUT)
+                        && bin.len() >= 17
+                        && bin[1..17] == *sid_bytes.as_bytes()
+                    {
+                        acc.extend_from_slice(&bin[17..]);
+                        if String::from_utf8_lossy(&acc).contains("MULTIPLEX_OK") {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap();
+            assert!(found, "subscriber did not receive multiplexed remote PTY output");
+        }
+
+        drop(ws1);
+        drop(ws2);
+        state.shutdown().await;
+        node_runtime.shutdown();
+        hub_server.abort();
+        node_server.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn remote_session_lifecycle_emits_single_hub_event_after_commit_and_forwards_natural_exit() {
-        use crate::node::{NodeRuntime, build_node_router};
-        use harbor_protocol::{SessionWorkload, WsServerEvent};
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
 
         let dir = std::env::temp_dir().join(format!("hb-remote-lifecycle-{}", Uuid::new_v4()));
         let remote_root = dir.join("remote-ws");
@@ -413,7 +603,14 @@ mod tests {
 
         let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
-        let node_runtime = NodeRuntime::open(dir.join("node-data"), node_endpoint.clone());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: None,
+                ..Default::default()
+            },
+        );
         let node_app = build_node_router(node_runtime.clone());
         let node_server = tokio::spawn(async move {
             axum::serve(node_listener, node_app).await.unwrap();
@@ -425,12 +622,12 @@ mod tests {
                 name: Some("remote-life".into()),
                 root_path: None,
                 node: None,
+                forward_ssh_host: None,
             })
             .await
             .unwrap();
 
         let app = build_router(state.clone());
-        // Pre-connect the RemoteNodeClient so initial connect snapshot runs before our test assertions.
         let client = state.nodes.client_for(&node_endpoint);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !client.is_connected() {
@@ -443,7 +640,6 @@ mod tests {
 
         let mut rx = state.events_tx.subscribe();
 
-        // 1. Create remote session via Hub -> exactly ONE SessionsChanged, after Hub SQLite persist.
         let create_resp = app
             .clone()
             .oneshot(
@@ -466,11 +662,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create_resp.status(), StatusCode::CREATED);
-        let created: harbor_protocol::SessionSummary =
+        let created: SessionSummary =
             serde_json::from_slice(&to_bytes(create_resp.into_body(), 32 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(created.workload, SessionWorkload::AgentCli);
-        assert!(state.get_stored_session(&created.id).unwrap().is_some());
+        assert!(state.get_stored_session(&created.id).await.unwrap().is_some());
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let mut sessions_changed_count = 0usize;
@@ -479,9 +675,11 @@ mod tests {
                 sessions_changed_count += 1;
             }
         }
-        assert_eq!(sessions_changed_count, 1, "remote create must emit SessionsChanged once");
+        assert_eq!(
+            sessions_changed_count, 1,
+            "remote create must emit SessionsChanged once"
+        );
 
-        // 2. Explicit stop via Hub -> exactly ONE SessionStateChanged(Stopped) + ONE SessionsChanged.
         let stop_resp = app
             .clone()
             .oneshot(
@@ -511,10 +709,15 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(stopped_state_events, 1, "remote stop must emit SessionStateChanged once");
-        assert_eq!(stopped_list_events, 1, "remote stop must emit SessionsChanged once");
+        assert_eq!(
+            stopped_state_events, 1,
+            "remote stop must emit SessionStateChanged once"
+        );
+        assert_eq!(
+            stopped_list_events, 1,
+            "remote stop must emit SessionsChanged once"
+        );
 
-        // 3. Natural exit of a remote session still forwards SessionStateChanged(Exited) through Hub.
         let exit_resp = app
             .clone()
             .oneshot(
@@ -537,7 +740,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exit_resp.status(), StatusCode::CREATED);
-        let short_lived: harbor_protocol::SessionSummary =
+        let short_lived: SessionSummary =
             serde_json::from_slice(&to_bytes(exit_resp.into_body(), 32 * 1024).await.unwrap())
                 .unwrap();
 
@@ -564,7 +767,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn delete_remote_session_after_hub_restart_kills_node_pty_and_preserves_row_on_failure() {
-        use crate::node::{NodeRuntime, build_node_router};
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
 
         let dir = std::env::temp_dir().join(format!("hb-remote-restart-del-{}", Uuid::new_v4()));
         let remote_root = dir.join("remote-ws");
@@ -572,7 +775,14 @@ mod tests {
 
         let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
-        let node_runtime = NodeRuntime::open(dir.join("node-data"), node_endpoint.clone());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: None,
+                ..Default::default()
+            },
+        );
         let node_app = build_node_router(node_runtime.clone());
         let node_server = tokio::spawn(async move {
             axum::serve(node_listener, node_app).await.unwrap();
@@ -584,12 +794,12 @@ mod tests {
                 name: Some("remote-del".into()),
                 root_path: None,
                 node: None,
+                forward_ssh_host: None,
             })
             .await
             .unwrap();
         let app1 = build_router(state1.clone());
 
-        // Spawn two running remote sessions while Node is online.
         let mut created_ids = Vec::new();
         for title in ["Remote 1", "Remote 2"] {
             let create_resp = app1
@@ -615,19 +825,17 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(create_resp.status(), StatusCode::CREATED);
-            let created: harbor_protocol::SessionSummary =
+            let created: SessionSummary =
                 serde_json::from_slice(&to_bytes(create_resp.into_body(), 32 * 1024).await.unwrap())
                     .unwrap();
             created_ids.push(created.id);
         }
-        assert_eq!(node_runtime.pty.list_sessions(None).len(), 2);
+        assert_eq!(node_runtime.core.pty.list_sessions(None).len(), 2);
 
-        // Shut down Hub 1 (Node keeps running).
         state1.shutdown().await;
         drop(app1);
         drop(state1);
 
-        // Open fresh Hub 2 on same data_dir. Immediately DELETE first session without listing sessions first.
         let state2 = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
         let app2 = build_router(state2.clone());
         let first_id = &created_ids[0];
@@ -643,15 +851,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
-        assert!(state2.get_stored_session(first_id).unwrap().is_none());
+        assert!(state2.get_stored_session(first_id).await.unwrap().is_none());
 
-        // Query Node directly: Remote 1 must have been killed!
-        let remaining_on_node: Vec<harbor_protocol::SessionSummary> = reqwest::get(format!("{node_endpoint}/node/sessions"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let remaining_on_node: Vec<SessionSummary> =
+            reqwest::get(format!("{node_endpoint}/node/sessions"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         assert_eq!(remaining_on_node.len(), 1);
         assert_eq!(remaining_on_node[0].id, created_ids[1]);
 
@@ -659,7 +867,6 @@ mod tests {
         drop(app2);
         drop(state2);
 
-        // Shut down Node server, restart Hub 3, and verify DELETE returns 502 while preserving local record.
         node_server.abort();
         node_runtime.shutdown();
         let state3 = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
@@ -678,11 +885,221 @@ mod tests {
             .unwrap();
         assert_eq!(fail_del.status(), StatusCode::BAD_GATEWAY);
         assert!(
-            state3.get_stored_session(second_id).unwrap().is_some(),
+            state3.get_stored_session(second_id).await.unwrap().is_some(),
             "local session row must remain when owner Node cannot be reached"
         );
 
         state3.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_spawn_compensates_if_sqlite_insert_fails() {
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
+
+        let dir = std::env::temp_dir().join(format!("hb-compensate-{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote-ws");
+        std::fs::create_dir_all(&remote_root).unwrap();
+
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: None,
+                ..Default::default()
+            },
+        );
+        let node_app = build_node_router(node_runtime.clone());
+        let node_server = tokio::spawn(async move {
+            axum::serve(node_listener, node_app).await.unwrap();
+        });
+
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("race-proj".into()),
+                root_path: Some(remote_root.to_string_lossy().into_owned()),
+                node: Some(NodeRef::RemoteDaemon {
+                    endpoint: node_endpoint.clone(),
+                }),
+                forward_ssh_host: Some("bastion".into()),
+            })
+            .await
+            .unwrap();
+
+        // Simulate concurrent project deletion before upsert_session runs.
+        assert!(state.delete_project(&project.id).await.unwrap());
+
+        let req = harbor_protocol::CreateSessionRequest {
+            project_id: project.id.clone(),
+            node: Some(NodeRef::RemoteDaemon {
+                endpoint: node_endpoint.clone(),
+            }),
+            forward_ssh_host: None,
+            root_path: Some(remote_root.to_string_lossy().into_owned()),
+            preset_id: Some("shell".into()),
+            command: None,
+            args: None,
+            cwd_rel: None,
+            title: Some("Race".into()),
+            commands: Vec::new(),
+            forwards: Vec::new(),
+            cols: Some(80),
+            rows: Some(24),
+        };
+        let res = crate::routes::sessions::spawn_resolved_session(&state, &project, None, req).await;
+        assert!(res.is_err(), "FK violation must reject session persistence");
+        let (status, err) = res.unwrap_err();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.0.code, "db_error");
+
+        // Compensating cleanup must leave 0 live sessions on the Node and 0 stored sessions on Hub.
+        let remote_sessions: Vec<SessionSummary> =
+            reqwest::get(format!("{node_endpoint}/node/sessions"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+        assert!(
+            remote_sessions.is_empty(),
+            "remote PTY must be killed by compensating cleanup when DB insert fails"
+        );
+        assert!(state.list_stored_sessions(None).await.unwrap().is_empty());
+
+        node_server.abort();
+        node_runtime.shutdown();
+        state.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forward_ssh_host_explicit_empty_is_never_backfilled_and_stays_consistent() {
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
+
+        let dir = std::env::temp_dir().join(format!("hb-fwd-host-clear-{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote-ws");
+        std::fs::create_dir_all(&remote_root).unwrap();
+
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: None,
+                ..Default::default()
+            },
+        );
+        let node_app = build_node_router(node_runtime.clone());
+        let node_server = tokio::spawn(async move {
+            axum::serve(node_listener, node_app).await.unwrap();
+        });
+
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("fwd-clear".into()),
+                root_path: Some(remote_root.to_string_lossy().into_owned()),
+                node: Some(NodeRef::RemoteDaemon {
+                    endpoint: node_endpoint.clone(),
+                }),
+                forward_ssh_host: Some("bastion-loc".into()),
+            })
+            .await
+            .unwrap();
+
+        let app = build_router(state.clone());
+        // Explicit empty forward_ssh_host clears inheritance from project location.
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_id": project.id,
+                            "node": { "kind": "remote_daemon", "endpoint": node_endpoint },
+                            "forward_ssh_host": "",
+                            "root_path": remote_root.to_string_lossy(),
+                            "preset_id": "shell"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: SessionSummary = serde_json::from_slice(
+            &to_bytes(create_resp.into_body(), 16 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created.forward_ssh_host, None);
+        assert!(!created.capabilities.forwards);
+
+        // Listing sessions must not backfill from project_locations.forward_ssh_host.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions?project_id={}", project.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let listed: Vec<SessionSummary> =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), 32 * 1024).await.unwrap())
+                .unwrap();
+        let found = listed.iter().find(|s| s.id == created.id).unwrap();
+        assert_eq!(found.forward_ssh_host, None);
+        assert!(!found.capabilities.forwards);
+
+        // Restart preserves explicit empty forward_ssh_host as None.
+        let restart_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/restart", created.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restart_resp.status(), StatusCode::OK);
+        let restarted: SessionSummary = serde_json::from_slice(
+            &to_bytes(restart_resp.into_body(), 16 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restarted.forward_ssh_host, None);
+        assert!(!restarted.capabilities.forwards);
+
+        // /forwards route consistently returns 501.
+        let fwd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{}/forwards", created.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fwd_resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+        node_server.abort();
+        node_runtime.shutdown();
+        state.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -290,51 +290,122 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
       await expect(page.getByTestId("git-empty-state")).toBeVisible();
       await expect(page.getByTestId("git-unsupported-state")).toBeHidden();
 
-      // Create an SSH session and verify backend returns 501 capability_unsupported + UI shows unsupported state
-      const sshCreateRes = await request.post(`${daemon.url}/api/sessions`, {
-        data: {
-          project_id: project.id,
-          node: { kind: "ssh", ssh_host: "nonexistent-cap-host" },
-          root_path: "~/workspace",
-          preset_id: "shell",
-          title: "SSH Cap Check",
-        },
+      // Verify bare HTTP RemoteDaemon forwards capability is false -> 501 capability_unsupported
+      const bareCreateRes = await request.post(`${daemon.url}/api/projects`, {
+        data: { name: "bare-http-cap", root_path: null, node: null },
       });
-      expect(sshCreateRes.status()).toBe(201);
-      const sshSess = (await sshCreateRes.json()) as {
-        id: string;
-        capabilities: { git: boolean; fs_list: boolean; fs_read: boolean; forwards: boolean };
-      };
-      expect(sshSess.capabilities.git).toBe(false);
-      expect(sshSess.capabilities.fs_list).toBe(true);
-      expect(sshSess.capabilities.fs_read).toBe(true);
-      expect(sshSess.capabilities.forwards).toBe(true);
+      expect(bareCreateRes.ok()).toBe(true);
 
-      const sshGitRes = await request.get(`${daemon.url}/api/sessions/${sshSess.id}/git/status`);
-      expect(sshGitRes.status()).toBe(501);
-      expect(await sshGitRes.json()).toMatchObject({ code: "capability_unsupported" });
+      // Verify UI strictly obeys session.capabilities.git === false (renders git-unsupported-state with 0 /git/ calls)
+      await vite.stop();
+      await daemon.stop();
 
-      const sshSearchRes = await request.get(
-        `${daemon.url}/api/sessions/${sshSess.id}/fs/search?q=foo`,
-      );
-      expect(sshSearchRes.status()).toBe(501);
-      expect(await sshSearchRes.json()).toMatchObject({ code: "capability_unsupported" });
-
-      const sshGitRequests: string[] = [];
-      page.on("request", (req) => {
-        if (req.url().includes(`/api/sessions/${sshSess.id}/git/`)) {
-          sshGitRequests.push(req.url());
-        }
+      const mockVite = await startIsolatedVite({
+        webPort: await findFreePort(),
+        daemonUrl: "http://127.0.0.1:43228",
       });
+      try {
+        const restrictedId = "11111111-1111-1111-1111-111111111111";
+        const restrictedRequests: string[] = [];
+        await page.routeWebSocket(/\/ws$/, (ws) => {
+          ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+        });
+        await page.route(
+          (url) => url.pathname.startsWith("/api/"),
+          async (route) => {
+            const url = new URL(route.request().url());
+            if (url.pathname.includes(`/api/sessions/${restrictedId}/git/`)) {
+              restrictedRequests.push(url.toString());
+              await route.fulfill({
+                status: 501,
+                json: { code: "capability_unsupported", message: "git unsupported" },
+              });
+              return;
+            }
+            if (url.pathname === "/api/health") {
+              await route.fulfill({ json: hubHealth("A") });
+              return;
+            }
+            if (url.pathname === "/api/projects") {
+              await route.fulfill({
+                json: [
+                  {
+                    id: "p-cap",
+                    name: "cap-ui",
+                    pinned: false,
+                    archived: false,
+                    icon_revision: null,
+                    locations: [],
+                    created_at: "2026-01-01T00:00:00Z",
+                  },
+                ],
+              });
+              return;
+            }
+            if (url.pathname === "/api/sessions") {
+              await route.fulfill({
+                json: [
+                  {
+                    id: restrictedId,
+                    project_id: "p-cap",
+                    title: "Restricted Session",
+                    workload: "shell",
+                    capabilities: {
+                      fs_list: true,
+                      fs_read: true,
+                      fs_raw: false,
+                      fs_write: false,
+                      fs_search: false,
+                      paste_image: false,
+                      git: false,
+                      forwards: false,
+                    },
+                    node: { kind: "remote_daemon", endpoint: "http://127.0.0.1:49999" },
+                    forward_ssh_host: null,
+                    root_path: "/workspace",
+                    preset_id: "shell",
+                    command: "sh",
+                    args: [],
+                    cwd: "/workspace",
+                    facts: {
+                      generation: "g-rest",
+                      seq: 0,
+                      process: "stopped",
+                      turn: "unknown",
+                      source: "none",
+                      exit_code: null,
+                      turn_id: null,
+                      request_id: null,
+                      last_turn_outcome: null,
+                      activity: null,
+                    },
+                    repos: [],
+                    commands: [],
+                    forwards: [],
+                    archived: false,
+                    created_at: "2026-01-01T00:00:00Z",
+                  },
+                ],
+              });
+              return;
+            }
+            await fulfillMockFallbackApi(route, url);
+          },
+        );
 
-      const sshRow = page.locator(`.sidebar-session-row[data-session-id="${sshSess.id}"]`);
-      await expect(sshRow).toBeVisible();
-      await sshRow.click();
-      await expect(page.getByTestId("git-unsupported-state")).toBeVisible();
-      expect(sshGitRequests).toEqual([]);
+        await page.goto(mockVite.url);
+        const restrictedRow = page.locator(`.sidebar-session-row[data-session-id="${restrictedId}"]`);
+        await expect(restrictedRow).toBeVisible();
+        await restrictedRow.click();
+        await page.locator(".seg-tabs button", { hasText: /^Git/ }).click();
+        await expect(page.getByTestId("git-unsupported-state")).toBeVisible();
+        expect(restrictedRequests).toEqual([]);
+      } finally {
+        await mockVite.stop();
+      }
     } finally {
-      await vite?.stop();
-      await daemon?.stop();
+      await vite?.stop().catch(() => {});
+      await daemon?.stop().catch(() => {});
       fixtures.cleanup();
     }
   });

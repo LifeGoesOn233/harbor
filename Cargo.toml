@@ -20,8 +20,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
 futures-util = "0.3"
 portable-pty = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-russh-sftp = "4.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

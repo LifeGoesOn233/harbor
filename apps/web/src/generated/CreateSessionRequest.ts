@@ -6,7 +6,7 @@ import type { PortForwardSpec } from "./PortForwardSpec";
 /**
  * Request payload for `POST /api/sessions`.
  */
-export type CreateSessionRequest = { project_id: string, node: NodeRef | null, root_path: string | null, preset_id: string | null, command: string | null, args: Array<string> | null, 
+export type CreateSessionRequest = { project_id: string, node: NodeRef | null, forward_ssh_host?: string, root_path: string | null, preset_id: string | null, command: string | null, args: Array<string> | null,
 /**
  * Optional subpath relative to `root_path` (e.g., `"repo-core"`).
  */

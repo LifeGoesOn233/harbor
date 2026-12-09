@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use chrono::Utc;
+use harbor_core::path::expand_home_path;
 use harbor_core::preset::builtin_presets;
-use harbor_core::ssh_config::{parse_ssh_target, ssh_target_cli_args};
 use harbor_protocol::{
     AgentHookRequest, CommandSpec, CreateSessionRequest, GitRepoRef, NodeRef, PortForwardSpec,
     ProcessState, SessionCapabilities, SessionState, SessionSummary, SessionWorkload, TurnResult,
@@ -18,16 +18,16 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::osc::{OscEvent, OscScanner, OscSignal};
-use crate::ssh::{shell_single_quote, ssh_control_args};
 use crate::turn::{TurnTracker, legacy};
 
 const MAX_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
 
-/// Execution target resolved for spawning a local, SSH, or Harbor Node PTY session.
+/// Execution target resolved for spawning a local PTY session (directly or inside Harbor Node).
 pub struct SpawnSessionTarget {
     pub forced_session_id: Option<Uuid>,
     pub node: NodeRef,
     pub root_path: String,
+    pub forward_ssh_host: Option<String>,
     pub title_locked: bool,
     pub repos: Vec<GitRepoRef>,
     pub commands: Vec<CommandSpec>,
@@ -41,6 +41,7 @@ struct SessionMeta {
     workload: SessionWorkload,
     node: NodeRef,
     root_path: String,
+    forward_ssh_host: Option<String>,
     preset_id: Option<String>,
     command: String,
     args: Vec<String>,
@@ -55,6 +56,73 @@ struct SessionMeta {
     in_alt_screen: bool,
 }
 
+pub struct PtySubscription {
+    pub snapshot: Bytes,
+    pub live_rx: broadcast::Receiver<Bytes>,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub reset: bool,
+}
+
+struct ScrollbackBuffer {
+    buf: VecDeque<u8>,
+    total_bytes: u64,
+}
+
+impl ScrollbackBuffer {
+    fn new() -> Self {
+        Self {
+            buf: VecDeque::with_capacity(64 * 1024),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        if data.len() >= MAX_SCROLLBACK_BYTES {
+            self.buf.clear();
+            self.buf.extend(&data[data.len() - MAX_SCROLLBACK_BYTES..]);
+            return;
+        }
+        self.buf.extend(data);
+        if self.buf.len() > MAX_SCROLLBACK_BYTES {
+            let excess = self.buf.len() - MAX_SCROLLBACK_BYTES;
+            self.buf.drain(..excess);
+        }
+    }
+
+    fn slice_from(&self, from_offset: Option<u64>) -> (Bytes, u64, u64, bool) {
+        let end_offset = self.total_bytes;
+        let start_offset = end_offset.saturating_sub(self.buf.len() as u64);
+        let (a, b) = self.buf.as_slices();
+        match from_offset {
+            Some(c) if c >= start_offset && c <= end_offset => {
+                let skip = (c - start_offset) as usize;
+                let mut vec = Vec::with_capacity(self.buf.len().saturating_sub(skip));
+                if skip < a.len() {
+                    vec.extend_from_slice(&a[skip..]);
+                    vec.extend_from_slice(b);
+                } else {
+                    vec.extend_from_slice(&b[skip - a.len()..]);
+                }
+                (Bytes::from(vec), c, end_offset, false)
+            }
+            Some(_) => {
+                let mut vec = Vec::with_capacity(self.buf.len());
+                vec.extend_from_slice(a);
+                vec.extend_from_slice(b);
+                (Bytes::from(vec), start_offset, end_offset, true)
+            }
+            None => {
+                let mut vec = Vec::with_capacity(self.buf.len());
+                vec.extend_from_slice(a);
+                vec.extend_from_slice(b);
+                (Bytes::from(vec), start_offset, end_offset, false)
+            }
+        }
+    }
+}
+
 struct ManagedSession {
     id: Uuid,
     meta: Mutex<SessionMeta>,
@@ -62,7 +130,7 @@ struct ManagedSession {
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     killed_explicitly: AtomicBool,
-    scrollback: Mutex<VecDeque<u8>>,
+    scrollback: Mutex<ScrollbackBuffer>,
     output_tx: broadcast::Sender<Bytes>,
 }
 
@@ -74,9 +142,10 @@ impl ManagedSession {
             project_id: m.project_id.clone(),
             title: m.title.clone(),
             workload: m.workload,
-            capabilities: SessionCapabilities::for_node(&m.node),
+            capabilities: SessionCapabilities::for_target(&m.node, m.forward_ssh_host.as_deref()),
             node: m.node.clone(),
             root_path: m.root_path.clone(),
+            forward_ssh_host: m.forward_ssh_host.clone(),
             preset_id: m.preset_id.clone(),
             command: m.command.clone(),
             args: m.args.clone(),
@@ -98,6 +167,7 @@ pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<Uuid, Arc<ManagedSession>>>>,
     events_tx: broadcast::Sender<WsServerEvent>,
     daemon_url: String,
+    auth_token: Option<String>,
     pub on_exit: Option<ExitCallback>,
 }
 
@@ -107,8 +177,25 @@ impl PtyManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             daemon_url,
+            auth_token: None,
             on_exit: None,
         }
+    }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    pub fn live_session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .expect("sessions map lock")
+            .values()
+            .filter(|s| {
+                s.meta.lock().expect("meta lock").tracker.facts.process == ProcessState::Running
+            })
+            .count()
     }
 
     pub fn session_summary(&self, id: Uuid) -> Option<SessionSummary> {
@@ -135,132 +222,53 @@ impl PtyManager {
         target: SpawnSessionTarget,
         req: CreateSessionRequest,
     ) -> Result<SessionSummary, String> {
-        let ssh_host_opt = match &target.node {
-            NodeRef::Ssh { ssh_host } => Some(ssh_host.clone()),
-            _ => None,
-        };
-        let has_ssh_remote = ssh_host_opt.is_some();
+        let presets = builtin_presets();
+        let matched_preset = req
+            .preset_id
+            .as_deref()
+            .and_then(|id| presets.iter().find(|p| p.id == id));
 
-        let (command, args, default_title, workload, spawn_cwd, display_cwd, stored_cmd, stored_args, effective_preset) =
-            if let Some(ssh_host) = ssh_host_opt {
-                let raw_cmd_opt = req
-                    .command
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                // Expand only the leading home marker on the SSH host. The rest is literal.
-                let dir = match target.root_path.as_str() {
-                    "~" | "~/" => r#""$HOME""#.to_string(),
-                    path if path.starts_with("~/") => format!(r#""$HOME"/{}"#, shell_single_quote(&path[2..])),
-                    path => shell_single_quote(path),
+        let (command, args, default_title, workload, effective_preset) =
+            if let Some(cmd) = req.command {
+                let args = req.args.unwrap_or_default();
+                let title = req.title.clone().unwrap_or_else(|| cmd.clone());
+                let wl = if req.preset_id.as_deref() == Some("shell") {
+                    SessionWorkload::Shell
+                } else {
+                    SessionWorkload::AgentCli
                 };
-                let remote_cmd = match &raw_cmd_opt {
-                    Some(raw_cmd) => {
-                        let extra = req.args.clone().unwrap_or_default();
-                        let full = if extra.is_empty() {
-                            raw_cmd.clone()
-                        } else {
-                            format!("{raw_cmd} {}", extra.join(" "))
-                        };
-                        format!("cd {dir} && {full}")
-                    }
-                    None => format!(
-                        "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
-                        dir
-                    ),
+                (cmd, args, title, wl, req.preset_id)
+            } else if let Some(preset) = matched_preset {
+                let args = req.args.unwrap_or_else(|| preset.args.clone());
+                let wl = if preset.id == "shell" {
+                    SessionWorkload::Shell
+                } else {
+                    SessionWorkload::AgentCli
                 };
-
-                let mut ssh_args = vec!["-tt".to_string(), "-o".to_string(), "ServerAliveInterval=30".to_string()];
-                ssh_args.extend(ssh_control_args());
-                ssh_args.extend(ssh_target_cli_args(&ssh_host));
-                ssh_args.push(remote_cmd);
-
-                let short_host = parse_ssh_target(&ssh_host)
-                    .map(|p| {
-                        if let Some(u) = p.user {
-                            format!("{u}@{}", p.host)
-                        } else {
-                            p.host
-                        }
-                    })
-                    .unwrap_or_else(|_| ssh_host.clone());
-
-                let (summary_cmd, summary_preset, ssh_workload) = match raw_cmd_opt {
-                    Some(raw) => (raw, None, SessionWorkload::AgentCli),
-                    None => (format!("ssh {ssh_host}"), Some("shell".to_string()), SessionWorkload::Shell),
-                };
-                let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-
                 (
-                    "ssh".to_string(),
-                    ssh_args,
-                    format!("SSH · {short_host}"),
-                    ssh_workload,
-                    fallback_cwd,
-                    format!("{ssh_host}:{}", target.root_path),
-                    summary_cmd,
-                    req.args.clone().unwrap_or_default(),
-                    summary_preset,
+                    preset.command.clone(),
+                    args,
+                    preset.name.clone(),
+                    wl,
+                    Some(preset.id.clone()),
                 )
             } else {
-                let presets = builtin_presets();
-                let matched_preset = req
-                    .preset_id
-                    .as_deref()
-                    .and_then(|id| presets.iter().find(|p| p.id == id));
-
-                let (command, args, default_title, workload, preset_id) =
-                    if let Some(cmd) = req.command {
-                        let args = req.args.unwrap_or_default();
-                        let title = req.title.clone().unwrap_or_else(|| cmd.clone());
-                        let wl = if req.preset_id.as_deref() == Some("shell") {
-                            SessionWorkload::Shell
-                        } else {
-                            SessionWorkload::AgentCli
-                        };
-                        (cmd, args, title, wl, req.preset_id)
-                    } else if let Some(preset) = matched_preset {
-                        let args = req.args.unwrap_or_else(|| preset.args.clone());
-                        let wl = if preset.id == "shell" {
-                            SessionWorkload::Shell
-                        } else {
-                            SessionWorkload::AgentCli
-                        };
-                        (
-                            preset.command.clone(),
-                            args,
-                            preset.name.clone(),
-                            wl,
-                            Some(preset.id.clone()),
-                        )
-                    } else {
-                        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-                        (
-                            shell,
-                            vec!["-l".into()],
-                            "Shell".to_string(),
-                            SessionWorkload::Shell,
-                            Some("shell".to_string()),
-                        )
-                    };
-
-                let root_dir = PathBuf::from(&target.root_path);
-                let cwd = resolve_cwd(&root_dir, req.cwd_rel.as_deref())?;
-                let display_cwd = cwd.to_string_lossy().into_owned();
-
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
                 (
-                    command.clone(),
-                    args.clone(),
-                    default_title,
-                    workload,
-                    cwd,
-                    display_cwd,
-                    command,
-                    args,
-                    preset_id,
+                    shell,
+                    vec!["-l".into()],
+                    "Shell".to_string(),
+                    SessionWorkload::Shell,
+                    Some("shell".to_string()),
                 )
             };
+
+        let stored_cmd = command.clone();
+        let stored_args = args.clone();
+        let resolved_root = expand_home_path(&target.root_path);
+        let stored_root_path = resolved_root.to_string_lossy().into_owned();
+        let spawn_cwd = resolve_cwd(&resolved_root, req.cwd_rel.as_deref())?;
+        let display_cwd = spawn_cwd.to_string_lossy().into_owned();
 
         let cols = req.cols.unwrap_or(120).max(20);
         let rows = req.rows.unwrap_or(36).max(6);
@@ -284,18 +292,19 @@ impl PtyManager {
         cmd_builder.cwd(&spawn_cwd);
         cmd_builder.env("TERM", "xterm-256color");
         cmd_builder.env("COLORTERM", "truecolor");
-        if !has_ssh_remote && effective_preset.as_deref() == Some("agy") {
+        if effective_preset.as_deref() == Some("agy") {
             cmd_builder.env("AGY_CLI_OSC7501", "on");
         }
-        if !has_ssh_remote {
-            cmd_builder.env("HARBOR_GENERATION", &generation);
-            cmd_builder.env("HARBOR_SESSION_ID", id.to_string());
-            cmd_builder.env("HARBOR_PROJECT_ID", &req.project_id);
-            cmd_builder.env("HARBOR_DAEMON_URL", &self.daemon_url);
-            cmd_builder.env(
-                "HARBOR_HOOK_URL",
-                format!("{}/api/hooks/agent", self.daemon_url.trim_end_matches('/')),
-            );
+        cmd_builder.env("HARBOR_GENERATION", &generation);
+        cmd_builder.env("HARBOR_SESSION_ID", id.to_string());
+        cmd_builder.env("HARBOR_PROJECT_ID", &req.project_id);
+        cmd_builder.env("HARBOR_DAEMON_URL", &self.daemon_url);
+        cmd_builder.env(
+            "HARBOR_HOOK_URL",
+            format!("{}/api/hooks/agent", self.daemon_url.trim_end_matches('/')),
+        );
+        if let Some(token) = &self.auth_token {
+            cmd_builder.env("HARBOR_AUTH_TOKEN", token);
         }
 
         let mut child = pair
@@ -326,7 +335,8 @@ impl PtyManager {
                 title_locked: target.title_locked,
                 workload,
                 node: target.node,
-                root_path: target.root_path,
+                root_path: stored_root_path,
+                forward_ssh_host: target.forward_ssh_host,
                 preset_id: effective_preset,
                 command: stored_cmd,
                 args: stored_args,
@@ -344,7 +354,7 @@ impl PtyManager {
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
             killed_explicitly: AtomicBool::new(false),
-            scrollback: Mutex::new(VecDeque::with_capacity(64 * 1024)),
+            scrollback: Mutex::new(ScrollbackBuffer::new()),
             output_tx,
         });
 
@@ -373,11 +383,7 @@ impl PtyManager {
                                     .scrollback
                                     .lock()
                                     .expect("scrollback lock");
-                                sb.extend(&buf[..n]);
-                                if sb.len() > MAX_SCROLLBACK_BYTES {
-                                    let excess = sb.len() - MAX_SCROLLBACK_BYTES;
-                                    sb.drain(..excess);
-                                }
+                                sb.push(&buf[..n]);
                                 let _ = reader_session.output_tx.send(chunk);
                             }
 
@@ -471,20 +477,23 @@ impl PtyManager {
         Ok(())
     }
 
-    /// Returns `(scrollback_snapshot, live_receiver)` for attaching a terminal client.
-    pub fn subscribe(&self, id: Uuid) -> Option<(Bytes, broadcast::Receiver<Bytes>)> {
+    /// Returns a cursor-aware scrollback slice + live broadcast receiver for a session.
+    pub fn subscribe_from(&self, id: Uuid, from_offset: Option<u64>) -> Option<PtySubscription> {
         let session = {
             let map = self.sessions.lock().expect("sessions map lock");
             map.get(&id).cloned()?
         };
         // Append+broadcast uses this same lock, so no chunk is both replayed and received live.
         let sb = session.scrollback.lock().expect("scrollback lock");
-        let rx = session.output_tx.subscribe();
-        let mut vec = Vec::with_capacity(sb.len());
-        let (a, b) = sb.as_slices();
-        vec.extend_from_slice(a);
-        vec.extend_from_slice(b);
-        Some((Bytes::from(vec), rx))
+        let live_rx = session.output_tx.subscribe();
+        let (snapshot, start_offset, end_offset, reset) = sb.slice_from(from_offset);
+        Some(PtySubscription {
+            snapshot,
+            live_rx,
+            start_offset,
+            end_offset,
+            reset,
+        })
     }
 
     pub fn write_input(&self, id: Uuid, data: &[u8]) -> Result<(), String> {
@@ -895,6 +904,7 @@ mod tests {
                         forced_session_id: Some(id),
                         node: NodeRef::Local,
                         root_path: "/tmp".into(),
+                        forward_ssh_host: None,
                         title_locked: false,
                         repos: vec![],
                         commands: vec![],

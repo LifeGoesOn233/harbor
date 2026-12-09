@@ -70,6 +70,7 @@ export function NewSessionModal({
   const [path, setPath] = useState("");
   const [sshHost, setSshHost] = useState("");
   const [endpoint, setEndpoint] = useState("");
+  const [forwardSshHost, setForwardSshHost] = useState("");
   const [title, setTitle] = useState("");
   const [commands, setCommands] = useState<CommandSpec[]>([]);
   const [forwards, setForwards] = useState<SessionLocation["forwards"]>([]);
@@ -92,15 +93,18 @@ export function NewSessionModal({
       setMode("ssh");
       setSshHost(loc.node.ssh_host);
       setEndpoint("");
+      setForwardSshHost("");
       setPresetId("shell");
     } else if (loc.node.kind === "remote_daemon") {
       setMode("remote_daemon");
       setEndpoint(loc.node.endpoint);
+      setForwardSshHost(loc.forward_ssh_host ?? "");
       setSshHost("");
     } else {
       setMode("local");
       setSshHost("");
       setEndpoint("");
+      setForwardSshHost("");
     }
   }, []);
 
@@ -133,16 +137,19 @@ export function NewSessionModal({
         setMode("ssh");
         setSshHost(initialNode.ssh_host);
         setEndpoint("");
+        setForwardSshHost("");
         setPresetId("shell");
       } else if (initialNode.kind === "remote_daemon") {
         setMode("remote_daemon");
         setEndpoint(initialNode.endpoint);
+        setForwardSshHost(matchedLoc?.forward_ssh_host ?? "");
         setSshHost("");
         setPresetId(defaultPreset);
       } else {
         setMode("local");
         setSshHost("");
         setEndpoint("");
+        setForwardSshHost("");
         setPresetId(defaultPreset);
       }
     } else if (focusedSession && focusedSession.project_id === project.id) {
@@ -153,16 +160,19 @@ export function NewSessionModal({
         setMode("ssh");
         setSshHost(focusedSession.node.ssh_host);
         setEndpoint("");
+        setForwardSshHost("");
         setPresetId("shell");
       } else if (focusedSession.node.kind === "remote_daemon") {
         setMode("remote_daemon");
         setEndpoint(focusedSession.node.endpoint);
+        setForwardSshHost(focusedSession.forward_ssh_host ?? "");
         setSshHost("");
         setPresetId(defaultPreset);
       } else {
         setMode("local");
         setSshHost("");
         setEndpoint("");
+        setForwardSshHost("");
         setPresetId(defaultPreset);
       }
     } else if (project.locations[0]) {
@@ -173,6 +183,7 @@ export function NewSessionModal({
       setPath("");
       setSshHost("");
       setEndpoint("");
+      setForwardSshHost("");
       setCommands([]);
       setForwards([]);
       setPresetId(defaultPreset);
@@ -200,11 +211,13 @@ export function NewSessionModal({
     setError(null);
     try {
       const node = buildNodeRef(mode, sshHost, endpoint);
+      const fwdSsh = mode === "remote_daemon" ? forwardSshHost.trim() : "";
       await onLaunch({
         project_id: project.id,
         node,
+        forward_ssh_host: fwdSsh,
         root_path: path.trim(),
-        preset_id: mode === "ssh" ? "shell" : presetId,
+        preset_id: presetId,
         command: null,
         args: null,
         cwd_rel: null,
@@ -282,24 +295,22 @@ export function NewSessionModal({
           </button>
         </div>
 
-        {mode !== "ssh" && (
-          <div className="field">
-            <label>Agent / Shell</label>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {presets.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className={`location-chip ${presetId === p.id ? "active" : ""}`}
-                  onClick={() => setPresetId(p.id)}
-                >
-                  <AgentPresetIcon presetId={p.id} size={13} />
-                  {p.name}
-                </button>
-              ))}
-            </div>
+        <div className="field">
+          <label>Agent / Shell</label>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {presets.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`location-chip ${presetId === p.id ? "active" : ""}`}
+                onClick={() => setPresetId(p.id)}
+              >
+                <AgentPresetIcon presetId={p.id} size={13} />
+                {p.name}
+              </button>
+            ))}
           </div>
-        )}
+        </div>
 
         {mode === "ssh" && (
           <SshTargetPicker
@@ -312,16 +323,29 @@ export function NewSessionModal({
         )}
 
         {mode === "remote_daemon" && (
-          <div className="field">
-            <label htmlFor="session-node-endpoint">Harbor Node Endpoint</label>
-            <input
-              id="session-node-endpoint"
-              value={endpoint}
-              onChange={(e) => setEndpoint(e.target.value)}
-              placeholder="http://127.0.0.1:4748"
-              required
-            />
-          </div>
+          <>
+            <div className="field">
+              <label htmlFor="session-node-endpoint">Harbor Node Endpoint</label>
+              <input
+                id="session-node-endpoint"
+                value={endpoint}
+                onChange={(e) => setEndpoint(e.target.value)}
+                placeholder="http://127.0.0.1:4748"
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="session-forward-ssh-host">
+                Forward SSH Host (optional, for port forwards)
+              </label>
+              <input
+                id="session-forward-ssh-host"
+                value={forwardSshHost}
+                onChange={(e) => setForwardSshHost(e.target.value)}
+                placeholder="e.g. bastion or user@host"
+              />
+            </div>
+          </>
         )}
 
         <div className="field">

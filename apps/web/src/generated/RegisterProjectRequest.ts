@@ -4,4 +4,4 @@ import type { NodeRef } from "./NodeRef";
 /**
  * Request payload for `POST /api/projects`.
  */
-export type RegisterProjectRequest = { name: string | null, root_path: string | null, node: NodeRef | null, };
+export type RegisterProjectRequest = { name: string | null, root_path: string | null, node: NodeRef | null, forward_ssh_host?: string, };

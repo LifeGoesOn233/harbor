@@ -1,33 +1,40 @@
+mod hub;
 mod lock;
 mod node;
+mod node_core;
 mod osc;
 mod pty;
-mod turn;
 mod routes;
 mod ssh;
 mod state;
+mod store;
+mod transport;
+mod turn;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
-use harbor_core::config::resolve_data_dir;
-use harbor_protocol::{DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT};
+use harbor_protocol::DEFAULT_DAEMON_PORT;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 use crate::lock::ManifestGuard;
-use crate::node::{NodeRuntime, build_node_router};
+use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
 use crate::routes::build_router;
-use crate::state::AppState;
+use crate::state::{AppState, resolve_data_dir};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum DaemonMode {
     Hub,
     Node,
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "harbor-daemon", about = "Persistent local daemon (Hub or Remote Node) for Harbor ADE")]
+#[command(name = "harbor-daemon", version, about = "Persistent local daemon (Hub or Remote Node) for Harbor ADE")]
 struct Args {
     #[arg(long, env = "HARBOR_MODE", value_enum, default_value_t = DaemonMode::Hub)]
     mode: DaemonMode,
@@ -40,6 +47,199 @@ struct Args {
 
     #[arg(long, env = "HARBOR_DATA_DIR")]
     data_dir: Option<PathBuf>,
+
+    /// Explicit Bearer token required for remote `--mode node` APIs.
+    #[arg(long, env = "HARBOR_NODE_AUTH_TOKEN")]
+    auth_token: Option<String>,
+
+    /// Path to a file where the Bearer token is read from (or written with 0600 if empty/missing).
+    #[arg(long, env = "HARBOR_NODE_AUTH_TOKEN_FILE")]
+    auth_token_file: Option<PathBuf>,
+
+    /// Per-endpoint Bearer tokens for Hub->Node connections (JSON object or `endpoint=token,...`).
+    #[arg(long, env = "HARBOR_NODE_AUTH_TOKENS")]
+    auth_tokens: Option<String>,
+
+    /// Disable Bearer auth on `--mode node` (intended only for trusted local/test setups).
+    #[arg(long, env = "HARBOR_NODE_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+    allow_unauthenticated: bool,
+
+    /// Auto-exit `--mode node` after N idle seconds with 0 live PTYs and 0 Hub WS connections (0 = disabled).
+    #[arg(long, env = "HARBOR_NODE_IDLE_SHUTDOWN_SECS", default_value_t = 0)]
+    idle_shutdown_secs: u64,
+
+    /// Hard safety timeout in seconds for `--mode node` when no Hub is connected and 0 PTYs remain (0 = disabled).
+    #[arg(long, env = "HARBOR_NODE_ORPHAN_TIMEOUT_SECS", default_value_t = 0)]
+    orphan_timeout_secs: u64,
+}
+
+struct TokenFileGuard(Option<(PathBuf, String)>);
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        if let Some((path, expected_token)) = self.0.take()
+            && let Ok(current) = std::fs::read_to_string(&path)
+            && current.trim() == expected_token
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn parse_endpoint_auth_tokens(raw: &str) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if trimmed.starts_with('{') {
+        let map: HashMap<String, String> = serde_json::from_str(trimmed)?;
+        return Ok(map
+            .into_iter()
+            .filter_map(|(ep, tok)| {
+                let ep = ep.trim().to_string();
+                let tok = tok.trim().to_string();
+                if ep.is_empty() || tok.is_empty() {
+                    None
+                } else {
+                    Some((ep, tok))
+                }
+            })
+            .collect());
+    }
+    let mut out = HashMap::new();
+    for entry in trimmed.split([',', ';']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((ep, tok)) = entry.split_once('=') else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid HARBOR_NODE_AUTH_TOKENS entry '{entry}', expected endpoint=token"),
+            )
+            .into());
+        };
+        let ep = ep.trim();
+        let tok = tok.trim();
+        if !ep.is_empty() && !tok.is_empty() {
+            out.insert(ep.to_string(), tok.to_string());
+        }
+    }
+    Ok(out)
+}
+
+type HubAuthConfig = (HashMap<String, String>, Option<String>);
+
+fn resolve_hub_node_auth(
+    args: &Args,
+) -> Result<HubAuthConfig, Box<dyn std::error::Error>> {
+    let mut per_endpoint = match args.auth_tokens.as_deref() {
+        Some(raw) => parse_endpoint_auth_tokens(raw)?,
+        None => HashMap::new(),
+    };
+
+    // Only auto-fallback to legacy global token when --auth-tokens is also parsed (both work safely).
+    let fallback = if let Some(tok) = args
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tok.to_owned())
+    } else if let Some(path) = &args.auth_token_file {
+        let content = std::fs::read_to_string(path)?;
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Keep per_endpoint mutable for clarity; returns (per_endpoint, fallback)
+    per_endpoint.retain(|k, v| !k.is_empty() && !v.is_empty());
+    Ok((per_endpoint, fallback))
+}
+
+fn resolve_node_auth(
+    args: &Args,
+    data_dir: &Path,
+) -> Result<(Option<String>, TokenFileGuard), Box<dyn std::error::Error>> {
+    if args.allow_unauthenticated {
+        return Ok((None, TokenFileGuard(None)));
+    }
+    if let Some(tok) = args
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((Some(tok.to_owned()), TokenFileGuard(None)));
+    }
+
+    let token_path = args
+        .auth_token_file
+        .clone()
+        .unwrap_or_else(|| data_dir.join("auth.token"));
+
+    let is_ephemeral = args.idle_shutdown_secs > 0;
+
+    if token_path.exists() {
+        let existing = std::fs::read_to_string(&token_path)?;
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            let guard = if is_ephemeral {
+                Some((token_path, trimmed.to_owned()))
+            } else {
+                None
+            };
+            return Ok((Some(trimmed.to_owned()), TokenFileGuard(guard)));
+        }
+    }
+
+    if let Some(parent) = token_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    write_secret_file(&token_path, &generated)?;
+    let guard = if is_ephemeral {
+        Some((token_path, generated.clone()))
+    } else {
+        None
+    };
+    Ok((Some(generated), TokenFileGuard(guard)))
+}
+
+fn write_secret_file(path: &Path, content: &str) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mode = f.metadata()?.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Failed to enforce 0600 permissions on {} (got {:o})", path.display(), mode),
+            )
+            .into());
+        }
+        f.write_all(content.as_bytes())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -51,24 +251,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = Args::parse();
-    let data_dir = args.data_dir.unwrap_or_else(resolve_data_dir);
+    let data_dir = args.data_dir.clone().unwrap_or_else(resolve_data_dir);
+    std::fs::create_dir_all(&data_dir)?;
+
     let hook_host = if args.host == "0.0.0.0" || args.host == "::" {
         "127.0.0.1"
     } else {
         args.host.as_str()
     };
-    let daemon_url = format!("http://{hook_host}:{}", args.port);
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let actual_port = local_addr.port();
+    let daemon_url = format!("http://{hook_host}:{actual_port}");
 
     match args.mode {
         DaemonMode::Hub => {
-            let state = AppState::open(data_dir.clone(), daemon_url)?;
-            let _manifest_guard = ManifestGuard::write(&data_dir, &args.host, args.port)?;
+            let (hub_endpoint_tokens, hub_fallback_token) = resolve_hub_node_auth(&args)?;
+            let state = AppState::open_with_node_auth(
+                data_dir.clone(),
+                daemon_url,
+                hub_endpoint_tokens,
+                hub_fallback_token,
+            )?;
+            let _manifest_guard = ManifestGuard::write(&data_dir, &args.host, actual_port)?;
             tracing::info!(
                 "harbor-daemon v{} (mode=hub) listening on http://{} (data_dir={})",
                 env!("CARGO_PKG_VERSION"),
-                addr,
+                local_addr,
                 data_dir.display()
             );
 
@@ -80,18 +290,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             shutdown_state.shutdown().await;
         }
         DaemonMode::Node => {
-            let node_state = NodeRuntime::open(data_dir.clone(), daemon_url);
+            let (auth_token, _token_guard) = resolve_node_auth(&args, &data_dir)?;
+            let node_state = NodeRuntime::open_with_config(
+                data_dir.clone(),
+                daemon_url,
+                NodeServerConfig {
+                    auth_token,
+                    idle_shutdown_secs: args.idle_shutdown_secs,
+                    orphan_timeout_secs: args.orphan_timeout_secs,
+                },
+            );
+            let _manifest_guard = ManifestGuard::write(&data_dir, &args.host, actual_port)?;
+            let _watchdog = node_state.spawn_idle_monitor();
             tracing::info!(
                 "harbor-daemon v{} (mode=node) listening on http://{} (data_dir={})",
                 env!("CARGO_PKG_VERSION"),
-                addr,
+                local_addr,
                 data_dir.display()
             );
 
             let shutdown_node = node_state.clone();
+            let mut internal_shutdown = node_state.subscribe_shutdown();
             let router = build_node_router(node_state);
             axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown_signal())
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = shutdown_signal() => {},
+                        _ = internal_shutdown.recv() => {},
+                    }
+                })
                 .await?;
             shutdown_node.shutdown();
         }
@@ -121,5 +348,68 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn write_secret_file_tightens_existing_0644_file_and_node_token_lifetime_is_separated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("hb-main-secret-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("auth.token");
+        std::fs::write(&token_path, "").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let persistent_args = Args::parse_from([
+            "harbor-daemon",
+            "--mode",
+            "node",
+            "--data-dir",
+            dir.to_str().unwrap(),
+        ]);
+        let (tok, guard) = resolve_node_auth(&persistent_args, &dir).unwrap();
+        let tok = tok.unwrap();
+        assert!(!tok.is_empty());
+        let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing file must be tightened to 0600");
+        drop(guard);
+        assert!(token_path.exists(), "persistent node must keep auth.token across restarts");
+
+        // Ephemeral node (--idle-shutdown-secs > 0) removes only its matching token on shutdown.
+        let eph_args = Args::parse_from([
+            "harbor-daemon",
+            "--mode",
+            "node",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--idle-shutdown-secs",
+            "60",
+        ]);
+        let (_tok2, guard2) = resolve_node_auth(&eph_args, &dir).unwrap();
+        std::fs::write(&token_path, "newer-instance-token").unwrap();
+        drop(guard2);
+        assert!(token_path.exists(), "stale guard must not delete newer instance token");
+
+        let guard3 = TokenFileGuard(Some((token_path.clone(), "newer-instance-token".into())));
+        drop(guard3);
+        assert!(!token_path.exists(), "matching ephemeral token is cleaned on drop");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parses_endpoint_auth_tokens_from_json_and_pairs() {
+        let json_map = parse_endpoint_auth_tokens(r#"{"http://10.0.0.1:4748":"t1","http://10.0.0.2:4748":"t2"}"#).unwrap();
+        assert_eq!(json_map.get("http://10.0.0.1:4748").map(String::as_str), Some("t1"));
+        assert_eq!(json_map.get("http://10.0.0.2:4748").map(String::as_str), Some("t2"));
+
+        let pair_map = parse_endpoint_auth_tokens("http://10.0.0.1:4748=t1, http://10.0.0.2:4748=t2").unwrap();
+        assert_eq!(pair_map, json_map);
     }
 }

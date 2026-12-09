@@ -52,6 +52,7 @@ pub(super) async fn get(
 ) -> Result<impl IntoResponse, ApiErr> {
     let (revision, bytes) = state
         .project_icon(&id)
+        .await
         .map_err(db_error)?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Project icon not found"))?;
     let cache = if query.rev.as_ref() == Some(&revision) {
@@ -88,19 +89,24 @@ pub(super) async fn put(
         ));
     }
     validate_png(&bytes).map_err(|msg| api_err(StatusCode::BAD_REQUEST, "invalid_icon", msg))?;
-    set_icon(&state, &id, Some(&bytes))
+    set_icon(&state, &id, Some(bytes.to_vec())).await
 }
 
 pub(super) async fn delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Project>, ApiErr> {
-    set_icon(&state, &id, None)
+    set_icon(&state, &id, None).await
 }
 
-fn set_icon(state: &AppState, id: &str, bytes: Option<&[u8]>) -> Result<Json<Project>, ApiErr> {
+async fn set_icon(
+    state: &AppState,
+    id: &str,
+    bytes: Option<Vec<u8>>,
+) -> Result<Json<Project>, ApiErr> {
     state
         .set_project_icon(id, bytes)
+        .await
         .map_err(db_error)?
         .map(Json)
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Project not found"))
@@ -170,6 +176,7 @@ mod tests {
                 name: Some("alpha".into()),
                 root_path: None,
                 node: None,
+                forward_ssh_host: None,
             })
             .await
             .unwrap();
@@ -218,7 +225,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            state.project_icon(&project.id).unwrap(),
+            state.project_icon(&project.id).await.unwrap(),
             Some((revision.clone(), data.clone()))
         );
         let mut events = state.events_tx.subscribe();

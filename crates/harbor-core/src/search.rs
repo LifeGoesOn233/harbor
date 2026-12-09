@@ -69,7 +69,10 @@ pub async fn search_workspace_text(
         });
     }
 
-    let files = collect_workspace_files_fallback(root);
+    let root_owned = root.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || collect_workspace_files_fallback(&root_owned))
+        .await
+        .map_err(|e| crate::CoreError::Io(std::io::Error::other(e)))?;
     let needle = if case_sensitive {
         trimmed.to_string()
     } else {
@@ -126,15 +129,15 @@ pub async fn search_workspace_text(
 }
 
 async fn collect_workspace_files(root: &Path) -> CoreResult<Vec<String>> {
-    let out = Command::new("rg")
-        .arg("--files")
+    let mut cmd = Command::new("rg");
+    cmd.arg("--files")
         .arg("--hidden")
         .args(["--glob", "!.git", "--glob", "!node_modules", "--glob", "!target"])
         .current_dir(root)
-        .output()
-        .await;
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await;
 
-    if let Ok(output) = out
+    if let Ok(Ok(output)) = out
         && (output.status.success() || output.status.code() == Some(1))
     {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -148,7 +151,10 @@ async fn collect_workspace_files(root: &Path) -> CoreResult<Vec<String>> {
         return Ok(files);
     }
 
-    Ok(collect_workspace_files_fallback(root))
+    let root_owned = root.to_path_buf();
+    tokio::task::spawn_blocking(move || collect_workspace_files_fallback(&root_owned))
+        .await
+        .map_err(|e| crate::CoreError::Io(std::io::Error::other(e)))
 }
 
 fn collect_workspace_files_fallback(root: &Path) -> Vec<String> {
@@ -259,9 +265,16 @@ async fn try_rg_text_search(
     if !is_regex {
         cmd.arg("--fixed-strings");
     }
-    cmd.arg("-e").arg(query).arg(".").current_dir(root);
+    cmd.arg("-e")
+        .arg(query)
+        .arg(".")
+        .current_dir(root)
+        .kill_on_drop(true);
 
-    let output = cmd.output().await.ok()?;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() && output.status.code() != Some(1) {
         return Some((Vec::new(), false));
     }

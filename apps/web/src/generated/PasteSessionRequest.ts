@@ -3,7 +3,7 @@
 /**
  * Request payload for `POST /api/sessions/{id}/paste` (uses terminal Bracketed Paste).
  */
-export type PasteSessionRequest = { text: string, 
+export type PasteSessionRequest = { text: string,
 /**
  * When true, appends a carriage return after pasting.
  */

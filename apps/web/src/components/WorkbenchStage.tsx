@@ -555,9 +555,7 @@ export function WorkbenchStage({
           }}
         >
           {activeLocation &&
-            presets
-              .filter((preset) => activeLocation.node.kind !== "ssh" || preset.id === "shell")
-              .map((preset) => (
+            presets.map((preset) => (
                 <button
                   key={preset.id}
                   className="btn-ghost"

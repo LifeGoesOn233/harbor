@@ -52,6 +52,17 @@ PY
 
 chown -R harbor:harbor "$WS_DIR"
 
+if [ ! -d "$WS_DIR/.git" ]; then
+  su - harbor -c "git -C '$WS_DIR' init -b main >/dev/null 2>&1 || git -C '$WS_DIR' init >/dev/null 2>&1"
+  su - harbor -c "git -C '$WS_DIR' config user.email 'e2e@harbor.local'"
+  su - harbor -c "git -C '$WS_DIR' config user.name 'Harbor E2E'"
+  su - harbor -c "git -C '$WS_DIR' add README.md src/app.py data/blob.bin data/large.log"
+  su - harbor -c "git -C '$WS_DIR' commit -m 'init fake ssh repo' >/dev/null 2>&1"
+  # Leave an unstaged modification in src/app.py for Wave 2 SSH NodeCore Git diff verification.
+  printf '\n# harbor-ssh-git-diff\n' >> "$WS_DIR/src/app.py"
+  chown harbor:harbor "$WS_DIR/src/app.py"
+fi
+
 # Lightweight local-only HTTP target inside the container for ssh -N -L port-forward verification
 python3 - <<'PY' &
 import http.server

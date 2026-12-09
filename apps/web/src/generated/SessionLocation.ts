@@ -6,4 +6,4 @@ import type { PortForwardSpec } from "./PortForwardSpec";
 /**
  * Remembered `(node, root_path)` location associated with a Project for 1-click Session creation.
  */
-export type SessionLocation = { id: string, label: string, node: NodeRef, root_path: string, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, };
+export type SessionLocation = { id: string, label: string, node: NodeRef, root_path: string, forward_ssh_host?: string, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, };

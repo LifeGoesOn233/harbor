@@ -1,0 +1,484 @@
+use std::path::PathBuf;
+use std::time::Instant;
+
+use axum::http::StatusCode;
+use axum::Json;
+use harbor_core::discovery::discover_project_repos;
+use harbor_core::fs::{LocalWorkspaceFs, save_pasted_image};
+use harbor_core::git::{
+    checkout_repo_branch, collect_project_git_status, commit_repo, discard_repo_file,
+    get_commit_diff, get_file_line_changes, get_repo_diff, get_repo_log, get_structured_diff,
+    list_repo_branches, stage_repo_paths, sync_repo, unstage_repo_paths,
+};
+use harbor_core::path::expand_home_path;
+use harbor_core::search::{quick_open_files, search_workspace_text};
+use harbor_protocol::{
+    AgentHookRequest, ApiError, CreateSessionRequest, FsListResponse, FsPasteImageResponse,
+    FsQuickOpenResponse, FsReadResponse, FsSearchResponse, FsWriteRequest, FsWriteResponse,
+    GitActionResponse, GitBranchesResponse, GitCheckoutRequest, GitCommitRequest, GitDiffResponse,
+    GitDiscardRequest, GitFileLineChangesResponse, GitLogResponse, GitStageRequest,
+    GitStructuredDiffResponse, GitSyncRequest, HealthResponse, NodeCreateSessionRequest,
+    NodeDiscoverResponse, NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse,
+    SessionSummary, WsServerEvent,
+};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::pty::{PtyManager, PtySubscription, SpawnSessionTarget};
+
+pub type NodeCoreErr = (StatusCode, Json<ApiError>);
+
+pub fn node_core_err(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> NodeCoreErr {
+    (
+        status,
+        Json(ApiError {
+            code: code.into(),
+            message: message.into(),
+        }),
+    )
+}
+
+/// Unified workspace + PTY execution core shared cleanly by Hub (`Local`) and Remote Node (`--mode node`).
+#[derive(Clone)]
+pub struct NodeCore {
+    pub data_dir: PathBuf,
+    pub started_at: Instant,
+    pub events_tx: broadcast::Sender<WsServerEvent>,
+    pub pty: PtyManager,
+}
+
+impl NodeCore {
+    pub fn new(
+        data_dir: PathBuf,
+        daemon_url: String,
+        events_tx: broadcast::Sender<WsServerEvent>,
+        auth_token: Option<String>,
+    ) -> Self {
+        let pty = PtyManager::new(events_tx.clone(), daemon_url).with_auth_token(auth_token);
+        Self {
+            data_dir,
+            started_at: Instant::now(),
+            events_tx,
+            pty,
+        }
+    }
+
+    pub fn health(&self, mode: &str) -> HealthResponse {
+        HealthResponse {
+            status: "ok".into(),
+            mode: mode.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            data_dir: self.data_dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub fn resolve_root_dir(&self, raw_root: &str) -> Result<PathBuf, NodeCoreErr> {
+        let root = expand_home_path(raw_root);
+        if !root.is_dir() {
+            return Err(node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_root",
+                format!("Workspace path '{raw_root}' does not exist or is not a directory"),
+            ));
+        }
+        Ok(root)
+    }
+
+    pub fn discover(&self, raw_root: &str) -> Result<NodeDiscoverResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        let repos = discover_project_repos(&root)
+            .map_err(|e| node_core_err(StatusCode::INTERNAL_SERVER_ERROR, "discover_error", e.to_string()))?;
+        Ok(NodeDiscoverResponse { repos })
+    }
+
+    pub async fn fs_list(&self, raw_root: &str, rel_path: &str) -> Result<FsListResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        LocalWorkspaceFs::new(root)
+            .list_dir(rel_path)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))
+    }
+
+    pub async fn fs_read(&self, raw_root: &str, rel_path: &str) -> Result<FsReadResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        LocalWorkspaceFs::new(root)
+            .read_file(rel_path)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))
+    }
+
+    pub async fn fs_files(
+        &self,
+        raw_root: &str,
+        q: &str,
+        limit: usize,
+    ) -> Result<FsQuickOpenResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        quick_open_files(&root, q, limit)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "fs_search_error", e.to_string()))
+    }
+
+    pub async fn fs_search(
+        &self,
+        raw_root: &str,
+        q: &str,
+        case_sensitive: bool,
+        regex: bool,
+        limit: usize,
+    ) -> Result<FsSearchResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        search_workspace_text(&root, q, case_sensitive, regex, limit)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "fs_search_error", e.to_string()))
+    }
+
+    pub async fn fs_write(
+        &self,
+        raw_root: &str,
+        req: &FsWriteRequest,
+    ) -> Result<FsWriteResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        LocalWorkspaceFs::new(root)
+            .write_file(&req.path, &req.content)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "fs_write_error", e.to_string()))
+    }
+
+    pub async fn fs_paste_image(
+        &self,
+        session_id: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<FsPasteImageResponse, NodeCoreErr> {
+        let path = save_pasted_image(session_id, content_type, body)
+            .await
+            .map_err(|e| {
+                node_core_err(
+                    StatusCode::BAD_REQUEST,
+                    "paste_image_error",
+                    e.to_string(),
+                )
+            })?;
+        Ok(FsPasteImageResponse { path })
+    }
+
+    pub async fn git_status(
+        &self,
+        raw_root: &str,
+        project_id: &str,
+        session_id: Option<String>,
+    ) -> Result<ProjectGitStatusResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        let discovered = discover_project_repos(&root)
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))?;
+        let repos = collect_project_git_status(&root, &discovered)
+            .await
+            .map_err(|e| node_core_err(StatusCode::INTERNAL_SERVER_ERROR, "git_error", e.to_string()))?;
+        Ok(ProjectGitStatusResponse {
+            project_id: project_id.to_owned(),
+            session_id,
+            repos,
+        })
+    }
+
+    pub async fn git_diff(
+        &self,
+        raw_root: &str,
+        repo: &str,
+        file: Option<&str>,
+        staged: bool,
+    ) -> Result<GitDiffResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        get_repo_diff(&root, repo, file, staged)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_structured_diff(
+        &self,
+        raw_root: &str,
+        repo: &str,
+        file: Option<&str>,
+        staged: bool,
+        commit: Option<&str>,
+    ) -> Result<GitStructuredDiffResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        get_structured_diff(&root, repo, file, staged, commit)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_file_line_changes(
+        &self,
+        raw_root: &str,
+        rel_path: &str,
+    ) -> Result<GitFileLineChangesResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        get_file_line_changes(&root, rel_path)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_log(
+        &self,
+        raw_root: &str,
+        repo: &str,
+        limit: usize,
+    ) -> Result<GitLogResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        get_repo_log(&root, repo, limit)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_commit_diff(
+        &self,
+        raw_root: &str,
+        repo: &str,
+        commit: &str,
+    ) -> Result<GitDiffResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        get_commit_diff(&root, repo, commit)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_branches(
+        &self,
+        raw_root: &str,
+        repo: &str,
+    ) -> Result<GitBranchesResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        list_repo_branches(&root, repo)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_stage(
+        &self,
+        raw_root: &str,
+        req: &GitStageRequest,
+    ) -> Result<GitActionResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        stage_repo_paths(&root, &req.repo_rel_path, &req.paths)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_unstage(
+        &self,
+        raw_root: &str,
+        req: &GitStageRequest,
+    ) -> Result<GitActionResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        unstage_repo_paths(&root, &req.repo_rel_path, &req.paths)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_discard(
+        &self,
+        raw_root: &str,
+        req: &GitDiscardRequest,
+    ) -> Result<GitActionResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        discard_repo_file(&root, &req.repo_rel_path, &req.path, req.untracked)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_commit(
+        &self,
+        raw_root: &str,
+        req: &GitCommitRequest,
+    ) -> Result<GitActionResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        commit_repo(&root, &req.repo_rel_path, &req.message, req.stage_all)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_checkout(
+        &self,
+        raw_root: &str,
+        req: &GitCheckoutRequest,
+    ) -> Result<GitActionResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        checkout_repo_branch(&root, &req.repo_rel_path, &req.branch, req.create)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub async fn git_sync(
+        &self,
+        raw_root: &str,
+        req: &GitSyncRequest,
+    ) -> Result<GitActionResponse, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        sync_repo(&root, &req.repo_rel_path, req.action)
+            .await
+            .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))
+    }
+
+    pub fn list_sessions(&self, project_id: Option<&str>) -> Vec<SessionSummary> {
+        self.pty.list_sessions(project_id)
+    }
+
+    pub fn session_summary(&self, id: Uuid) -> Option<SessionSummary> {
+        self.pty.session_summary(id)
+    }
+
+    pub fn live_session_count(&self) -> usize {
+        self.pty.live_session_count()
+    }
+
+    pub fn rename_session(
+        &self,
+        id: Uuid,
+        title: String,
+        lock_title: bool,
+    ) -> Option<SessionSummary> {
+        self.pty.rename_session(id, title, lock_title)
+    }
+
+    pub fn kill_project_sessions(&self, project_id: &str) -> Vec<SessionSummary> {
+        self.pty.kill_project_sessions(project_id)
+    }
+
+    pub fn kill_session_uuid(&self, id: Uuid) -> Result<Option<SessionSummary>, String> {
+        self.pty.kill_session(id)
+    }
+
+    pub fn bracketed_paste_uuid(
+        &self,
+        id: Uuid,
+        text: &str,
+        submit: bool,
+    ) -> Result<(), String> {
+        self.pty.bracketed_paste(id, text, submit)
+    }
+
+    pub fn apply_hook_uuid(&self, id: Uuid, req: &AgentHookRequest) -> Result<(), String> {
+        self.pty.apply_hook_state(id, req)
+    }
+
+    pub fn subscribe_pty_from(
+        &self,
+        id: Uuid,
+        from_offset: Option<u64>,
+    ) -> Option<PtySubscription> {
+        self.pty.subscribe_from(id, from_offset)
+    }
+
+    pub fn write_pty_input(&self, id: Uuid, data: &[u8]) -> Result<(), String> {
+        self.pty.write_input(id, data)
+    }
+
+    pub fn resize_pty(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), String> {
+        self.pty.resize(id, cols, rows)
+    }
+
+    pub fn spawn_session(
+        &self,
+        target: SpawnSessionTarget,
+        req: CreateSessionRequest,
+    ) -> Result<SessionSummary, NodeCoreErr> {
+        self.pty
+            .spawn_session(target, req)
+            .map_err(|msg| node_core_err(StatusCode::BAD_REQUEST, "pty_spawn_error", msg))
+    }
+
+    pub fn create_remote_session(
+        &self,
+        req: NodeCreateSessionRequest,
+    ) -> Result<SessionSummary, NodeCoreErr> {
+        let forced_session_id = req
+            .session_id
+            .as_deref()
+            .map(|s| Uuid::parse_str(s.trim()))
+            .transpose()
+            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+
+        let root = expand_home_path(&req.root_path);
+        let repos = if root.is_dir() {
+            discover_project_repos(&root).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let resolved_root_str = root.to_string_lossy().into_owned();
+
+        let target = SpawnSessionTarget {
+            forced_session_id,
+            node: NodeRef::Local,
+            root_path: resolved_root_str.clone(),
+            forward_ssh_host: None,
+            title_locked: false,
+            repos,
+            commands: Vec::new(),
+            forwards: Vec::new(),
+        };
+        let create_req = CreateSessionRequest {
+            project_id: req.project_id,
+            node: Some(NodeRef::Local),
+            root_path: Some(resolved_root_str),
+            forward_ssh_host: None,
+            preset_id: req.preset_id,
+            command: req.command,
+            args: req.args,
+            cwd_rel: req.cwd_rel,
+            title: req.title,
+            commands: Vec::new(),
+            forwards: Vec::new(),
+            cols: req.cols,
+            rows: req.rows,
+        };
+
+        self.spawn_session(target, create_req)
+    }
+
+    pub fn kill_session(&self, id: &str) -> Result<SessionSummary, NodeCoreErr> {
+        let uuid = Uuid::parse_str(id)
+            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+        match self.pty.kill_session(uuid) {
+            Ok(Some(summary)) => Ok(summary),
+            Ok(None) => Err(node_core_err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{id}' not found"),
+            )),
+            Err(msg) => Err(node_core_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "pty_error",
+                msg,
+            )),
+        }
+    }
+
+    pub fn paste_session(&self, id: &str, req: &PasteSessionRequest) -> Result<(), NodeCoreErr> {
+        let uuid = Uuid::parse_str(id)
+            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+        self.pty
+            .bracketed_paste(uuid, &req.text, req.submit)
+            .map_err(|msg| node_core_err(StatusCode::BAD_REQUEST, "pty_write_error", msg))
+    }
+
+    pub fn apply_hook(&self, req: &AgentHookRequest) -> Result<(), NodeCoreErr> {
+        let uuid = Uuid::parse_str(req.session_id.trim())
+            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+        self.pty
+            .apply_hook_state(uuid, req)
+            .map_err(|msg| node_core_err(StatusCode::NOT_FOUND, "not_found", msg))
+    }
+
+    pub fn shutdown(&self) {
+        self.pty.kill_all_sessions();
+    }
+}

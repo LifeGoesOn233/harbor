@@ -1,23 +1,26 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
+use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
-use axum::Json;
+use futures_util::future::join_all;
 use harbor_core::config::load_project_config;
 use harbor_core::discovery::discover_project_repos;
 use harbor_core::preset::builtin_presets;
 use harbor_protocol::{
     AgentHookRequest, CreateSessionRequest, NodeCreateSessionRequest, NodeRef,
-    PasteSessionRequest, ProcessState, Project, RestartSessionRequest, SessionCapabilities,
-    SessionSummary, UpdateSessionRequest, WsServerEvent,
+    PasteSessionRequest, PortForwardSpec, ProcessState, Project, RestartSessionRequest,
+    SessionCapabilities, SessionSummary, UpdateSessionRequest, WsServerEvent,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::node::normalize_endpoint;
+use crate::hub::remote_node::normalize_endpoint;
 use crate::pty::SpawnSessionTarget;
 use crate::state::{AppState, validate_local_dir};
+use crate::store::sessions::RemoteKillTarget;
 
 use super::{ApiErr, api_err};
 
@@ -26,16 +29,75 @@ pub(super) struct SessionListQuery {
     project_id: Option<String>,
 }
 
+/// Lightweight routing target for data-plane endpoints (`fs/*`, `git/*`, `forwards/*`):
+/// zero HTTP scans and zero repository discovery.
+pub(super) struct ResolvedSessionTarget {
+    pub id: String,
+    pub project_id: String,
+    pub node: NodeRef,
+    pub root_path: String,
+    pub forward_ssh_host: Option<String>,
+    pub capabilities: SessionCapabilities,
+    pub forwards: Vec<PortForwardSpec>,
+}
+
+impl From<SessionSummary> for ResolvedSessionTarget {
+    fn from(s: SessionSummary) -> Self {
+        let capabilities =
+            SessionCapabilities::for_target(&s.node, s.forward_ssh_host.as_deref());
+        Self {
+            id: s.id,
+            project_id: s.project_id,
+            node: s.node,
+            root_path: s.root_path,
+            forward_ssh_host: s.forward_ssh_host,
+            capabilities,
+            forwards: s.forwards,
+        }
+    }
+}
+
+pub(super) async fn resolve_session_target(
+    state: &AppState,
+    id: &str,
+) -> Result<ResolvedSessionTarget, ApiErr> {
+    if let Ok(uuid) = Uuid::parse_str(id)
+        && let Some(local) = state.local_core.session_summary(uuid)
+    {
+        return Ok(local.into());
+    }
+
+    if let Ok(Some(stored)) = state.get_stored_session(id).await {
+        return Ok(stored.into());
+    }
+
+    for ep in state.nodes.known_endpoints() {
+        let client = state.nodes.client_for(&ep);
+        if let Some(cached) = client.cached_sessions().into_iter().find(|s| s.id == id) {
+            return Ok(cached.into());
+        }
+    }
+
+    Err(api_err(
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        format!("Session '{id}' not found"),
+    ))
+}
+
 /// Merges SQLite stored sessions, local live PTYs, and remote `harbor-node` sessions.
 pub(super) async fn collect_all_sessions(
     state: &AppState,
     project_id: Option<&str>,
 ) -> Vec<SessionSummary> {
-    let stored = state.list_stored_sessions(project_id).unwrap_or_default();
+    let stored = state
+        .list_stored_sessions(project_id)
+        .await
+        .unwrap_or_default();
     let mut by_id: HashMap<String, SessionSummary> =
         stored.into_iter().map(|s| (s.id.clone(), s)).collect();
 
-    for live in state.pty.list_sessions(project_id) {
+    for live in state.local_core.list_sessions(project_id) {
         by_id
             .entry(live.id.clone())
             .and_modify(|prev| {
@@ -55,7 +117,19 @@ pub(super) async fn collect_all_sessions(
             .or_insert(live);
     }
 
-    let endpoints = state.remote_node_endpoints();
+    // Best-effort ensure persisted SSH nodes are tunneled without cancelling on timeout.
+    let ssh_hosts = state.store.persisted_ssh_hosts_with_sessions().await;
+    if !ssh_hosts.is_empty() {
+        let _ = join_all(ssh_hosts.into_iter().map(|host| async move {
+            let _ = state
+                .ssh_bootstrap
+                .ensure_node_timeout(&host, Duration::from_secs(4))
+                .await;
+        }))
+        .await;
+    }
+
+    let endpoints = state.remote_node_endpoints().await;
     if !endpoints.is_empty() {
         let remote_sessions = state.nodes.sync_sessions(&endpoints).await;
         let mut unlocked_titles: Vec<(String, String)> = Vec::new();
@@ -63,7 +137,7 @@ pub(super) async fn collect_all_sessions(
             if project_id.is_some_and(|pid| live.project_id != pid) {
                 continue;
             }
-            let title_locked = state.is_session_title_locked(&live.id);
+            let title_locked = state.is_session_title_locked(&live.id).await;
             by_id
                 .entry(live.id.clone())
                 .and_modify(|prev| {
@@ -77,7 +151,7 @@ pub(super) async fn collect_all_sessions(
                 .or_insert(live);
         }
         for (sid, next_title) in unlocked_titles {
-            let _ = state.update_session_title(&sid, &next_title, false);
+            let _ = state.update_session_title(&sid, &next_title, false).await;
         }
     }
 
@@ -102,6 +176,11 @@ fn merge_remote_metadata(live: &mut SessionSummary, stored: &SessionSummary, tit
     if live.repos.is_empty() {
         live.repos.clone_from(&stored.repos);
     }
+    if live.forward_ssh_host.is_none() {
+        live.forward_ssh_host.clone_from(&stored.forward_ssh_host);
+    }
+    live.capabilities =
+        SessionCapabilities::for_target(&live.node, live.forward_ssh_host.as_deref());
     live.archived = stored.archived;
 }
 
@@ -116,31 +195,33 @@ pub(super) async fn resolve_session_summary(
     state: &AppState,
     id: &str,
 ) -> Result<SessionSummary, ApiErr> {
-    if let Some(mut live) = state
-        .pty
-        .list_sessions(None)
-        .into_iter()
-        .find(|s| s.id == id)
+    if let Ok(uuid) = Uuid::parse_str(id)
+        && let Some(mut live) = state.local_core.session_summary(uuid)
     {
-        if let Ok(Some(stored)) = state.get_stored_session(id) {
+        if let Ok(Some(stored)) = state.get_stored_session(id).await {
             live.archived = stored.archived;
         }
         return Ok(state.hydrate_session(live).await);
     }
 
-    let endpoints = state.remote_node_endpoints();
-    if !endpoints.is_empty() {
-        let remote_sessions = state.nodes.sync_sessions(&endpoints).await;
-        if let Some(mut live) = remote_sessions.into_iter().find(|s| s.id == id) {
-            if let Ok(Some(stored)) = state.get_stored_session(id) {
-                merge_remote_metadata(&mut live, &stored, state.is_session_title_locked(id));
-            }
+    if let Ok(Some(stored)) = state.get_stored_session(id).await {
+        if let Ok(client) = state.resolve_remote_client(&stored.node).await
+            && let Ok(remote_sessions) = client.list_sessions().await
+            && let Some(mut live) = remote_sessions.into_iter().find(|s| s.id == id)
+        {
+            let title_locked = state.is_session_title_locked(id).await;
+            merge_remote_metadata(&mut live, &stored, title_locked);
             return Ok(state.hydrate_session(live).await);
         }
+        return Ok(state.hydrate_session(stored).await);
     }
 
-    if let Ok(Some(stored)) = state.get_stored_session(id) {
-        return Ok(state.hydrate_session(stored).await);
+    let endpoints = state.remote_node_endpoints().await;
+    if !endpoints.is_empty() {
+        let remote_sessions = state.nodes.sync_sessions(&endpoints).await;
+        if let Some(live) = remote_sessions.into_iter().find(|s| s.id == id) {
+            return Ok(state.hydrate_session(live).await);
+        }
     }
 
     Err(api_err(
@@ -150,7 +231,7 @@ pub(super) async fn resolve_session_summary(
     ))
 }
 
-async fn spawn_resolved_session(
+pub(super) async fn spawn_resolved_session(
     state: &AppState,
     project: &Project,
     forced_id: Option<Uuid>,
@@ -163,12 +244,25 @@ async fn spawn_resolved_session(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let (node, raw_path, mut commands, mut forwards) = match raw_root {
+    let (explicit_empty_fwd_ssh, req_fwd_ssh) = match req.forward_ssh_host.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                (true, None)
+            } else {
+                (false, Some(trimmed.to_string()))
+            }
+        }
+        None => (false, None),
+    };
+
+    let (node, raw_path, mut commands, mut forwards, mut forward_ssh_host) = match raw_root {
         Some(path) => (
             req.node.clone().unwrap_or(NodeRef::Local),
             path,
             std::mem::take(&mut req.commands),
             std::mem::take(&mut req.forwards),
+            req_fwd_ssh,
         ),
         None => {
             let loc = project.locations.first().ok_or_else(|| {
@@ -191,6 +285,11 @@ async fn spawn_resolved_session(
                 } else {
                     std::mem::take(&mut req.forwards)
                 },
+                if explicit_empty_fwd_ssh {
+                    None
+                } else {
+                    req_fwd_ssh.or_else(|| loc.forward_ssh_host.clone())
+                },
             )
         }
     };
@@ -205,6 +304,9 @@ async fn spawn_resolved_session(
         }
         if forwards.is_empty() {
             forwards = loc.forwards.clone();
+        }
+        if !explicit_empty_fwd_ssh && forward_ssh_host.is_none() {
+            forward_ssh_host = loc.forward_ssh_host.clone();
         }
     }
 
@@ -221,23 +323,25 @@ async fn spawn_resolved_session(
             {
                 commands = cfg.commands.into_iter().map(Into::into).collect();
             }
+            let title_locked = if let Some(id) = forced_id {
+                state.is_session_title_locked(&id.to_string()).await
+            } else {
+                false
+            };
             let target = SpawnSessionTarget {
                 forced_session_id: forced_id,
                 node: NodeRef::Local,
                 root_path: canonical_str.clone(),
-                title_locked: forced_id
-                    .map(|id| state.is_session_title_locked(&id.to_string()))
-                    .unwrap_or(false),
+                forward_ssh_host: None,
+                title_locked,
                 repos,
                 commands: commands.clone(),
                 forwards: forwards.clone(),
             };
             req.node = Some(NodeRef::Local);
             req.root_path = Some(canonical_str);
-            state
-                .pty
-                .spawn_session(target, req)
-                .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "pty_spawn_error", msg))?
+            req.forward_ssh_host = None;
+            state.local_core.spawn_session(target, req)?
         }
         NodeRef::Ssh { ssh_host } => {
             let host = ssh_host.trim().to_string();
@@ -248,24 +352,35 @@ async fn spawn_resolved_session(
                     "SSH host cannot be empty",
                 ));
             }
-            let ssh_node = NodeRef::Ssh { ssh_host: host };
-            let target = SpawnSessionTarget {
-                forced_session_id: forced_id,
-                node: ssh_node.clone(),
-                root_path: raw_path.clone(),
-                title_locked: forced_id
-                    .map(|id| state.is_session_title_locked(&id.to_string()))
-                    .unwrap_or(false),
-                repos: Vec::new(),
-                commands: commands.clone(),
-                forwards: forwards.clone(),
-            };
-            req.node = Some(ssh_node);
-            req.root_path = Some(raw_path);
-            state
-                .pty
-                .spawn_session(target, req)
-                .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "pty_spawn_error", msg))?
+            let (ep, client) = state
+                .ssh_bootstrap
+                .ensure_node(&host)
+                .await
+                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "ssh_bootstrap_error", msg))?;
+
+            let global_id = forced_id.unwrap_or_else(Uuid::new_v4);
+            let mut summary = client
+                .spawn_session(NodeCreateSessionRequest {
+                    session_id: Some(global_id.to_string()),
+                    project_id: project.id.clone(),
+                    root_path: raw_path.clone(),
+                    preset_id: req.preset_id,
+                    command: req.command,
+                    args: req.args,
+                    cwd_rel: req.cwd_rel,
+                    title: req.title,
+                    cols: req.cols,
+                    rows: req.rows,
+                })
+                .await
+                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_spawn_error", msg))?;
+            summary.commands = commands.clone();
+            summary.forwards = forwards.clone();
+            summary.node = NodeRef::Ssh { ssh_host: host };
+            summary.forward_ssh_host = None;
+            summary.capabilities = SessionCapabilities::for_target(&summary.node, None);
+            state.nodes.register_session(global_id, &ep);
+            summary
         }
         NodeRef::RemoteDaemon { endpoint } => {
             let norm = normalize_endpoint(endpoint);
@@ -295,8 +410,12 @@ async fn spawn_resolved_session(
                 .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_spawn_error", msg))?;
             summary.commands = commands.clone();
             summary.forwards = forwards.clone();
-            summary.node = NodeRef::RemoteDaemon { endpoint: norm.clone() };
-            summary.capabilities = SessionCapabilities::for_node(&summary.node);
+            summary.node = NodeRef::RemoteDaemon {
+                endpoint: norm.clone(),
+            };
+            summary.forward_ssh_host = forward_ssh_host.clone();
+            summary.capabilities =
+                SessionCapabilities::for_target(&summary.node, summary.forward_ssh_host.as_deref());
             state.nodes.register_session(global_id, &norm);
             summary
         }
@@ -308,25 +427,43 @@ async fn spawn_resolved_session(
         .filter(|s| !s.is_empty())
         .unwrap_or("location")
         .to_string();
-    let location_changed = state.record_project_location(
-        &project.id,
-        &loc_label,
-        &summary.node,
-        &summary.root_path,
-        &summary.commands,
-        &summary.forwards,
-    );
-    state
-        .upsert_session(&summary)
-        .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
-    // The PTY may already have exited before the initial database insert.
+    let location_changed = state
+        .record_project_location(
+            &project.id,
+            &loc_label,
+            &summary.node,
+            &summary.root_path,
+            summary.forward_ssh_host.as_deref(),
+            &summary.commands,
+            &summary.forwards,
+        )
+        .await;
+    if let Err(msg) = state.upsert_session(&summary).await {
+        // Compensating cleanup: never leave an orphaned live PTY or route if SQLite insert fails.
+        if let Ok(uuid) = Uuid::parse_str(&summary.id) {
+            match &summary.node {
+                NodeRef::Local => {
+                    let _ = state.local_core.kill_session_uuid(uuid);
+                }
+                NodeRef::RemoteDaemon { .. } | NodeRef::Ssh { .. } => {
+                    if let Ok(client) = state.resolve_remote_client(&summary.node).await {
+                        let _ = client.kill_session(uuid).await;
+                    }
+                    state.nodes.unregister_session(uuid);
+                }
+            }
+        }
+        return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg));
+    }
+
     if let Ok(id) = Uuid::parse_str(&summary.id)
-        && let Some(live) = state.pty.session_summary(id)
+        && let Some(live) = state.local_core.session_summary(id)
         && live.facts.process != ProcessState::Running
         && summary.facts.generation == live.facts.generation
     {
         state.persist_terminal_facts(&summary.id, &live.facts);
     }
+
     if location_changed {
         let _ = state.events_tx.send(WsServerEvent::ProjectsChanged);
     }
@@ -360,17 +497,31 @@ async fn kill_live_session(
     state: &AppState,
     uuid: Uuid,
 ) -> Result<(bool, Option<SessionSummary>), ApiErr> {
-    match state.pty.kill_session(uuid) {
+    match state.local_core.kill_session_uuid(uuid) {
         Ok(Some(summary)) => return Ok((true, Some(summary))),
         Ok(None) => {}
         Err(msg) => return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, "pty_error", msg)),
     }
-    // A restarted Hub may know the owner from storage before its first successful list.
-    let remote = state.nodes.client_for_session(uuid).or_else(|| {
-        let endpoint = state.remote_owner_for_kill(&uuid.to_string())?;
-        Some(state.nodes.client_for(&endpoint))
-    });
-    if let Some(client) = remote {
+
+    let remote_client = if let Some(c) = state.nodes.client_for_session(uuid) {
+        Some(c)
+    } else if let Some(owner) = state.remote_owner_for_kill(&uuid.to_string()).await {
+        match owner {
+            RemoteKillTarget::RemoteDaemon(ep) => Some(state.nodes.client_for(&ep)),
+            RemoteKillTarget::SshHost(host) => {
+                let (_ep, client) = state
+                    .ssh_bootstrap
+                    .ensure_node(&host)
+                    .await
+                    .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_pty_error", msg))?;
+                Some(client)
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(client) = remote_client {
         let killed = client
             .kill_session(uuid)
             .await
@@ -381,7 +532,7 @@ async fn kill_live_session(
     Ok((false, None))
 }
 
-fn record_stopped(
+async fn record_stopped(
     state: &AppState,
     summary: &mut SessionSummary,
     final_snapshot: Option<SessionSummary>,
@@ -398,6 +549,7 @@ fn record_stopped(
     }
     state
         .upsert_session(summary)
+        .await
         .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
     let _ = state.events_tx.send(WsServerEvent::SessionStateChanged {
         session_id: summary.id.clone(),
@@ -414,7 +566,7 @@ pub(super) async fn stop_session(
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     let mut summary = resolve_session_summary(&state, &id).await?;
     let (_, final_snapshot) = kill_live_session(&state, uuid).await?;
-    record_stopped(&state, &mut summary, final_snapshot)?;
+    record_stopped(&state, &mut summary, final_snapshot).await?;
     let _ = state.events_tx.send(WsServerEvent::SessionsChanged {
         project_id: summary.project_id.clone(),
     });
@@ -442,12 +594,10 @@ pub(super) async fn restart_session(
         })?;
 
     let (_, stopped) = kill_live_session(&state, uuid).await?;
-    record_stopped(&state, &mut prev, stopped)?;
+    record_stopped(&state, &mut prev, stopped).await?;
 
     let resume = body.map(|b| b.0.resume).unwrap_or(false);
-    let cwd_rel = if matches!(prev.node, NodeRef::Local | NodeRef::RemoteDaemon { .. })
-        && prev.cwd != prev.root_path
-    {
+    let cwd_rel = if prev.cwd != prev.root_path {
         Path::new(&prev.cwd)
             .strip_prefix(Path::new(&prev.root_path))
             .ok()
@@ -464,13 +614,7 @@ pub(super) async fn restart_session(
         .as_deref()
         .and_then(|pid| presets.iter().find(|p| p.id == pid));
 
-    let (command, args) = if matches!(prev.node, NodeRef::Ssh { .. }) {
-        if prev.preset_id.as_deref() == Some("shell") {
-            (None, None)
-        } else {
-            (Some(prev.command.clone()), Some(prev.args.clone()))
-        }
-    } else if resume
+    let (command, args) = if resume
         && let Some(preset) = matched_preset
         && let Some(resume_args) = &preset.resume_args
     {
@@ -484,6 +628,7 @@ pub(super) async fn restart_session(
     let req = CreateSessionRequest {
         project_id: prev.project_id.clone(),
         node: Some(prev.node.clone()),
+        forward_ssh_host: Some(prev.forward_ssh_host.clone().unwrap_or_default()),
         root_path: Some(prev.root_path.clone()),
         preset_id: prev.preset_id.clone(),
         command,
@@ -527,9 +672,12 @@ pub(super) async fn update_session(
         let title = title.to_string();
         let _ = state
             .update_session_title(&id, &title, true)
+            .await
             .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
         if let Ok(uuid) = Uuid::parse_str(&id) {
-            let _ = state.pty.rename_session(uuid, title.clone(), true);
+            let _ = state
+                .local_core
+                .rename_session(uuid, title.clone(), true);
         }
         summary.title = title;
     }
@@ -537,12 +685,19 @@ pub(super) async fn update_session(
     if let Some(archived) = req.archived {
         if archived && let Ok(uuid) = Uuid::parse_str(&id) {
             let (_, final_snapshot) = kill_live_session(&state, uuid).await?;
-            record_stopped(&state, &mut summary, final_snapshot)?;
-        } else if state.get_stored_session(&id).ok().flatten().is_none() {
-            let _ = state.upsert_session(&summary);
+            record_stopped(&state, &mut summary, final_snapshot).await?;
+        } else if state
+            .get_stored_session(&id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            let _ = state.upsert_session(&summary).await;
         }
         let _ = state
             .set_session_archived(&id, archived)
+            .await
             .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
         summary.archived = archived;
     }
@@ -559,9 +714,9 @@ pub(super) async fn delete_session(
 ) -> Result<StatusCode, ApiErr> {
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
-    let stored = state.get_stored_session(&id).ok().flatten();
+    let stored = state.get_stored_session(&id).await.ok().flatten();
     let (killed, _) = kill_live_session(&state, uuid).await?;
-    let deleted = state.delete_stored_session(&id).unwrap_or(false);
+    let deleted = state.delete_stored_session(&id).await.unwrap_or(false);
     if killed || deleted {
         if let Some(s) = stored {
             let _ = state.events_tx.send(WsServerEvent::SessionsChanged {
@@ -584,36 +739,44 @@ pub(super) async fn paste_session(
 ) -> Result<StatusCode, ApiErr> {
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
-    if state.pty.bracketed_paste(uuid, &req.text, req.submit).is_ok() {
+    if state
+        .local_core
+        .bracketed_paste_uuid(uuid, &req.text, req.submit)
+        .is_ok()
+    {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if let Some(client) = state.nodes.client_for_session(uuid) {
-        client
-            .paste_session(uuid, &req)
+    let client = if let Some(c) = state.nodes.client_for_session(uuid) {
+        c
+    } else if let Ok(target) = resolve_session_target(&state, &id).await
+        && !matches!(target.node, NodeRef::Local)
+    {
+        state
+            .resolve_remote_client(&target.node)
             .await
-            .map(|_| StatusCode::NO_CONTENT)
-            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_paste_error", msg))
+            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_paste_error", msg))?
     } else {
-        Err(api_err(
+        return Err(api_err(
             StatusCode::BAD_REQUEST,
             "pty_write_error",
             format!("session '{id}' is not active"),
-        ))
-    }
+        ));
+    };
+
+    client
+        .paste_session(uuid, &req)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_paste_error", msg))
 }
 
 pub(super) async fn agent_hook(
     State(state): State<AppState>,
     Json(req): Json<AgentHookRequest>,
 ) -> Result<StatusCode, ApiErr> {
-    let uuid = Uuid::parse_str(req.session_id.trim()).map_err(|_| {
-        api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_id",
-            "Invalid session UUID",
-        )
-    })?;
-    if state.pty.apply_hook_state(uuid, &req).is_ok() {
+    let uuid = Uuid::parse_str(req.session_id.trim())
+        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    if state.local_core.apply_hook_uuid(uuid, &req).is_ok() {
         return Ok(StatusCode::NO_CONTENT);
     }
     if let Some(client) = state.nodes.client_for_session(uuid) {

@@ -87,6 +87,17 @@ fn export_all_types(staging_dir: &Path) -> Result<(), Box<dyn std::error::Error>
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             if name.ends_with(".ts") && name != "index.ts" {
+                if let Ok(raw) = fs::read_to_string(entry.path()) {
+                    let trimmed: String = raw
+                        .lines()
+                        .map(|line| line.trim_end_matches([' ', '\t']))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        + "\n";
+                    if trimmed != raw {
+                        let _ = fs::write(entry.path(), trimmed);
+                    }
+                }
                 Some(name.trim_end_matches(".ts").to_string())
             } else {
                 None

@@ -1,9 +1,9 @@
-use std::future::Future;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use harbor_protocol::{FsEntry, FsListResponse, FsReadResponse, FsWriteResponse};
 use tokio::io::AsyncReadExt;
 
+use crate::path::{list_safe_dir, open_safe_file, write_safe_file};
 use crate::{CoreError, CoreResult};
 
 /// Maximum bytes returned in a single preview read (512 KiB).
@@ -180,13 +180,7 @@ pub fn decode_preview_bytes(rel_path: String, total_size: u64, bytes: &[u8]) -> 
     }
 }
 
-/// Unified filesystem interface implemented by both Local FS and SFTP Remote FS.
-pub trait WorkspaceFs: Send + Sync {
-    fn list_dir(&self, rel_path: &str) -> impl Future<Output = CoreResult<FsListResponse>> + Send;
-    fn read_file(&self, rel_path: &str) -> impl Future<Output = CoreResult<FsReadResponse>> + Send;
-}
-
-/// Local filesystem driver anchored strictly to `root_path`.
+/// Local filesystem driver anchored strictly to `root_path` (shared across Local Hub & Remote NodeCore).
 #[derive(Debug, Clone)]
 pub struct LocalWorkspaceFs {
     root_path: PathBuf,
@@ -197,85 +191,35 @@ impl LocalWorkspaceFs {
         Self { root_path }
     }
 
-    fn resolve_safe_path(&self, rel_path: &str) -> CoreResult<(String, PathBuf)> {
-        let trimmed = rel_path.trim().trim_start_matches('/');
-        let mut normalized = PathBuf::new();
-
-        for component in Path::new(trimmed).components() {
-            match component {
-                Component::CurDir => {}
-                Component::Normal(part) => normalized.push(part),
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(CoreError::PathEscape(rel_path.to_string()));
-                }
-            }
-        }
-
-        let target = if normalized.as_os_str().is_empty() {
-            self.root_path.clone()
-        } else {
-            self.root_path.join(&normalized)
-        };
-
-        let rel_str = normalized.to_string_lossy().into_owned();
-        Ok((rel_str, target))
-    }
-
     /// Markup can request these assets without a separate user gesture. Opening beneath a
     /// directory handle prevents symlink changes from redirecting the read outside the root.
     pub async fn open_gallery_asset(
         &self,
         rel_path: &str,
     ) -> CoreResult<(tokio::fs::File, u64, &'static str)> {
-        let (rel, _) = self.resolve_safe_path(rel_path)?;
-        let mime = if rel.to_ascii_lowercase().ends_with(".css") {
-            "text/plain"
-        } else {
-            guess_mime_type(&rel)
-        };
-        if mime != "text/plain" && (!mime.starts_with("image/") || mime == "image/svg+xml") {
-            return Err(CoreError::InvalidPath("Unsupported gallery asset".into()));
-        }
         let root = self.root_path.clone();
+        let rel_owned = rel_path.to_string();
         tokio::task::spawn_blocking(move || {
-            use cap_primitives::fs::{OpenOptions, open, open_ambient_dir};
-            let dir = open_ambient_dir(&root, cap_primitives::ambient_authority())?;
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            options._cap_fs_ext_nonblock(true);
-            let file = open(&dir, Path::new(&rel), &options)?;
-            let meta = file.metadata()?;
+            let (file, len, rel) = open_safe_file(&root, &rel_owned)?;
+            let mime = if rel.to_ascii_lowercase().ends_with(".css") {
+                "text/plain"
+            } else {
+                guess_mime_type(&rel)
+            };
+            if mime != "text/plain" && (!mime.starts_with("image/") || mime == "image/svg+xml") {
+                return Err(CoreError::InvalidPath("Unsupported gallery asset".into()));
+            }
             let limit = if mime == "text/plain" {
                 MAX_PREVIEW_BYTES
             } else {
                 MAX_RAW_FILE_BYTES
             };
-            if !meta.is_file() || meta.len() > limit as u64 {
+            if len > limit as u64 {
                 return Err(CoreError::InvalidPath(
                     "Unsupported gallery asset size or type".into(),
                 ));
             }
-            Ok((tokio::fs::File::from_std(file), meta.len(), mime))
-        })
-        .await
-        .map_err(std::io::Error::other)?
-    }
-
-    async fn open_regular_file(&self, rel_path: &str) -> CoreResult<(tokio::fs::File, u64, String)> {
-        let (rel, target) = self.resolve_safe_path(rel_path)?;
-        tokio::task::spawn_blocking(move || {
-            use cap_primitives::fs::{OpenOptions, open_ambient};
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            options._cap_fs_ext_nonblock(true);
-            let file = open_ambient(&target, &options, cap_primitives::ambient_authority())?;
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(CoreError::InvalidPath(format!("'{rel}' is not a regular file")));
-            }
-            Ok((tokio::fs::File::from_std(file), meta.len(), rel))
+            Ok((tokio::fs::File::from_std(file), len, mime))
         })
         .await
         .map_err(std::io::Error::other)?
@@ -286,98 +230,45 @@ impl LocalWorkspaceFs {
         &self,
         rel_path: &str,
     ) -> CoreResult<(tokio::fs::File, u64, &'static str)> {
-        let (file, len, clean_rel) = self.open_regular_file(rel_path).await?;
+        let root = self.root_path.clone();
+        let rel_owned = rel_path.to_string();
+        let (file, len, clean_rel) =
+            tokio::task::spawn_blocking(move || open_safe_file(&root, &rel_owned))
+                .await
+                .map_err(std::io::Error::other)??;
         if len > MAX_STREAM_FILE_BYTES {
             return Err(CoreError::InvalidPath(format!(
                 "'{clean_rel}' exceeds raw stream limit ({MAX_STREAM_FILE_BYTES} bytes)"
             )));
         }
-        Ok((file, len, guess_mime_type(&clean_rel)))
+        Ok((tokio::fs::File::from_std(file), len, guess_mime_type(&clean_rel)))
     }
 
-    /// Reads raw bytes (up to `MAX_RAW_FILE_BYTES`) and inferred MIME type from inside `root_path`.
-    pub async fn read_file_raw(&self, rel_path: &str) -> CoreResult<(Vec<u8>, &'static str)> {
-        let (file, len, clean_rel) = self.open_regular_file(rel_path).await?;
-        if len > MAX_RAW_FILE_BYTES as u64 {
-            return Err(CoreError::InvalidPath(format!(
-                "'{clean_rel}' exceeds raw file limit ({MAX_RAW_FILE_BYTES} bytes)"
-            )));
-        }
-        let mut bytes = Vec::with_capacity(len as usize);
-        file.take(MAX_RAW_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() > MAX_RAW_FILE_BYTES {
-            return Err(CoreError::InvalidPath(format!(
-                "'{clean_rel}' exceeds raw file limit ({MAX_RAW_FILE_BYTES} bytes)"
-            )));
-        }
-        Ok((bytes, guess_mime_type(&clean_rel)))
-    }
+    pub async fn list_dir(&self, rel_path: &str) -> CoreResult<FsListResponse> {
+        let root = self.root_path.clone();
+        let rel_owned = rel_path.to_string();
+        let (resolved_root, clean_rel, raw_entries) =
+            tokio::task::spawn_blocking(move || list_safe_dir(&root, &rel_owned))
+                .await
+                .map_err(std::io::Error::other)??;
 
-    /// Writes UTF-8 text content back to an existing or new relative file inside `root_path`
-    /// (blocks `.git` internals, path escapes, directories, and payloads > `MAX_WRITE_FILE_BYTES`).
-    pub async fn write_file(&self, rel_path: &str, content: &str) -> CoreResult<FsWriteResponse> {
-        let (clean_rel, target) = self.resolve_safe_path(rel_path)?;
-        if clean_rel.is_empty()
-            || clean_rel == ".git"
-            || clean_rel.starts_with(".git/")
-            || clean_rel.contains("/.git/")
-            || clean_rel.ends_with("/.git")
-        {
-            return Err(CoreError::PathEscape(rel_path.to_string()));
-        }
-        if content.len() > MAX_WRITE_FILE_BYTES {
-            return Err(CoreError::InvalidPath(format!(
-                "'{clean_rel}' write exceeds {MAX_WRITE_FILE_BYTES} bytes"
-            )));
-        }
-        if let Ok(meta) = tokio::fs::metadata(&target).await
-            && meta.is_dir()
-        {
-            return Err(CoreError::InvalidPath(format!(
-                "'{clean_rel}' is a directory"
-            )));
-        }
-        if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(&target, content.as_bytes()).await?;
-        Ok(FsWriteResponse {
-            rel_path: clean_rel,
-            size: content.len() as u64,
-        })
-    }
-}
-
-impl WorkspaceFs for LocalWorkspaceFs {
-    async fn list_dir(&self, rel_path: &str) -> CoreResult<FsListResponse> {
-        let (clean_rel, target) = self.resolve_safe_path(rel_path)?;
-        let mut read_dir = tokio::fs::read_dir(&target).await?;
-        let mut entries = Vec::new();
-
-        while let Some(entry) = read_dir.next_entry().await? {
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            // Skip `.git` internal directory clutter in normal file tree (keep `.harbor.toml` etc.)
-            if file_name == ".git" {
-                continue;
-            }
-            let sym_meta = tokio::fs::symlink_metadata(entry.path()).await?;
-            let is_symlink = sym_meta.file_type().is_symlink();
-            let meta = tokio::fs::metadata(entry.path()).await.unwrap_or(sym_meta);
-
-            let entry_rel = if clean_rel.is_empty() {
-                file_name.clone()
-            } else {
-                format!("{clean_rel}/{file_name}")
-            };
-
-            entries.push(FsEntry {
-                name: file_name,
-                rel_path: entry_rel,
-                is_dir: meta.is_dir(),
-                size: if meta.is_dir() { 0 } else { meta.len() },
-                is_symlink,
-            });
-        }
+        let mut entries: Vec<FsEntry> = raw_entries
+            .into_iter()
+            .map(|e| {
+                let entry_rel = if clean_rel.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{clean_rel}/{}", e.name)
+                };
+                FsEntry {
+                    name: e.name,
+                    rel_path: entry_rel,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    is_symlink: e.is_symlink,
+                }
+            })
+            .collect();
 
         // Directories first, then alphabetical case-insensitive
         entries.sort_by(|a, b| {
@@ -387,29 +278,48 @@ impl WorkspaceFs for LocalWorkspaceFs {
         });
 
         Ok(FsListResponse {
-            resolved_root: None,
+            resolved_root: Some(resolved_root),
             rel_path: clean_rel,
             entries,
         })
     }
 
-    async fn read_file(&self, rel_path: &str) -> CoreResult<FsReadResponse> {
-        let (clean_rel, target) = self.resolve_safe_path(rel_path)?;
-        let meta = tokio::fs::metadata(&target).await?;
-        if meta.is_dir() {
-            return Err(CoreError::InvalidPath(format!(
-                "'{clean_rel}' is a directory"
-            )));
-        }
+    pub async fn read_file(&self, rel_path: &str) -> CoreResult<FsReadResponse> {
+        let root = self.root_path.clone();
+        let rel_owned = rel_path.to_string();
+        let (std_file, total_size, clean_rel) =
+            tokio::task::spawn_blocking(move || open_safe_file(&root, &rel_owned))
+                .await
+                .map_err(std::io::Error::other)??;
 
-        let total_size = meta.len();
-        let file = tokio::fs::File::open(&target).await?;
+        let file = tokio::fs::File::from_std(std_file);
         let mut bytes = Vec::new();
         file.take((MAX_PREVIEW_BYTES + 1) as u64)
             .read_to_end(&mut bytes)
             .await?;
 
         Ok(decode_preview_bytes(clean_rel, total_size, &bytes))
+    }
+
+    /// Writes UTF-8 text content back to an existing or new relative file inside `root_path`
+    /// (blocks `.git` internals, path/symlink escapes, directories, and payloads > `MAX_WRITE_FILE_BYTES`).
+    pub async fn write_file(&self, rel_path: &str, content: &str) -> CoreResult<FsWriteResponse> {
+        if content.len() > MAX_WRITE_FILE_BYTES {
+            return Err(CoreError::InvalidPath(format!(
+                "'{rel_path}' write exceeds {MAX_WRITE_FILE_BYTES} bytes"
+            )));
+        }
+        let root = self.root_path.clone();
+        let rel_owned = rel_path.to_string();
+        let bytes = content.as_bytes().to_vec();
+        let size = bytes.len() as u64;
+        let clean_rel = tokio::task::spawn_blocking(move || write_safe_file(&root, &rel_owned, &bytes))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(FsWriteResponse {
+            rel_path: clean_rel,
+            size,
+        })
     }
 }
 
@@ -432,6 +342,7 @@ mod tests {
         let fs_driver = LocalWorkspaceFs::new(dir.path().to_path_buf());
         let root_list = fs_driver.list_dir("").await.unwrap();
         assert_eq!(root_list.entries.len(), 2);
+        assert!(root_list.resolved_root.is_some());
         assert!(root_list.entries[0].is_dir);
         assert_eq!(root_list.entries[0].name, "src");
 
@@ -450,6 +361,31 @@ mod tests {
 
         // Path traversal must be rejected
         assert!(fs_driver.read_file("../etc/passwd").await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocks_symlink_escapes_across_read_write_list_and_raw() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+
+        let fs_driver = LocalWorkspaceFs::new(root.clone());
+        assert!(fs_driver.read_file("leak.txt").await.is_err());
+        assert!(fs_driver.open_raw_file("leak.txt").await.is_err());
+        assert!(fs_driver.write_file("leak.txt", "overwrite").await.is_err());
+        assert!(fs_driver.write_file("escape_dir/new.txt", "evil").await.is_err());
+        assert!(fs_driver.list_dir("escape_dir").await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "top-secret"
+        );
     }
 
     #[tokio::test]
@@ -491,7 +427,6 @@ mod tests {
     async fn raw_files_reject_character_devices() {
         let fs = LocalWorkspaceFs::new(PathBuf::from("/dev"));
         assert!(matches!(fs.open_raw_file("null").await, Err(CoreError::InvalidPath(_))));
-        assert!(matches!(fs.read_file_raw("null").await, Err(CoreError::InvalidPath(_))));
     }
 
     #[cfg(unix)]
@@ -512,7 +447,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_raw_images_safely_with_mime_type() {
+    async fn reads_raw_files_safely_with_mime_type() {
         let dir = tempdir().unwrap();
         let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         tokio::fs::write(dir.path().join("plot.PNG"), png_bytes)
@@ -520,19 +455,15 @@ mod tests {
             .unwrap();
 
         let fs_driver = LocalWorkspaceFs::new(dir.path().to_path_buf());
-        let (bytes, mime) = fs_driver.read_file_raw("plot.PNG").await.unwrap();
+        let (mut file, len, mime) = fs_driver.open_raw_file("plot.PNG").await.unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(len as usize, png_bytes.len());
         assert_eq!(bytes, png_bytes);
         assert_eq!(mime, "image/png");
 
         // Reject path escape
-        assert!(fs_driver.read_file_raw("../secret.png").await.is_err());
-
-        // Reject oversize files cleanly
-        let big = tokio::fs::File::create(dir.path().join("huge.png"))
-            .await
-            .unwrap();
-        big.set_len((MAX_RAW_FILE_BYTES + 1) as u64).await.unwrap();
-        assert!(fs_driver.read_file_raw("huge.png").await.is_err());
+        assert!(fs_driver.open_raw_file("../secret.png").await.is_err());
 
         let saved = save_pasted_image("sess-123", "image/png", png_bytes)
             .await

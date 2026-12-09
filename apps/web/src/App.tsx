@@ -1102,8 +1102,9 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
       await spawnAndActivateSession({
         project_id: activeProject.id,
         node: loc.node,
+        forward_ssh_host: loc.node.kind === "remote_daemon" ? (loc.forward_ssh_host ?? "") : "",
         root_path: loc.root_path,
-        preset_id: loc.node.kind === "ssh" ? "shell" : preset.id,
+        preset_id: preset.id,
         command: null,
         args: null,
         cwd_rel: cwdRel && cwdRel !== "." ? cwdRel : null,
@@ -1128,6 +1129,8 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
         {
           project_id: base.project_id,
           node: base.node,
+          forward_ssh_host:
+            base.node.kind === "remote_daemon" ? (base.forward_ssh_host ?? "") : "",
           root_path: base.root_path,
           preset_id: "shell",
           command: null,
@@ -1153,13 +1156,12 @@ function HubWorkbench({ activeDaemonProfile, onSelectProfile, notification, clea
 
   const handleRunCommand = async (base: SessionSummary, cmd: CommandSpec) => {
     try {
-      const shellCmd =
-        base.node.kind === "ssh"
-          ? { command: cmd.cmd, args: [] as string[] }
-          : processShellWrapper(cmd.cmd);
+      const shellCmd = processShellWrapper(cmd.cmd);
       await spawnAndActivateSession({
         project_id: base.project_id,
         node: base.node,
+        forward_ssh_host:
+          base.node.kind === "remote_daemon" ? (base.forward_ssh_host ?? "") : "",
         root_path: base.root_path,
         preset_id: null,
         command: shellCmd.command,

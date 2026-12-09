@@ -5,7 +5,7 @@ pub fn builtin_presets() -> Vec<AgentPreset> {
     // Pass settings for this invocation only. A quiet PTY or terminal bell is not
     // a turn boundary; only Claude's top-level Stop hook knows the turn finished.
     // Never forward hook stdin (it can contain the last assistant message).
-    let command = |state: &str| r#"curl -q --noproxy '*' --fail --silent --show-error --max-time 2 --output /dev/null -H 'Content-Type: application/json' --data "{\"session_id\":\"$HARBOR_SESSION_ID\",\"generation\":\"$HARBOR_GENERATION\",\"state\":\"STATE\"}" "$HARBOR_HOOK_URL""#.replace("STATE", state);
+    let command = |state: &str| r#"curl -q --noproxy '*' --fail --silent --show-error --max-time 2 --output /dev/null -H 'Content-Type: application/json' ${HARBOR_AUTH_TOKEN:+-H "Authorization: Bearer $HARBOR_AUTH_TOKEN"} --data "{\"session_id\":\"$HARBOR_SESSION_ID\",\"generation\":\"$HARBOR_GENERATION\",\"state\":\"STATE\"}" "$HARBOR_HOOK_URL""#.replace("STATE", state);
     let settings = serde_json::json!({
         "hooks": {
             "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": command("working") }] }],

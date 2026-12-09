@@ -3,23 +3,23 @@
 /**
  * Discovered Git repository inside a Project root directory.
  */
-export type GitRepoRef = { 
+export type GitRepoRef = {
 /**
  * Path relative to the Project root (`"."` when the root itself is a repo).
  */
-rel_path: string, 
+rel_path: string,
 /**
  * Display name (directory basename or project name).
  */
-name: string, 
+name: string,
 /**
  * Current branch name or detached short SHA.
  */
-branch: string | null, 
+branch: string | null,
 /**
  * True when `.git` is a gitdir pointer file created by `git worktree add`.
  */
-is_worktree: boolean, 
+is_worktree: boolean,
 /**
  * Resolved backing bare/common git dir when `is_worktree` is true.
  */

@@ -3,7 +3,7 @@ FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openssh-server python3 ca-certificates \
+    && apt-get install -y --no-install-recommends openssh-server python3 ca-certificates git \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/run/sshd /etc/ssh/sshd_config.d
 

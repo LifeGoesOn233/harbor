@@ -75,6 +75,9 @@ pub struct SessionLocation {
     pub label: String,
     pub node: NodeRef,
     pub root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub forward_ssh_host: Option<String>,
     pub commands: Vec<CommandSpec>,
     pub forwards: Vec<PortForwardSpec>,
 }
@@ -104,6 +107,9 @@ pub struct RegisterProjectRequest {
     pub root_path: Option<String>,
     #[serde(default)]
     pub node: Option<NodeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub forward_ssh_host: Option<String>,
 }
 
 /// Request payload for `PATCH /api/projects/{id}`.
@@ -160,27 +166,26 @@ pub struct SessionCapabilities {
 
 impl SessionCapabilities {
     pub fn for_node(node: &NodeRef) -> Self {
-        match node {
-            NodeRef::Local | NodeRef::RemoteDaemon { .. } => Self {
-                fs_list: true,
-                fs_read: true,
-                fs_write: true,
-                fs_raw: true,
-                fs_search: true,
-                paste_image: true,
-                git: true,
-                forwards: false,
-            },
-            NodeRef::Ssh { .. } => Self {
-                fs_list: true,
-                fs_read: true,
-                fs_write: false,
-                fs_raw: false,
-                fs_search: false,
-                paste_image: false,
-                git: false,
-                forwards: true,
-            },
+        Self::for_target(node, None)
+    }
+
+    pub fn for_target(node: &NodeRef, forward_ssh_host: Option<&str>) -> Self {
+        let forwards = match node {
+            NodeRef::Local => false,
+            NodeRef::Ssh { .. } => true,
+            NodeRef::RemoteDaemon { .. } => {
+                forward_ssh_host.is_some_and(|h| !h.trim().is_empty())
+            }
+        };
+        Self {
+            fs_list: true,
+            fs_read: true,
+            fs_write: true,
+            fs_raw: true,
+            fs_search: true,
+            paste_image: true,
+            git: true,
+            forwards,
         }
     }
 }
@@ -295,6 +300,9 @@ pub struct SessionSummary {
     pub title: String,
     pub workload: SessionWorkload,
     pub node: NodeRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub forward_ssh_host: Option<String>,
     pub root_path: String,
     pub preset_id: Option<String>,
     pub command: String,
@@ -315,6 +323,9 @@ pub struct CreateSessionRequest {
     pub project_id: String,
     #[serde(default)]
     pub node: Option<NodeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub forward_ssh_host: Option<String>,
     #[serde(default)]
     pub root_path: Option<String>,
     pub preset_id: Option<String>,
@@ -819,6 +830,14 @@ pub enum WsServerEvent {
     },
     NodesChanged,
     ResyncRequired,
+    PtySync {
+        session_id: String,
+        #[ts(type = "number")]
+        start_offset: u64,
+        #[ts(type = "number")]
+        end_offset: u64,
+        reset: bool,
+    },
     SessionNotification {
         session_id: String,
         project_id: String,
@@ -839,6 +858,9 @@ pub enum WsClientEvent {
     },
     SubscribeSession {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        from_offset: Option<u64>,
     },
     UnsubscribeSession {
         session_id: String,
@@ -855,16 +877,23 @@ mod protocol_v4_tests {
         assert!(local.git && local.fs_write && local.fs_raw && local.fs_search && local.paste_image);
         assert!(!local.forwards);
 
-        let remote = SessionCapabilities::for_node(&NodeRef::RemoteDaemon {
+        let remote_bare = SessionCapabilities::for_node(&NodeRef::RemoteDaemon {
             endpoint: "http://127.0.0.1:4748".into(),
         });
-        assert_eq!(remote, local);
+        assert_eq!(remote_bare, local);
+
+        let remote_with_ssh = SessionCapabilities::for_target(
+            &NodeRef::RemoteDaemon {
+                endpoint: "http://127.0.0.1:4748".into(),
+            },
+            Some("bastion"),
+        );
+        assert!(remote_with_ssh.git && remote_with_ssh.fs_write && remote_with_ssh.forwards);
 
         let ssh = SessionCapabilities::for_node(&NodeRef::Ssh {
             ssh_host: "gpu-box".into(),
         });
-        assert!(ssh.fs_list && ssh.fs_read && ssh.forwards);
-        assert!(!ssh.git && !ssh.fs_write && !ssh.fs_raw && !ssh.fs_search && !ssh.paste_image);
+        assert!(ssh.git && ssh.fs_write && ssh.fs_raw && ssh.fs_search && ssh.paste_image && ssh.forwards);
     }
 
     #[test]

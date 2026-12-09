@@ -3,7 +3,7 @@
 /**
  * Request payload for `POST /api/sessions/{id}/git/stage` and `/git/unstage`.
  */
-export type GitStageRequest = { repo_rel_path: string, 
+export type GitStageRequest = { repo_rel_path: string,
 /**
  * When empty, targets all modified/untracked/staged files in the repository.
  */
