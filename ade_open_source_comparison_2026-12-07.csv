@@ -1,0 +1,209 @@
+﻿Project,Type,Stars,License,Debut,Platform / form,Agents,Last update,Commits,Status
+Warp,Terminal ADE,66231,AGPL-3.0,2021-07,"Terminal (Mac, Win, Linux)",Built-in + external CLIs,2026-12-06,2773,Reference
+Orca,Desktop / web,162772,MIT,2026-03,Desktop + mobile,Multiple CLI agents,2026-12-07,29159,Active
+Zed,Agent IDE,96512,Apache-2.0,2021-02,Desktop editor,Built-in + ACP agents,2026-12-07,41241,Active
+T3 Code,Desktop / web,92118,MIT,2026-02,Desktop + web + mobile,Multiple CLI agents,2026-12-07,17304,Active
+herdr,Terminal TUI,54645,Apache-2.0,2026-03,Terminal runtime + TUI,Multiple CLI agents,2026-12-05,1889,Active
+cmux,Terminal TUI,29105,GPL-3.0,2026-01,macOS terminal,Multiple CLI agents,2026-12-07,22200,Active
+Vibe Kanban,Desktop / web,28933,Apache-2.0,2025-06,Local web kanban,Multiple CLI agents,2026-12-05,2113,Active
+Paseo,Remote / mobile,27398,Apache-2.0,2025-10,Daemon + mobile/web/desktop,Multiple CLI agents,2026-12-07,7425,Active
+Happy,Remote / mobile,24999,MIT,2025-07,Mobile + desktop + CLI,Multiple CLI agents,2026-12-07,5488,Active
+Paradev (formerly Superset),Agent IDE,17247,MIT,2025-10,Desktop editor,Multiple CLI agents,2026-12-07,6330,Active
+Agent Orchestrator,Desktop / web,15552,Apache-2.0,2026-02,Desktop + web,Multiple CLI agents,2026-12-07,5141,Active
+CloudCLI (Claude Code UI),Remote / mobile,14939,AGPL-3.0,2025-06,Web / mobile,Claude Code / Codex / Cursor,2026-12-04,952,Active
+OpenChamber,Desktop / web,13583,MIT,2025-12,Desktop + web + mobile,OpenCode,2026-12-07,8658,Active
+Claude Squad,Terminal TUI,8939,AGPL-3.0,2025-03,TUI (tmux),Multiple CLI agents,2026-11-13,223,Active
+tuios,Terminal TUI,6924,MIT,2025-09,Terminal window manager,Multiple CLI agents,2026-12-07,8541,Active
+bb,Desktop / web,6514,MIT,2026-02,Desktop + web + CLI,Multiple CLI agents,2026-12-07,8409,Active
+Emdash,Desktop / web,6358,Apache-2.0,2025-09,Desktop (+ SSH remote),Multiple CLI agents,2026-12-07,11782,Active
+Agent of Empires,Terminal TUI,5276,MIT,2026-01,TUI + web,Multiple CLI agents,2026-12-07,3727,Active
+MonoCode,Desktop / web,4319,MIT,2026-08,Desktop,Multiple CLI agents,2026-11-12,1558,Active
+Herdr App,Desktop / web,3988,Apache-2.0,2026-10,Desktop,Multiple CLI agents,2026-12-04,725,Active
+Zeron,Remote / mobile,3889,MIT,2026-07,Cross-device + daemon,Multiple CLI agents,2026-12-07,3495,Active
+Maestro,Desktop / web,3665,AGPL-3.0,2025-11,Desktop,Multiple CLI agents,2026-12-07,8887,Active
+Athas,Agent IDE,3319,AGPL-3.0,2025-07,Desktop editor,Multiple via ACP,2026-12-07,3396,Active
+CodeNomad,Desktop / web,2686,MIT,2025-10,Desktop + web,OpenCode,2026-12-07,5658,Active
+Happier (Happy fork),Remote / mobile,2624,MIT,2025-07,Mobile + desktop + web,Multiple CLI agents,2026-12-07,13410,Active
+Synara,Desktop / web,2428,MIT,2026-02,Desktop,Multiple CLI agents,2026-12-07,5757,Active
+Sheprd,Desktop / web,2415,Apache-2.0,2026-09,Desktop (Herdr client),Multiple CLI agents,2026-12-07,8165,Active
+Supacode,Desktop / web,2404,FSL,2026-01,macOS,Multiple CLI agents,2026-12-07,2106,Active
+herdr-gpui,Desktop / web,≈2.4k,Apache-2.0,2026-09,Desktop,CLI Multiple,2026-12-07,8174,Active
+Cate,Agent IDE,2271,MIT,2026-03,Desktop canvas,Multiple CLI agents,2026-12-05,1506,Active
+Cloudroom,Desktop / web,2202,Apache-2.0,2026-09,IDE Desktop cloud + sandbox,agents Multiple CLI agents,2026-12-07,248,Active
+Nimbalyst,Desktop / web,2153,MIT,2025-07,Desktop +iOS,Multiple CLI agents,2026-12-06,7133,Active
+Xum (formerly Mux),Desktop / web,2085,AGPL-3.0,2025-09,Desktop,Built-in agent,2026-12-07,6295,Active
+Traycer,Desktop / web,1885,MIT,2026-06,(Mac/Linux) mobile Desktop +,Multiple CLI,2026-12-07,3154,Active
+Ghostex,Desktop / web,1835,MIT,2026-04,Desktop mobile +,agents Multiple CLI,2026-12-07,13325,Active
+AI DevKit,Terminal TUI,1675,Apache-2.0,2025-10,CLI TUI + (tmux),agents Multiple CLI,2026-12-06,1037,Active
+PandaCode,Desktop / web,1609,MIT,2026-10,Desktop,agents Multiple CLI,2026-12-06,1269,Active
+Harness,Remote / mobile,1576,MIT,2026-08,Desktop mobile +,agents Multiple CLI,2026-12-07,5788,Active
+Jean,Remote / mobile,1459,Apache-2.0,2026-01,Desktop web +,agents Multiple CLI agents,2026-12-05,2661,Active
+Agent Deck,Terminal TUI,1370,MIT,2025-12,TUI,CLI Multiple,2026-12-07,4840,Active
+Alethe,Terminal TUI,1264,AGPL-3.0,2026-06,Desktop,agents Multiple CLI,2026-12-07,796,Active
+Kandev,Desktop / web,1244,AGPL-3.0,2026-01,Local web kanban,agents Multiple CLI agents,2026-12-07,4784,Active
+Cezar,Desktop / web,1226,MIT,2026-02,Desktop + server,Multiple CLI,2026-12-07,2128,Active
+Sozoro (formerly CC Pocket),Remote / mobile,1129,MIT,2026-01,Mac +,agents Claude Code / Codex /,2026-12-07,3434,Active
+Parallel Code,Desktop / web,1119,MIT,2026-02,Desktop (Mac/Linux),Antigravity Multiple CLI agents,2026-12-06,2321,Active
+Berd,Desktop / web,1086,Apache-2.0,2026-08,Desktop,Goose,2026-11-11,274,Active
+Antumi,Desktop / web,1030,Apache-2.0,2026-09,Desktop,Multiple CLI agents,2026-12-07,2425,Active
+IM.codes,Remote / mobile,966,BSL,2026-03,Mobile web +,CLI Multiple,2026-11-26,2229,Active
+Nuphos,Desktop / web,880,Apache-2.0,2026-10,Desktop web +,agents Claude Code /,2026-12-07,3963,Active
+AI Maestro,Desktop / web,869,MIT,2025-10,Web dashboard,Codex Multiple CLI agents,2026-12-06,2044,Active
+Codeman,Remote / mobile,864,MIT,2026-01,Web dashboard,Multiple CLI agents,2026-12-03,4224,Active
+agterm,Terminal TUI,800,MIT,2026-06,macOS terminal,Multiple CLI agents,2026-12-07,1591,Active
+Termio,Terminal TUI,732,MIT,2026-06,Terminal + daemon,Multiple CLI agents,2026-12-07,2869,Active
+agent-manager,Terminal TUI,724,Apache-2.0,2026-07,TUI (tmux),Multiple CLI agents,2026-12-06,1658,Active
+Prowl,Desktop / web,692,FSL,2026-01,,Multiple CLI agents,2026-12-07 (continued,5817,Active
+Runner,Desktop / web,602,MIT,2026-04,Desktop (Mac/Win),Multiple CLI,2026-12-07,2948,Active
+amux (mixpeek),Remote / mobile,588,MIT,2026-02,Web iOS +,agents Multiple CLI agents,2026-12-07,10434,Active
+tmux-ide,Terminal TUI,579,MIT,2026-03,layouts  tmux,Multiple CLI agents,2026-12-07,5231,Active
+Vicoa,Desktop / web,562,AGPL-3.0,2026-08,Desktop web + + mobile,Multiple CLI agents,2026-12-07,393,Active
+omg.dev,Remote / mobile,561,MIT,2026-06,Web mobile +,Multiple CLI agents,2026-12-06,3595,Active
+termany,Terminal TUI,527,AGPL-3.0,2026-06,Terminal,Multiple CLI,2026-11-27,292,Active
+trina-ax,Terminal TUI,517,AGPL-3.0,2026-10,Desktop web +,agents Claude Code /,2026-12-07,14089,Active
+divi,Desktop / web,509,AGPL-3.0,2026-08,,Codex Multiple CLI,2026-11-23,946,Active
+intent,Desktop / web,494,Apache-2.0,2026-06,mobile Desktop +,agents Multiple CLI agents,2026-12-07,8499,Active
+agentbox,Desktop / web,486,GPL-3.0,2026-09,Desktop,/ Claude Code Codex,2026-12-07,6593,Active
+wmux,Terminal TUI,473,MIT,2026-03,/ Terminal TUI,Multiple CLI agents,2026-12-07,3591,Active
+opensession,Desktop / web,429,MIT,2026-08,Desktop web +,Multiple CLI,2026-12-07,9745,Active
+Calyx,Terminal TUI,370,MIT,2026-03,macOS terminal,agents Multiple CLI,2026-12-07,1017,Active
+upcomputer,Terminal TUI,369,MIT,2026-02,Desktop web +,agents Multiple CLI,2026-11-25,14683,Active
+agentglass,Desktop / web,350,MIT,2026-07,Desktop web +,Multiple CLI agents,2026-11-18,3024,Active
+kander,Desktop / web,345,MIT,— 2026-09,Desktop,agents Multiple CLI agents,2026-12-07,1070,Active
+termic,Desktop / web,344,AGPL-3.0,2026-05,Desktop,Multiple CLI agents,2026-12-07,2069,Active
+dey-3.0,Desktop / web,339,Apache-2.0,2026-02,Desktop,Multiple CLI agents,2026-12-07,2688,Active
+roamgate,Remote / mobile,328,MIT,2026-08,Mobile Web +,—_Not stated,2026-12-07,511,Active
+sculptor,Desktop / web,289,MIT,2026-06,Desktop,Claude Code / Pi,2026-12-06,2654,Active
+mulmoterminal,Desktop / web,288,MIT,2026-06,Desktop web +,Multiple CLI agents,2026-12-07,9704,Active
+zuse,Desktop / web,252,AGPL-3.0,2026-05,Desktop,Multiple CLI agents,2026-11-23,891,Active
+threadbear,Desktop / web,233,MIT,2026-10,Desktop,Multiple CLI,2026-12-07,5177,Active
+claude-command- center,Desktop / web,228,FSL,2026-04,Desktop,agents Multiple CLI agents,2026-12-07,8765,Active
+rove,Terminal TUI,195,MIT,2026-05,/ Terminal TUI,CLI Multiple,2026-12-07,5275,Active
+ouijit,Desktop / web,185,AGPL-3.0,2026-01,Desktop,agents Multiple CLI,2026-12-03,599,Active
+dray,Desktop / web,172,Apache-2.0,2026-07,Desktop,agents Multiple CLI agents,2026-12-07,1416,Active
+amux,Terminal TUI,170,MIT,2025-12,Terminal / TUI,Multiple CLI agents,2026-11-26,1129,Active
+GraphCode,Desktop / web,167,FSL,2026-07,macOS,Multiple CLI agents,2026-11-29,2565,Active
+clideck,Remote / mobile,161,MIT,2026-03,Mobile,Multiple CLI agents,2026-11-25 (continued,228,Active
+kangentic,Desktop / web,159,AGPL-3.0,2026-02,Desktop,Multiple CLI agents,2026-12-07,4941,Active
+friday-code,Desktop / web,155,MIT,2026-10,Desktop,Multiple CLI agents,2026-12-05,146,Active
+lpm,Desktop / web,154,MIT,2026-03,Desktop,Claude Code /,2026-12-07,2504,Active
+kanvibe,Desktop / web,152,AGPL-3.0,2026-02,Desktop,Codex Multiple CLI,2026-12-07,1352,Active
+DAEX (formerly ADE),Desktop / web,148,AGPL-3.0,2026-03,Desktop,Multiple CLI agents,2026-12-07,4792,Active
+Sesori,Remote / mobile,147,FSL,2026-03,Mobile,agents Multiple CLI,2026-12-07,2902,Active
+agetor,Remote / mobile,144,MIT,2026-05,Desktop,agents Multiple CLI agents,2026-12-04,561,Active
+open-walnut,Remote / mobile,143,MIT,2026-02,Web,Multiple CLI agents,2026-12-07,11501,Active
+muxflow,Remote / mobile,125,MIT,— 2026-08,Mobile,Multiple CLI,2026-12-07,1765,Active
+Termexo,Terminal TUI,125,MIT,2026-07,/ Terminal TUI,agents Multiple CLI agents,2026-12-07,333,Active
+goodboy,Desktop / web,124,FSL,2026-05,Desktop,Claude Code /,2026-12-07,5203,Active
+helicon,Desktop / web,122,MIT,2026-09,Desktop web +,Codex Multiple CLI,2026-12-01,488,Active
+thurbox,Terminal TUI,122,MIT,2026-02,Terminal / TUI,agents Multiple CLI agents,2026-12-07,2104,Active
+tlbx,Remote / mobile,121,AGPL-3.0,2025-12,Mobile Web ++,Multiple CLI agents,2026-12-07,5458,Active
+hub,Remote / mobile,118,Apache-2.0,2026-11,Web,Multiple CLI agents,2026-12-07,313,Active
+reevesagents,Terminal TUI,115,Apache-2.0,2026-05,/ Terminal TUI,Multiple CLI agents,2026-12-07,507,Active
+garcon,Remote / mobile,111,GPL-3.0,2026-03,Mobile Web ++,Multiple CLI agents,2026-12-07,1358,Active
+intentic,Remote / mobile,104,MIT,2026-07,Mobile Web +,Multiple CLI agents,2026-12-07,6397,Active
+tortie,Desktop / web,97,Apache-2.0,2026-08,macOS,CLI Multiple,2026-12-07,2196,Active
+claudette,Desktop / web,94,MIT,2026-03,Desktop,agents Claude Code /,2026-12-07,826,Active
+melon,Agent IDE,93,Apache-2.0,2026-06,Desktop editor,Codex / Claude Code,2026-12-07,1767,Active
+daintree,Desktop / web,91,Apache-2.0,2025-11,Desktop,Codex Multiple CLI,2026-12-07,39681,Active
+loopyard,Remote / mobile,86,AGPL-3.0,2026-03,Mobile Web +,agents Claude Code,2026-12-07,2198,Active
+novadeck,Terminal TUI,86,GPL-3.0,2026-09,/ Terminal TUI,CLI agents,2026-12-07,1374,Active
+codeany,Desktop / web,84,MIT,2026-11,Desktop,Multiple CLI agents,2026-12-07,139,Active
+codealong,Desktop / web,79,Apache-2.0,2026-09,Desktop,Multiple CLI agents,2026-12-07,3314,Active
+sillage,Remote / mobile,67,MIT,2026-07,Mobile Web +,Multiple CLI agents,2026-12-07,991,Active
+prometeu,Desktop / web,66,MIT,2026-08,Desktop,Multiple CLI agents,2026-12-03,1304,Active
+summon,Terminal TUI,65,MIT,2026-03,/ Terminal TUI,Not stated,2026-12-06,982,Active
+caprock,Desktop / web,63,Apache-2.0,2026-08,Desktop mobile +,Multiple CLI agents,2026-12-07 (continued,2280,Active
+sikemux,Desktop / web,62,MIT,2026-05,Desktop,Multiple CLI agents,2026-12-07,11964,Active
+pockode,Remote / mobile,57,MIT,2025-12,Web,Claude Code / Codex,2026-12-07,2092,Active
+podium,Desktop / web,55,Apache-2.0,2026-06,Desktop,Multiple CLI agents,2026-12-06,24633,Active
+threadlines,Desktop / web,54,MIT,2026-02,Desktop web +,Multiple CLI agents,2026-12-07,3287,Active
+clave,Desktop / web,53,MIT,2026-02,"macOS,",Multiple CLI agents,2026-11-19,1876,Active
+aidkanban,Desktop / web,52,Apache-2.0,2026-11,Desktop,Multiple CLI agents,2026-12-07,112,Active
+muxel,Desktop / web,51,GPL-3.0,2026-06,Desktop,Multiple CLI agents,2026-12-07,1024,Active
+yardlet,Desktop / web,49,MIT,2026-10,macOS,Multiple CLI agents,2026-12-07,1336,Active
+perch,Desktop / web,47,MIT,2026-10,macOS,Multiple CLI,2026-11-16,1123,Active
+flow,Desktop / web,45,Apache-2.0,2026-01,Desktop,agents Multiple CLI agents,2026-12-07,2387,Active
+Navide,Desktop / web,45,MIT,2026-06,Desktop,Multiple CLI,2026-12-07,6659,Active
+delegatus,Desktop / web,44,MIT,2026-07,Desktop web +,agents Multiple CLI,2026-12-07,5718,Active
+agent-console,Terminal TUI,42,Apache-2.0,2026-07,Terminal / TUI,agents Multiple CLI agents,2026-12-03,69,Active
+warpforge,Desktop / web,42,MIT,2026-03,Desktop,Multiple CLI agents,2026-12-07,1182,Active
+superagent-desktop,Desktop / web,40,MIT,2026-07,macOS,Multiple CLI agents,2026-12-07,1859,Active
+verde,Desktop / web,39,MIT,2026-03,Desktop web +,Multiple CLI agents,2026-12-07,,Active
+volt,Agent IDE,38,MIT,2025-10,Desktop editor,Multiple CLI agents,2026-11-28,1689,Active
+fletch,Agent IDE,37,AGPL-3.0,2026-05,Desktop editor,Multiple CLI agents,2026-12-05,3672,Active
+reemoat,Remote / mobile,33,AGPL-3.0,2026-08,Web,Multiple CLI agents,2026-12-01,158,Active
+Trek,Desktop / web,31,Apache-2.0,2026-10,Desktop,Multiple CLI agents,2026-12-07,1935,Active
+speewithcode,Desktop / web,30,MIT,2026-10,Desktop,Multiple CLI agents,2026-12-07,3182,Active
+agent-session-manager-desktop,Desktop / web,30,MIT,2026-02,Desktop,Multiple CLI agents,2026-12-03,727,Active
+spaceapp,Remote / mobile,30,MIT,2026-07,Mobile Web +,Multiple CLI agents,2026-12-07,538,Active
+alas,Desktop / web,29,MIT,2026-04,macOS,Multiple CLI agents,2026-12-07,3255,Active
+pragma,Desktop / web,29,AGPL-3.0,2026-06,Desktop,Multiple CLI agents,2026-11-29,1522,Active
+althar,Desktop / web,28,Apache-2.0,2026-09,Desktop,Multiple CLI,2026-12-07,1097,Active
+pitwall,Terminal TUI,24,MIT,2026-10,Terminal / TUI,agents Multiple CLI,2026-12-06,842,Active
+skiff,Desktop / web,22,MIT,2026-09,Desktop,agents Claude Code / Codex,2026-12-06,1939,Active
+squid,Desktop / web,20,MIT,2026-05,Desktop web +,Multiple CLI agents,2026-12-07 (continued,1101,Active
+ateam,Desktop / web,20,GPL-3.0,2026-06,macOS,Multiple CLI agents,2026-12-07,635,Active
+solenta,Desktop / web,20,MIT,2026-08,Desktop,Multiple CLI agents,2026-11-28,2187,Active
+olympus-coder,Desktop / web,18,Apache-2.0,2026-11,Desktop,Multiple CLI agents,2026-12-05,106,Active
+pappardelle,Terminal TUI,17,MIT,2026-01,/ Terminal TUI,Multiple CLI agents,2026-12-04,486,Active
+evo-harness,Desktop / web,17,Apache-2.0,2026-06,Desktop web +,Cursor,2026-12-07,2301,Active
+herduck,Terminal TUI,17,AGPL-3.0,2026-08,/ Terminal TUI,Multiple CLI agents,2026-11-10,75,Active
+MultiCC,Desktop / web,16,MIT,2026-02,Desktop,Multiple CLI agents,2026-12-07,10505,Active
+agentworks,Desktop / web,16,MIT,2025-10,Desktop,Multiple CLI agents,2026-12-07,18028,Active
+yardsort,Desktop / web,15,GPL-3.0,2026-09,Desktop,Multiple CLI agents,2026-12-07,463,Active
+brow,Desktop / web,14,GPL-3.0,2026-06,macOS,Claude Code,2026-11-29,538,Active
+task-handoff,Desktop / web,13,Apache-2.0,2026-07,Desktop web +,Multiple CLI,2026-12-07,476,Active
+hive,Terminal TUI,11,GPL-3.0,2026-03,Terminal / TUI,agents Multiple CLI,2026-12-03,850,Active
+infantry-ai,Desktop / web,11,Apache-2.0,2026-10,Desktop,agents Multiple CLI agents,2026-12-02,3597,Active
+agent-console,Desktop / web,10,AGPL-3.0,2026-05,Desktop,Multiple CLI agents,2026-12-07,1147,Active
+gerdr,Desktop / web,10,MIT,2026-10,Desktop web + + mobile,Multiple CLI agents,2026-12-07,1463,Active
+pando,Terminal TUI,10,Apache-2.0,2026-09,/ Terminal TUI,Multiple CLI agents,2026-12-07,603,Active
+pohunek,Terminal TUI,10,MIT,2026-06,/ Terminal TUI,Multiple CLI agents,2026-12-07,5361,Active
+craig,Terminal TUI,8,MIT,2026-04,Terminal / TUI,Multiple CLI agents,2026-12-07,326,Active
+Vyb,Desktop / web,6,MIT,2026-04,Desktop,Multiple CLI agents,2026-12-05,302,Active
+agent-feed,Desktop / web,6,MIT,2026-12,Desktop,Multiple CLI agents,2026-12-03,,Active
+Moonfold,Desktop / web,5,MIT,2026-02,Desktop web + + mobile,Multiple CLI agents,2026-11-27,9984,Active
+aiworks,Desktop / web,1,MIT,2026-10,Desktop,Multiple CLI,2026-12-06,894,Active
+loom,Terminal TUI,0,AGPL-3.0,2025-03,Terminal / TUI,agents Multiple CLI,2026-12-06,3536,Active
+opcode,Desktop / web,22489,AGPL-3.0,2025-06,WebUI Desktop,agents Claude Code,2026-11-06,220,Slowing
+remodex,Remote / mobile,3353,Apache-2.0,2026-03,Web,Codex / OpenCode,2026-11-03,579,Slowing
+dmux,Terminal TUI,1825,MIT,2025-08,(tmux) TUI,Multiple CLI agents,2026-08-16,747,Slowing
+Waku,Desktop / web,1632,GPL-3.0,2026-07,macOS,Multiple CLI agents,2026-10-02,484,Slowing
+CCManager,Terminal TUI,1283,MIT,2025-06,TUI,Multiple CLI agents,2026-10-27,788,Slowing
+49Agents IDE,Agent IDE,592,BSL,2026-02,Self-hosted web,Multiple CLI agents,2026-09-07,376,Slowing
+Dorothy,Desktop / web,358,MIT,2026-01,Desktop,Multiple CLI agents,2026-10-23,189,Slowing
+tempest,Desktop / web,202,Apache-2.0,2026-06,Desktop,Multiple CLI agents,2026-11-06,462,Slowing
+grove,Terminal TUI,80,,2026-03,Terminal / TUI,Multiple CLI agents,2026-09-24,85,Slowing
+zaivern-code,Desktop / web,58,Apache-2.0,2026-07,Desktop,Multiple CLI agents,2026-10-01,861,Slowing
+conductor-oss,Desktop / web,57,Apache-2.0,2026-03,Desktop,Multiple CLI agents,2026-08-27,1378,Slowing
+dockterm,Terminal TUI,54,MIT,2026-06,/ Terminal TUI,Claude Code,2026-10-13,420,Slowing
+vibecraft,Desktop / web,35,Apache-2.0,2026-03,Desktop,Claude Code / Codex,2026-11-04,37,Slowing
+agentdock,Remote / mobile,29,MIT,2026-02,Web,Claude Code / Cursor,2026-09-03,250,Slowing
+octomux,Desktop / web,27,MIT,2026-03,Desktop,Multiple CLI agents,2026-08-27,1764,Slowing
+repomon,Terminal TUI,25,Apache-2.0,2026-05,/ Terminal TUI,/ Claude Code Codex,2026-10-04,1342,Slowing
+opentandem,Remote / mobile,22,AGPL-3.0,2026-10,Mobile Web +,Multiple CLI agents,2026-11-05,,Slowing
+agent-session- manager,Terminal TUI,16,MIT,2025-12,Terminal / TUI,Multiple CLI agents,2026-09-25,71,Slowing
+alchemist-coder,Desktop / web,12,AGPL-3.0,2026-09,Desktop,Multiple CLI agents,2026-11-03,186,Slowing
+taskpods,Terminal TUI,5,MIT,2025-08,/ Terminal TUI,Multiple CLI,2026-10-08,129,Slowing
+Void (deprecated),Agent IDE,28688,MIT,2024-09,Desktop (VS,agents Built-in (any,2026-06-02,2772,Stalled
+Aperant,Desktop / web,14629,AGPL-3.0,2025-12,Code fork) Desktop,model) Claude Code,2026-06-14,1106,Stalled
+1Code,Desktop / web,5556,Apache-2.0,2026-01,Desktop,Claude Code / Codex,2026-02-24,103,Stalled
+VibeTunnel,Remote / mobile,4709,MIT,2025-06,Browser terminal,Any terminal agent,2026-08-05,2084,Stalled
+CodexMonitor,Desktop / web,4385,MIT,2026-01,Desktop,Codex,2026-03-26,972,Stalled
+Automaker,Desktop / web,3221,MIT,2025-12,Desktop web + kanban,Multiple CLI agents,2026-05-22,2281,Stalled
+Crystal (deprecated),Desktop / web,3131,MIT,2025-06,Desktop,Claude Code / Codex,2026-02-26,672,Stalled
+Collaborator,Desktop / web,3084,FSL,2026-03,Desktop canvas,Any terminal agent,2026-06-16,443,Stalled
+Helmor,Desktop / web,1330,Apache-2.0,2026-04,Desktop,Multiple CLI agents,2026-07-24,1831,Stalled
+takopi,Remote / mobile,1067,MIT,2025-12,Telegram,Multiple CLI agents,2026-05-25,382,Stalled
+PearAl,Agent IDE,712,MIT,2024-10,Desktop (VS Code fork),Built-in agent,2025-05-15,,Stalled
+OpenADE,Desktop / web,380,,2026-02,Desktop,Claude Code / Codex,2026-07-24,382,Stalled
+aizen,Desktop / web,312,GPL-3.0,2025-10,macOS,Multiple CLI agents,2026-07-26,1523,Stalled
+vibe-tree,Desktop / web,273,MIT,2025-07,web Desktop +,Multiple CLI agents,2026-07-25,281,Stalled
+constellagent,Desktop / web,217,,2026-02,macOS,Not stated,2026-05-05,,Stalled
+openkanban,Terminal TUI,158,AGPL-3.0,2025-12,/ Terminal TUI,Multiple CLI agents,2026-06-12,118,Stalled
+Vigla,Desktop / web,114,Apache-2.0,2026-07,Desktop,Multiple CLI agents,2026-07-27,8,Stalled
+mozzie,Desktop / web,48,MIT,2026-03,Desktop,Multiple CLI agents,2026-03-12,23,Stalled
+tumuxi,Terminal TUI,1,MIT,2025-12,Terminal / TUI,Multiple CLI agents,2026-03-30,340,Stalled
+vigil,Terminal TUI,26,GPL-3.0,2026-07,macOS terminal,Multiple CLI agents,2026-11-23,16,Active
+AionUi,Desktop / web,34695,Apache-2.0,2025-08,Desktop + WebUI,Multiple CLI agents,2026-11-05,6002,Slowing
