@@ -4,7 +4,7 @@ import {
   canPickDirectory,
   getActiveDaemonProfile,
   getDefaultDaemonProfile,
-  getDesktopDaemonUrl,
+  getDesktopLocalHubUrl,
   getDesktopRuntime,
   openDesktopPath,
   pickDesktopDirectory,
@@ -18,7 +18,7 @@ type NodeKind = NodeRef["kind"] | undefined;
 export function desktopOwnsPaths(kind: NodeKind): boolean {
   if (kind !== "local" || getDesktopRuntime() !== "electron") return false;
   const active = getActiveDaemonProfile();
-  const endpoint = getDesktopDaemonUrl();
+  const endpoint = getDesktopLocalHubUrl();
   if (!endpoint || active.id !== getDefaultDaemonProfile().id) return false;
   try {
     const url = new URL(endpoint);

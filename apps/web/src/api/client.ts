@@ -61,6 +61,7 @@ export interface DesktopDaemonStatus {
 interface HarborDesktopBridge {
   runtime?: string;
   platform?: string;
+  remoteHub?: boolean;
   daemonUrl?: string;
   daemon?: {
     getStatus?: () => Promise<DesktopDaemonStatus | null>;
@@ -213,8 +214,9 @@ const DAEMON_PROFILES_KEY = "harbor.daemonProfiles.v1";
 const ACTIVE_DAEMON_ID_KEY = "harbor.activeDaemonProfileId.v1";
 const DEFAULT_DAEMON_ID = "default";
 
-export function getDesktopDaemonUrl(): string | undefined {
-  return getDesktopBridge()?.daemonUrl;
+export function getDesktopLocalHubUrl(): string | undefined {
+  const bridge = getDesktopBridge();
+  return bridge?.remoteHub ? undefined : bridge?.daemonUrl;
 }
 
 export async function getDesktopDaemonStatus(): Promise<DesktopDaemonStatus | null> {

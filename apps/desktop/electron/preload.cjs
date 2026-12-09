@@ -6,6 +6,7 @@ const port = Number(process.env.HARBOR_PORT || 4747);
 contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
   runtime: "electron",
   platform: process.platform,
+  remoteHub: process.env.HARBOR_REMOTE_HUB === "1",
   daemonUrl: `http://${host}:${port}`,
   daemon: {
     getStatus: () => ipcRenderer.invoke("harbor:get-daemon-status"),

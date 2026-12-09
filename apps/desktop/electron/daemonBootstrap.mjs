@@ -134,6 +134,10 @@ export async function ensureDaemonRunning({
   now = () => Date.now(),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
+  if (env.HARBOR_REMOTE_HUB === "1") {
+    return probeHubHealth(host, port, { timeoutMs: 8000, fetchImpl });
+  }
+
   const startedAt = now();
   const deadline = startedAt + Math.max(100, totalTimeoutMs);
 

@@ -123,3 +123,14 @@ test("ensureDaemonRunning honors totalTimeoutMs when probing an unresponsive end
   assert.equal(result.kind, "unreachable");
   assert.ok(elapsed < 800, `expected bounded timeout under 800ms, got ${elapsed}ms`);
 });
+
+test("remote Hub mode reports a disconnected tunnel without starting a local daemon", async () => {
+  const result = await ensureDaemonRunning({
+    host: "127.0.0.1",
+    port: 14747,
+    env: { HARBOR_REMOTE_HUB: "1" },
+    fetchImpl: async () => { throw new Error("connection refused"); },
+    spawnImpl: () => assert.fail("unexpected local daemon"),
+  });
+  assert.equal(result.kind, "unreachable");
+});

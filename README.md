@@ -58,6 +58,21 @@ pnpm --filter @harbor/web dev
 pnpm --filter @harbor/desktop dev
 ```
 
+### Connect a Mac desktop to a Linux Hub
+
+Start the Hub on Linux, then keep an SSH tunnel open on the Mac. This example assumes the Hub listens on port 4747 on Linux.
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:14747:127.0.0.1:4747 user@linux-host
+```
+
+In the Mac checkout, build and start the desktop client. Remote mode uses Linux paths for projects and sessions. If the tunnel disconnects, the client can retry the same Hub.
+
+```bash
+pnpm build:web
+HARBOR_REMOTE_HUB=1 HARBOR_PORT=14747 pnpm start:desktop
+```
+
 ## Testing & E2E
 
 ```bash
