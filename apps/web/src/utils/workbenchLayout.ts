@@ -1,5 +1,6 @@
 import type { SessionSummary } from "../generated";
 import type { PreviewDescriptor } from "./previewState";
+import { workbenchLayoutsKey } from "./storage";
 
 export type WorkbenchTab =
   | { id: string; kind: "terminal"; sessionId: string; isPreview?: boolean }
@@ -9,6 +10,13 @@ export type WorkbenchTab =
       sessionId: string;
       previewKey: string;
       descriptor: PreviewDescriptor;
+      isPreview?: boolean;
+    }
+  | {
+      id: string;
+      kind: "surface";
+      surfaceId: string;
+      title: string;
       isPreview?: boolean;
     };
 
@@ -51,8 +59,6 @@ export interface ProjectWorkbenchLayout {
   lastFocusedSessionId: string | null;
 }
 
-const STORAGE_KEY = "harbor.workbenchLayouts.v3";
-
 let idCounter = 1;
 function nextNodeId(prefix: string): string {
   idCounter += 1;
@@ -65,6 +71,14 @@ export function terminalTabId(sessionId: string): string {
 
 export function previewTabId(sessionId: string, previewKey: string): string {
   return `prev:${sessionId}::${previewKey}`;
+}
+
+export function surfaceTabId(surfaceId: string): string {
+  return `surf:${surfaceId}`;
+}
+
+export function tabSessionId(tab: WorkbenchTab | null | undefined): string | null {
+  return tab && tab.kind !== "surface" ? tab.sessionId : null;
 }
 
 export function createEmptyLayout(): ProjectWorkbenchLayout {
@@ -171,9 +185,12 @@ function normalizeLayout(layout: ProjectWorkbenchLayout): ProjectWorkbenchLayout
   const focusedPane = panes.find((p) => p.id === layout.focusedPaneId) ?? panes[0];
   const focusedActive = activeTabInPane(focusedPane);
   const lastFocusedSessionId =
-    focusedActive?.sessionId ??
+    tabSessionId(focusedActive) ??
     layout.lastFocusedSessionId ??
-    panes.find((p) => p.tabs.length > 0)?.tabs[0]?.sessionId ??
+    panes
+      .flatMap((p) => p.tabs)
+      .map(tabSessionId)
+      .find((id): id is string => id !== null) ??
     null;
   return {
     root,
@@ -202,7 +219,42 @@ export function focusPaneAndTab(
   return {
     root,
     focusedPaneId: paneId,
-    lastFocusedSessionId: activeTab?.sessionId ?? layout.lastFocusedSessionId,
+    lastFocusedSessionId: tabSessionId(activeTab) ?? layout.lastFocusedSessionId,
+  };
+}
+
+export function openSurfaceTab(
+  layout: ProjectWorkbenchLayout,
+  tab: Extract<WorkbenchTab, { kind: "surface" }>,
+): ProjectWorkbenchLayout {
+  const existing = findTabLocation(layout.root, tab.id);
+  if (existing) {
+    let nextLayout = layout;
+    if (!tab.isPreview && existing.tab.isPreview) {
+      nextLayout = pinTabInLayout(layout, existing.pane.id, tab.id);
+    }
+    return focusPaneAndTab(nextLayout, existing.pane.id, tab.id);
+  }
+  const panes = listPanes(layout.root);
+  const targetPane = panes.find((p) => p.id === layout.focusedPaneId) ?? panes[0];
+  if (!targetPane) return layout;
+  const cleanTab = withPinnedState(tab, tab.isPreview);
+  const root = mapPanes(layout.root, (p) => {
+    if (p.id !== targetPane.id) return p;
+    if (cleanTab.isPreview) {
+      const prevIdx = p.tabs.findIndex((t) => t.kind === "surface" && t.isPreview);
+      if (prevIdx !== -1) {
+        const nextTabs = [...p.tabs];
+        nextTabs[prevIdx] = cleanTab;
+        return { ...p, tabs: nextTabs, activeTabId: cleanTab.id };
+      }
+    }
+    return { ...p, tabs: [...p.tabs, cleanTab], activeTabId: cleanTab.id };
+  });
+  return {
+    ...layout,
+    root,
+    focusedPaneId: targetPane.id,
   };
 }
 
@@ -731,6 +783,7 @@ export function reconcileLayoutWithSessions(
 
   const nextRoot = mapPanes(layout.root, (p) => {
     const filtered = p.tabs.filter((t) => {
+      if (t.kind === "surface") return true;
       if (!validIds.has(t.sessionId)) return false;
       if (t.kind === "terminal") {
         if (seenTerminalIds.has(t.sessionId)) return false;
@@ -757,7 +810,11 @@ export function reconcileLayoutWithSessions(
     !validIds.has(layout.lastFocusedSessionId)
   ) {
     const panes = listPanes(normalized.root);
-    const anyTabSession = panes.find((p) => p.tabs.length > 0)?.tabs[0]?.sessionId ?? null;
+    const anyTabSession =
+      panes
+        .flatMap((p) => p.tabs)
+        .map(tabSessionId)
+        .find((id): id is string => id !== null) ?? null;
     return { ...normalized, lastFocusedSessionId: anyTabSession };
   }
   return normalized;
@@ -775,6 +832,13 @@ function isValidTab(raw: unknown): raw is WorkbenchTab {
       typeof r.sessionId === "string" &&
       typeof r.previewKey === "string" &&
       Boolean(r.descriptor && typeof r.descriptor === "object")
+    );
+  }
+  if (r.kind === "surface") {
+    return (
+      typeof r.id === "string" &&
+      typeof r.surfaceId === "string" &&
+      typeof r.title === "string"
     );
   }
   return false;
@@ -825,7 +889,7 @@ function sanitizeNode(raw: unknown): LayoutNode | null {
 export function loadPersistedWorkbenchLayouts(scope = ""): Record<string, ProjectWorkbenchLayout> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY + scope);
+    const raw = window.localStorage.getItem(workbenchLayoutsKey(scope));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -853,7 +917,7 @@ export function loadPersistedWorkbenchLayouts(scope = ""): Record<string, Projec
 export function savePersistedWorkbenchLayouts(layouts: Record<string, ProjectWorkbenchLayout>, scope = ""): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(STORAGE_KEY + scope, JSON.stringify(layouts));
+    window.localStorage.setItem(workbenchLayoutsKey(scope), JSON.stringify(layouts));
   } catch {
     // ignore storage quota errors
   }

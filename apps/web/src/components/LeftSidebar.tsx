@@ -14,8 +14,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { NodeRef, Project, SessionSummary } from "../generated";
+import { useWorkbenchStore } from "../stores/workbenchStore";
 import { MenuAction, ViewportContextMenu } from "./ViewportContextMenu";
 import { ProjectIcon, ProjectIconDialog } from "./ProjectIcon";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
@@ -72,7 +73,6 @@ const STATE_GROUPS: readonly StateGroupDef[] = [
 ];
 
 interface LeftSidebarProps {
-  hubUrl: string;
   projects: Project[];
   sessions: SessionSummary[];
   activeProjectId: string | null;
@@ -118,7 +118,6 @@ function sessionLocationMeta(s: SessionSummary): { badge: string | null; label: 
 }
 
 export const LeftSidebar = memo(function LeftSidebar({
-  hubUrl,
   projects,
   sessions,
   activeProjectId,
@@ -142,35 +141,8 @@ export const LeftSidebar = memo(function LeftSidebar({
   onDragEndWorkbench,
 }: LeftSidebarProps) {
   const [viewMode, setViewMode] = useState<SidebarViewMode>("projects");
-  // Independent keys keep two browser tabs from overwriting unrelated Project folds.
-  const foldPrefix = `harbor.collapsedProject.v1:${encodeURIComponent(hubUrl)}:`;
-  const [collapsedProjects, setCollapsedProjects] = useState(() => {
-    const ids = new Set<string>();
-    try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key?.startsWith(foldPrefix)) ids.add(key.slice(foldPrefix.length));
-      }
-    } catch { /* Browser storage is optional. */ }
-    return ids;
-  });
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.storageArea !== localStorage) return;
-      if (event.key === null) setCollapsedProjects(new Set());
-      else if (event.key.startsWith(foldPrefix)) {
-        const id = event.key.slice(foldPrefix.length);
-        setCollapsedProjects((prev) => {
-          const next = new Set(prev);
-          if (event.newValue === null) next.delete(id);
-          else next.add(id);
-          return next;
-        });
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [foldPrefix]);
+  const collapsedProjects = useWorkbenchStore((s) => s.collapsedProjects);
+  const toggleCollapse = useWorkbenchStore((s) => s.toggleProjectCollapsed);
   const [collapsedStateGroups, setCollapsedStateGroups] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<{
     kind: "project" | "session";
@@ -214,19 +186,6 @@ export const LeftSidebar = memo(function LeftSidebar({
       onRenameProject(id, trimmed);
     } else {
       onRenameSession(id, trimmed);
-    }
-  };
-
-  const toggleCollapse = (projectId: string) => {
-    const next = new Set(collapsedProjects);
-    if (next.has(projectId)) next.delete(projectId);
-    else next.add(projectId);
-    setCollapsedProjects(next);
-    try {
-      if (next.has(projectId)) localStorage.setItem(foldPrefix + projectId, "1");
-      else localStorage.removeItem(foldPrefix + projectId);
-    } catch {
-      // Keep folding usable when browser storage is unavailable.
     }
   };
 
@@ -633,7 +592,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         ) : (
           activeProjects.map((project) => {
             const isSelected = project.id === activeProjectId;
-            const isCollapsed = collapsedProjects.has(project.id);
+            const isCollapsed = Boolean(collapsedProjects[project.id]);
             const projectSessions = activeSessions.filter((s) => s.project_id === project.id);
             const hasSessions = projectSessions.length > 0;
             const waitingCount = projectSessions.filter(

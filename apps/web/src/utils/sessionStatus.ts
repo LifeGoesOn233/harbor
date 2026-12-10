@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import type { SessionSummary } from "../generated";
+import { loadReadResults, saveReadResults } from "./storage";
 
 export type DisplayState =
   | "working"
@@ -60,21 +61,26 @@ export function useDisplayState() {
 }
 
 // A tab remembers which result it has seen independently of other Hub clients.
-export function useReadResults(hub: string, watched: SessionSummary | null) {
-  const storageKey = `harbor.readResults:${hub}`;
-  const [read, setRead] = useState<ReadResults>(() => {
-    try {
-      const stored = JSON.parse(sessionStorage.getItem(storageKey) ?? "{}");
-      return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
-    } catch { return {}; }
-  });
+export function useReadResults(scope: string, watched: SessionSummary | null) {
+  const [state, setState] = useState<{ scope: string; read: ReadResults }>(() => ({
+    scope,
+    read: loadReadResults(scope),
+  }));
   const sessionId = watched?.id;
   const key = watched && resultKey(watched);
+  useEffect(() => {
+    setState((prev) =>
+      prev.scope === scope ? prev : { scope, read: loadReadResults(scope) },
+    );
+  }, [scope]);
   useEffect(() => {
     if (!sessionId || !key) return;
     const acknowledge = () => {
       if (!document.hasFocus() || document.hidden) return;
-      setRead(prev => prev[sessionId] === key ? prev : { ...prev, [sessionId]: key });
+      setState((prev) => {
+        if (prev.scope !== scope || prev.read[sessionId] === key) return prev;
+        return { scope, read: { ...prev.read, [sessionId]: key } };
+      });
     };
     acknowledge();
     window.addEventListener("focus", acknowledge);
@@ -83,9 +89,11 @@ export function useReadResults(hub: string, watched: SessionSummary | null) {
       window.removeEventListener("focus", acknowledge);
       document.removeEventListener("visibilitychange", acknowledge);
     };
-  }, [sessionId, key]);
+  }, [scope, sessionId, key]);
   useEffect(() => {
-    try { sessionStorage.setItem(storageKey, JSON.stringify(read)); } catch { /* Storage is optional. */ }
-  }, [read, storageKey]);
-  return read;
+    if (state.scope === scope) {
+      saveReadResults(scope, state.read);
+    }
+  }, [state, scope]);
+  return state.scope === scope ? state.read : loadReadResults(scope);
 }

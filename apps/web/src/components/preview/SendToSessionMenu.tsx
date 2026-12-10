@@ -1,6 +1,7 @@
 import { ClipboardCopy, Code2, MessageSquarePlus, Send } from "lucide-react";
 import { useEffect } from "react";
 import type { SessionSummary } from "../../generated";
+import { useOverlayStore } from "../../stores/overlayStore";
 import { sessionExitCode, useDisplayState } from "../../utils/sessionStatus";
 import { SessionStateGlyph } from "../SessionStateBadge";
 
@@ -32,6 +33,7 @@ export function SendToSessionMenu({
   const statusFor = useDisplayState();
   useEffect(() => {
     if (!menu) return;
+    const unregisterOverlay = useOverlayStore.getState().registerContextMenu();
     const handleMouseDown = () => onClose();
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -42,6 +44,7 @@ export function SendToSessionMenu({
     window.addEventListener("mousedown", handleMouseDown);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
+      unregisterOverlay();
       window.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("keydown", handleKeyDown);
     };

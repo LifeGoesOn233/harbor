@@ -2,6 +2,7 @@ import { ImagePlus, RotateCcw, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { harborApi } from "../api/client";
 import type { Project } from "../generated";
+import { useHubStore } from "../stores/hubStore";
 
 const animals = import.meta.glob<string>("../assets/project-icons/*.png", { eager: true, import: "default" });
 const colors = ["#aac4d2", "#c9b4d2", "#b3c6a5", "#d4b696", "#caaeb7", "#a6c8be"];
@@ -72,6 +73,7 @@ export function ProjectIconDialog({ project, onClose, onSaved }: {
   const save = async () => {
     if (!choice || busy) return;
     const signal = life.current!.signal;
+    const submitEpoch = useHubStore.getState().workspaceEpoch;
     setBusy(true); setError("");
     try {
       let blob: Blob | null = null;
@@ -83,8 +85,11 @@ export function ProjectIconDialog({ project, onClose, onSaved }: {
       }
       signal.throwIfAborted();
       const updated = await harborApi.setProjectIcon(project.id, blob, signal);
-      if (!signal.aborted) { onSaved(updated); onClose(); }
-    } catch (e) { if (!signal.aborted) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); } }
+      if (!signal.aborted && submitEpoch === useHubStore.getState().workspaceEpoch) {
+        onSaved(updated);
+        onClose();
+      }
+    } catch (e) { if (!signal.aborted && submitEpoch === useHubStore.getState().workspaceEpoch) { setError(e instanceof Error ? e.message : String(e)); setBusy(false); } }
   };
   return <dialog ref={dialog} className="modal project-icon-dialog" aria-labelledby="project-icon-heading" onCancel={onClose}>
     <div className="project-icon-heading"><h2 id="project-icon-heading">Project icon</h2><button type="button" className="icon-btn" aria-label="Close" onClick={onClose}><X size={16} /></button></div>

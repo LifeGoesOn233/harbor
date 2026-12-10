@@ -13,6 +13,7 @@ import {
   loadPersistedWorkbenchLayouts,
   moveTab,
   openPreviewTabOptionA,
+  openSurfaceTab,
   openTabAtZone,
   previewTabId,
   reconcileLayoutWithSessions,
@@ -240,5 +241,30 @@ describe("workbenchLayout", () => {
     expect(sanitized.broken).toBeUndefined();
     expect(sanitized.ok.focusedPaneId).toBe("pane-root");
     expect(activeTabInPane(findPane(sanitized.ok.root, "pane-root"))?.id).toBe("term:s1");
+  });
+
+  it("supports general surface tabs across reconciliation and persistence", () => {
+    const surfaceTab = {
+      id: "surface:inbox",
+      kind: "surface" as const,
+      surfaceId: "inbox",
+      title: "Agent Inbox",
+      isPreview: false,
+    };
+    let layout = focusOrOpenTerminalTab(createEmptyLayout(), "s1");
+    layout = openSurfaceTab(layout, surfaceTab);
+    savePersistedWorkbenchLayouts({ "proj-1": layout }, "");
+
+    const reloaded = loadPersistedWorkbenchLayouts("");
+    expect(findTabLocation(reloaded["proj-1"].root, "surface:inbox")).not.toBeNull();
+
+    // Removing all sessions must prune session tabs while retaining surface tabs.
+    const reconciled = reconcileLayoutWithSessions(reloaded["proj-1"], []);
+    expect(findTabLocation(reconciled.root, terminalTabId("s1"))).toBeNull();
+    expect(findTabLocation(reconciled.root, "surface:inbox")?.tab).toMatchObject({
+      kind: "surface",
+      surfaceId: "inbox",
+      title: "Agent Inbox",
+    });
   });
 });

@@ -13,6 +13,7 @@ import type {
 } from "../generated";
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
 import { SshTargetPicker } from "./SshTargetPicker";
+import { useHubStore } from "../stores/hubStore";
 
 export type SessionNodeMode = "local" | "ssh" | "remote_daemon";
 
@@ -76,6 +77,13 @@ export function NewSessionModal({
   const [forwards, setForwards] = useState<SessionLocation["forwards"]>([]);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const openSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (open) {
+      openSeqRef.current += 1;
+    }
+  }, [open]);
 
   const directoryDrafts = useRef<Partial<Record<SessionNodeMode, string>>>({});
   const switchMode = (next: SessionNodeMode) => {
@@ -207,6 +215,8 @@ export function NewSessionModal({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!path.trim()) return;
+    const submitEpoch = useHubStore.getState().workspaceEpoch;
+    const submitSeq = openSeqRef.current;
     setSubmitting(true);
     setError(null);
     try {
@@ -227,11 +237,23 @@ export function NewSessionModal({
         cols: 120,
         rows: 36,
       });
-      onClose();
+      if (
+        submitEpoch === useHubStore.getState().workspaceEpoch &&
+        submitSeq === openSeqRef.current
+      ) {
+        onClose();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (
+        submitEpoch === useHubStore.getState().workspaceEpoch &&
+        submitSeq === openSeqRef.current
+      ) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSubmitting(false);
+      if (submitSeq === openSeqRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 

@@ -1,7 +1,8 @@
 import { CheckSquare, ExternalLink, ListTodo, RefreshCw, Send, Square } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { harborApi } from "../api/client";
 import type { SessionSummary } from "../generated";
+import { useHubStore } from "../stores/hubStore";
 
 interface TodoItem {
   lineNumber: number;
@@ -12,6 +13,20 @@ interface TodoItem {
   section: string;
 }
 
+interface LoadedTodoDoc {
+  workspaceEpoch: number;
+  sessionId: string;
+  path: string;
+  content: string;
+  truncated: boolean;
+}
+
+interface DocWriteQueueEntry {
+  chain: Promise<void>;
+  pendingCount: number;
+  latestContent: string;
+}
+
 interface TodoPanelProps {
   session: SessionSummary;
   refreshSeq?: number;
@@ -20,6 +35,18 @@ interface TodoPanelProps {
     opts?: { startLine?: number; endLine?: number; pin?: boolean },
   ) => void;
   onSendToTui: (text: string) => void;
+}
+
+const EMPTY_DOC: LoadedTodoDoc = {
+  workspaceEpoch: -1,
+  sessionId: "",
+  path: "",
+  content: "",
+  truncated: false,
+};
+
+function docKey(epoch: number, sessionId: string, relPath: string): string {
+  return `${epoch}::${sessionId}::${relPath}`;
 }
 
 function parseTodoMarkdown(content: string): TodoItem[] {
@@ -57,22 +84,98 @@ function cleanTodoLabel(rawText: string): string {
 }
 
 export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: TodoPanelProps) {
+  const workspaceEpoch = useHubStore((s) => s.workspaceEpoch);
   const [todoFiles, setTodoFiles] = useState<string[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>("");
-  const [content, setContent] = useState<string>("");
+  const [doc, setDoc] = useState<LoadedTodoDoc>(EMPTY_DOC);
   const [loading, setLoading] = useState(false);
-  const [savingLine, setSavingLine] = useState<number | null>(null);
+  const [savingLineByDoc, setSavingLineByDoc] = useState<Record<string, number | null>>({});
   const [error, setError] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
 
   const canWrite = session.capabilities.fs_write;
   const isStopped = session.facts.process !== "running";
+  const currentDocKey = selectedFile ? docKey(workspaceEpoch, session.id, selectedFile) : "";
+  const docMatchesTarget =
+    Boolean(selectedFile) &&
+    doc.workspaceEpoch === workspaceEpoch &&
+    doc.sessionId === session.id &&
+    doc.path === selectedFile;
+  const content = docMatchesTarget ? doc.content : "";
+  const isTruncated = docMatchesTarget && doc.truncated;
+  const savingLine = currentDocKey ? (savingLineByDoc[currentDocKey] ?? null) : null;
+
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const writeStateByDocRef = useRef<Map<string, DocWriteQueueEntry>>(new Map());
+  const activeDocRef = useRef<{
+    workspaceEpoch: number;
+    sessionId: string;
+    path: string;
+    loadRev: number;
+    docRev: number;
+  }>({
+    workspaceEpoch,
+    sessionId: session.id,
+    path: "",
+    loadRev: 0,
+    docRev: 0,
+  });
+
+  const beginLoadScope = useCallback((nextEpoch: number, nextSessionId: string, nextPath: string) => {
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
+    const prev = activeDocRef.current;
+    const identityChanged =
+      prev.workspaceEpoch !== nextEpoch ||
+      prev.sessionId !== nextSessionId ||
+      prev.path !== nextPath;
+    const loadRev = prev.loadRev + 1;
+    const docRev = identityChanged ? prev.docRev + 1 : prev.docRev;
+    activeDocRef.current = {
+      workspaceEpoch: nextEpoch,
+      sessionId: nextSessionId,
+      path: nextPath,
+      loadRev,
+      docRev,
+    };
+    return { loadRev, docRev };
+  }, []);
+
+  const waitForPendingWrites = useCallback(
+    async (targetKey: string, signal: AbortSignal, loadRev: number): Promise<boolean> => {
+      while (true) {
+        const pending = writeStateByDocRef.current.get(targetKey);
+        if (!pending) return true;
+        await pending.chain;
+        if (signal.aborted || activeDocRef.current.loadRev !== loadRev) {
+          return false;
+        }
+      }
+    },
+    [],
+  );
 
   const discoverAndLoad = useCallback(async () => {
+    const reqSessionId = session.id;
+    const reqEpoch = useHubStore.getState().workspaceEpoch;
+    const prev = activeDocRef.current;
+    const switchingSessionOrHub =
+      prev.sessionId !== reqSessionId || prev.workspaceEpoch !== reqEpoch;
+    const initialPath = switchingSessionOrHub ? "" : prev.path;
+    const scanScope = beginLoadScope(reqEpoch, reqSessionId, initialPath);
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+
+    if (switchingSessionOrHub) {
+      setTodoFiles([]);
+      setSelectedFile("");
+      setDoc(EMPTY_DOC);
+    }
+
     if (!session.capabilities.fs_list) {
       setTodoFiles([]);
       setSelectedFile("");
-      setContent("");
+      setDoc(EMPTY_DOC);
       setLoading(false);
       return;
     }
@@ -81,11 +184,17 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
     try {
       let candidates: string[] = [];
       if (!session.capabilities.fs_search) {
-        const root = await harborApi.listSessionFiles(session.id);
-        candidates = root.entries.filter(entry => !entry.is_dir && entry.name === "TODO.md")
-          .map(entry => entry.rel_path);
+        const root = await harborApi.listSessionFiles(reqSessionId, "", controller.signal);
+        candidates = root.entries
+          .filter((entry) => !entry.is_dir && entry.name === "TODO.md")
+          .map((entry) => entry.rel_path);
       } else {
-        const res = await harborApi.quickOpenSessionFiles(session.id, "todo", 60);
+        const res = await harborApi.quickOpenSessionFiles(
+          reqSessionId,
+          "todo",
+          60,
+          controller.signal,
+        );
         candidates = res.files
           .filter((f) => /(^|\/)todo([^/]*)\.md$/i.test(f))
           .sort((a, b) => {
@@ -96,41 +205,126 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
             return depthA !== depthB ? depthA - depthB : a.localeCompare(b);
           });
       }
+      if (controller.signal.aborted || activeDocRef.current.loadRev !== scanScope.loadRev) return;
       setTodoFiles(candidates);
       if (candidates.length === 0) {
+        activeDocRef.current.path = "";
         setSelectedFile("");
-        setContent("");
+        setDoc(EMPTY_DOC);
         return;
       }
+      const prevSelected = activeDocRef.current.path;
       const nextTarget =
-        selectedFile && candidates.includes(selectedFile) ? selectedFile : candidates[0];
+        prevSelected && candidates.includes(prevSelected) ? prevSelected : candidates[0];
+      if (nextTarget !== activeDocRef.current.path) {
+        activeDocRef.current.path = nextTarget;
+        activeDocRef.current.docRev += 1;
+      }
       setSelectedFile(nextTarget);
-      const readRes = await harborApi.readSessionFile(session.id, nextTarget);
-      setContent(readRes.is_binary ? "" : readRes.content);
+
+      const targetKey = docKey(reqEpoch, reqSessionId, nextTarget);
+      if (!(await waitForPendingWrites(targetKey, controller.signal, scanScope.loadRev))) {
+        return;
+      }
+
+      const readRes = await harborApi.readSessionFile(reqSessionId, nextTarget, controller.signal);
+      if (controller.signal.aborted || activeDocRef.current.loadRev !== scanScope.loadRev) return;
+      if (writeStateByDocRef.current.has(targetKey)) return;
+
+      setDoc({
+        workspaceEpoch: reqEpoch,
+        sessionId: reqSessionId,
+        path: nextTarget,
+        content: readRes.is_binary ? "" : readRes.content,
+        truncated: Boolean(readRes.truncated),
+      });
     } catch (err) {
+      if (controller.signal.aborted || activeDocRef.current.loadRev !== scanScope.loadRev) return;
       setError(err instanceof Error ? err.message : String(err));
-      setContent("");
+      setDoc(EMPTY_DOC);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && activeDocRef.current.loadRev === scanScope.loadRev) {
+        setLoading(false);
+      }
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
     }
-  }, [session.id, session.capabilities.fs_list, session.capabilities.fs_search, selectedFile]);
+  }, [
+    session.id,
+    session.capabilities.fs_list,
+    session.capabilities.fs_search,
+    beginLoadScope,
+    waitForPendingWrites,
+  ]);
 
   useEffect(() => {
     void discoverAndLoad();
-  }, [session.id, refreshSeq]);
+    return () => {
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+      activeDocRef.current.loadRev += 1;
+    };
+  }, [session.id, refreshSeq, discoverAndLoad]);
 
   const loadSpecificFile = async (relPath: string) => {
+    const reqSessionId = session.id;
+    const reqEpoch = useHubStore.getState().workspaceEpoch;
+    const { loadRev } = beginLoadScope(reqEpoch, reqSessionId, relPath);
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+
     setSelectedFile(relPath);
+    setDoc(EMPTY_DOC);
     setLoading(true);
     setError(null);
     try {
-      setContent("");
-      const res = await harborApi.readSessionFile(session.id, relPath);
-      setContent(res.is_binary ? "" : res.content);
+      const targetKey = docKey(reqEpoch, reqSessionId, relPath);
+      if (!(await waitForPendingWrites(targetKey, controller.signal, loadRev))) {
+        return;
+      }
+      const res = await harborApi.readSessionFile(reqSessionId, relPath, controller.signal);
+      if (
+        controller.signal.aborted ||
+        activeDocRef.current.loadRev !== loadRev ||
+        activeDocRef.current.workspaceEpoch !== reqEpoch ||
+        activeDocRef.current.sessionId !== reqSessionId ||
+        activeDocRef.current.path !== relPath
+      ) {
+        return;
+      }
+      if (writeStateByDocRef.current.has(targetKey)) return;
+      setDoc({
+        workspaceEpoch: reqEpoch,
+        sessionId: reqSessionId,
+        path: relPath,
+        content: res.is_binary ? "" : res.content,
+        truncated: Boolean(res.truncated),
+      });
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        activeDocRef.current.loadRev !== loadRev ||
+        activeDocRef.current.workspaceEpoch !== reqEpoch ||
+        activeDocRef.current.sessionId !== reqSessionId ||
+        activeDocRef.current.path !== relPath
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (
+        !controller.signal.aborted &&
+        activeDocRef.current.loadRev === loadRev &&
+        activeDocRef.current.workspaceEpoch === reqEpoch &&
+        activeDocRef.current.sessionId === reqSessionId &&
+        activeDocRef.current.path === relPath
+      ) {
+        setLoading(false);
+      }
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
     }
   };
 
@@ -150,26 +344,85 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
   }, [visibleItems]);
 
   const handleToggleItem = async (item: TodoItem) => {
-    if (!canWrite || !selectedFile || savingLine !== null) return;
-    const lines = content.split("\n");
-    const idx = item.lineNumber - 1;
-    if (idx < 0 || idx >= lines.length) return;
-    const nextMark = item.checked ? " " : "x";
-    lines[idx] = `${item.prefix}[${nextMark}] ${item.text}`;
-    const nextContent = lines.join("\n");
-    setSavingLine(item.lineNumber);
-    setError(null);
-    try {
-      await harborApi.writeSessionFile(session.id, {
-        path: selectedFile,
-        content: nextContent,
-      });
-      setContent(nextContent);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingLine(null);
+    if (!canWrite || isTruncated || !docMatchesTarget) return;
+    const targetSessionId = session.id;
+    const targetPath = selectedFile;
+    const targetEpoch = workspaceEpoch;
+    const targetKey = docKey(targetEpoch, targetSessionId, targetPath);
+    const targetDocRev = activeDocRef.current.docRev;
+
+    let queueEntry = writeStateByDocRef.current.get(targetKey);
+    if (!queueEntry) {
+      queueEntry = {
+        chain: Promise.resolve(),
+        pendingCount: 0,
+        latestContent: doc.content,
+      };
+      writeStateByDocRef.current.set(targetKey, queueEntry);
     }
+    queueEntry.pendingCount += 1;
+    setSavingLineByDoc((prev) => ({ ...prev, [targetKey]: item.lineNumber }));
+    setError(null);
+
+    const runToggle = queueEntry.chain.then(async () => {
+      const lines = queueEntry.latestContent.split("\n");
+      const idx = item.lineNumber - 1;
+      if (idx < 0 || idx >= lines.length) return;
+      const nextMark = lines[idx] && /^(\s*[-*]\s+)\[([ xX])\]/.exec(lines[idx])?.[2].toLowerCase() === "x"
+        ? " "
+        : "x";
+      lines[idx] = `${item.prefix}[${nextMark}] ${item.text}`;
+      const nextContent = lines.join("\n");
+
+      try {
+        await harborApi.writeSessionFile(targetSessionId, {
+          path: targetPath,
+          content: nextContent,
+        });
+        queueEntry.latestContent = nextContent;
+        const stillSameDoc =
+          activeDocRef.current.workspaceEpoch === targetEpoch &&
+          activeDocRef.current.sessionId === targetSessionId &&
+          activeDocRef.current.path === targetPath &&
+          activeDocRef.current.docRev === targetDocRev &&
+          useHubStore.getState().workspaceEpoch === targetEpoch;
+        if (stillSameDoc) {
+          setDoc({
+            workspaceEpoch: targetEpoch,
+            sessionId: targetSessionId,
+            path: targetPath,
+            content: nextContent,
+            truncated: false,
+          });
+        }
+      } catch (err) {
+        const stillSameDoc =
+          activeDocRef.current.workspaceEpoch === targetEpoch &&
+          activeDocRef.current.sessionId === targetSessionId &&
+          activeDocRef.current.path === targetPath &&
+          activeDocRef.current.docRev === targetDocRev &&
+          useHubStore.getState().workspaceEpoch === targetEpoch;
+        if (stillSameDoc) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        queueEntry.pendingCount -= 1;
+        if (queueEntry.pendingCount <= 0) {
+          if (writeStateByDocRef.current.get(targetKey) === queueEntry) {
+            writeStateByDocRef.current.delete(targetKey);
+          }
+          setSavingLineByDoc((prev) => {
+            if (!(targetKey in prev)) return prev;
+            const next = { ...prev };
+            delete next[targetKey];
+            return next;
+          });
+        }
+      }
+    });
+
+    queueEntry.chain = runToggle;
+    await runToggle;
   };
 
   if (loading && !content) {
@@ -181,10 +434,14 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
   }
 
   if (error && !content) {
-    return <div className="empty-state">
-      <div role="alert" className="error-banner">{error}</div>
-      <button type="button" className="mini-toggle-btn" onClick={() => void discoverAndLoad()}>Retry</button>
-    </div>;
+    return (
+      <div className="empty-state">
+        <div role="alert" className="error-banner">{error}</div>
+        <button type="button" className="mini-toggle-btn" onClick={() => void discoverAndLoad()}>
+          Retry
+        </button>
+      </div>
+    );
   }
 
   if (todoFiles.length === 0) {
@@ -195,10 +452,14 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
         <div style={{ fontSize: "var(--ui-text-11-5)", color: "var(--text-muted)", textAlign: "center" }}>
           Add a <code>TODO.md</code> file in your workspace to track tasks here.
         </div>
-        <button type="button" className="mini-toggle-btn" onClick={() => void discoverAndLoad()}>Reload TODO</button>
+        <button type="button" className="mini-toggle-btn" onClick={() => void discoverAndLoad()}>
+          Reload TODO
+        </button>
       </div>
     );
   }
+
+  const canToggle = canWrite && !isTruncated && docMatchesTarget;
 
   return (
     <div className="todo-panel" data-testid="todo-panel">
@@ -262,9 +523,21 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
         </div>
       )}
 
+      {isTruncated && (
+        <div
+          className="error-banner"
+          data-testid="todo-truncated-notice"
+          style={{ marginBottom: 6, fontSize: "var(--ui-text-11-5)" }}
+        >
+          This file exceeds the preview size limit and is shown read-only to prevent truncating later lines. Open it in the editor to modify tasks.
+        </div>
+      )}
+
       {visibleItems.length === 0 ? (
         <div style={{ padding: "14px 8px", color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}>
-          {items.length ? `All ${doneItems.length} checklist items in ${selectedFile} are complete.` : `No checklist items in ${selectedFile}.`}
+          {items.length
+            ? `All ${doneItems.length} checklist items in ${selectedFile} are complete.`
+            : `No checklist items in ${selectedFile}.`}
         </div>
       ) : (
         <div className="todo-sections">
@@ -282,12 +555,18 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
                     <button
                       type="button"
                       className="icon-btn todo-check-btn"
-                      disabled={!canWrite || saving}
+                      disabled={!canToggle || saving}
                       onClick={() => void handleToggleItem(item)}
                       aria-label={
                         item.checked ? `Mark "${label}" incomplete` : `Mark "${label}" complete`
                       }
-                      title={canWrite ? "Toggle checkbox in file" : "Read-only over SSH"}
+                      title={
+                        isTruncated
+                          ? "Read-only: file was truncated at preview limit"
+                          : canWrite
+                            ? "Toggle checkbox in file"
+                            : "Read-only over SSH"
+                      }
                     >
                       {item.checked ? (
                         <CheckSquare size={13} color="var(--status-ok)" />

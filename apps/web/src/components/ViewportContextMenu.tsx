@@ -1,6 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { useOverlayStore } from "../stores/overlayStore";
 
 export function MenuAction({ icon: Icon, children, shortcut, danger, disabled, onClick }: {
   icon: LucideIcon;
@@ -46,6 +47,7 @@ export function ViewportContextMenu({ x, y, onClose, label, children }: {
   }, [x, y]);
 
   useEffect(() => {
+    const unregisterOverlay = useOverlayStore.getState().registerContextMenu();
     const outside = (event: PointerEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) onClose();
     };
@@ -53,6 +55,7 @@ export function ViewportContextMenu({ x, y, onClose, label, children }: {
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("keydown", escape);
     return () => {
+      unregisterOverlay();
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("keydown", escape);
     };

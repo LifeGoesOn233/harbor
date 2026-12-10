@@ -12,6 +12,23 @@ ICON_ROOT="$XDG_DATA_HOME/icons/hicolor"
 DESKTOP_FILE="$APPS_DIR/harbor.desktop"
 DESKTOP_WRAPPER="$BIN_DIR/harbor-desktop"
 CLI_SYMLINK="$BIN_DIR/harbor"
+RELEASE_CLI="$REPO_ROOT/target/release/harbor"
+
+escape_desktop_string() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  printf '%s' "$s"
+}
+
+escape_desktop_exec_arg() {
+  local s="$1"
+  s="${s//\\/\\\\\\\\}"
+  s="${s//\"/\\\\\"}"
+  s="${s//\$/\\\\\$}"
+  s="${s//\`/\\\\\`}"
+  s="${s//%/%%}"
+  printf '"%s"' "$s"
+}
 
 refresh_desktop_caches() {
   if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "$APPS_DIR" ]]; then
@@ -29,8 +46,10 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     "$ICON_ROOT/128x128/apps/harbor.png" \
     "$ICON_ROOT/256x256/apps/harbor.png"
   if [[ -L "$CLI_SYMLINK" ]]; then
-    TARGET="$(readlink -f "$CLI_SYMLINK" 2>/dev/null || true)"
-    if [[ "$TARGET" == "$REPO_ROOT"* ]]; then
+    EXPECTED_CLI="$(readlink -f "$RELEASE_CLI" 2>/dev/null || printf '%s' "$RELEASE_CLI")"
+    RAW_TARGET="$(readlink "$CLI_SYMLINK" 2>/dev/null || true)"
+    RESOLVED_TARGET="$(readlink -f "$CLI_SYMLINK" 2>/dev/null || true)"
+    if [[ "$RAW_TARGET" == "$RELEASE_CLI" || ( -n "$RESOLVED_TARGET" && "$RESOLVED_TARGET" == "$EXPECTED_CLI" ) ]]; then
       rm -f "$CLI_SYMLINK"
     fi
   fi
@@ -42,7 +61,6 @@ fi
 ELECTRON_BIN="$REPO_ROOT/apps/desktop/node_modules/electron/dist/electron"
 WEB_DIST="$REPO_ROOT/apps/web/dist/index.html"
 RELEASE_DAEMON="$REPO_ROOT/target/release/harbor-daemon"
-RELEASE_CLI="$REPO_ROOT/target/release/harbor"
 
 for required in "$ELECTRON_BIN" "$WEB_DIST" "$RELEASE_DAEMON"; do
   if [[ ! -e "$required" ]]; then
@@ -104,8 +122,8 @@ Type=Application
 Name=Harbor
 GenericName=Agent Development Environment
 Comment=Agent-First ADE for TUI coding agents, multi-repo review, and remote workspaces
-TryExec=${DESKTOP_WRAPPER}
-Exec=${DESKTOP_WRAPPER} %U
+TryExec=$(escape_desktop_string "$DESKTOP_WRAPPER")
+Exec=$(escape_desktop_exec_arg "$DESKTOP_WRAPPER") %U
 Icon=harbor
 Terminal=false
 Categories=Development;IDE;

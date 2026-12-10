@@ -1,7 +1,8 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { harborApi } from "../api/client";
 import { browseDirectory, canBrowseDirectory } from "../api/desktopPaths";
 import type { NodeRef, Project, SaveSshHostRequest, SshHostEntry } from "../generated";
+import { useHubStore } from "../stores/hubStore";
 import { SshTargetPicker } from "./SshTargetPicker";
 
 export type ProjectInitMode = "empty" | "local" | "ssh" | "remote_daemon";
@@ -47,6 +48,13 @@ export function CreateProjectModal({
   const [nodeEndpoint, setNodeEndpoint] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const openSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (open) {
+      openSeqRef.current += 1;
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -67,6 +75,8 @@ export function CreateProjectModal({
     e.preventDefault();
     if (mode !== "empty" && !path.trim()) return;
     if (mode === "empty" && !name.trim()) return;
+    const submitEpoch = useHubStore.getState().workspaceEpoch;
+    const submitSeq = openSeqRef.current;
     setSubmitting(true);
     setError(null);
     try {
@@ -79,17 +89,30 @@ export function CreateProjectModal({
               node: buildProjectNodeRef(mode, sshHost, nodeEndpoint),
             };
       const created = await harborApi.registerProject(payload);
+      if (submitEpoch !== useHubStore.getState().workspaceEpoch) return;
       setPaths({});
       setName("");
       setSshHost("");
       setNodeEndpoint("");
       setMode("local");
       await onCreated(created);
-      onClose();
+      if (
+        submitEpoch === useHubStore.getState().workspaceEpoch &&
+        submitSeq === openSeqRef.current
+      ) {
+        onClose();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (
+        submitEpoch === useHubStore.getState().workspaceEpoch &&
+        submitSeq === openSeqRef.current
+      ) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSubmitting(false);
+      if (submitSeq === openSeqRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 

@@ -58,7 +58,7 @@ export type PreviewTarget =
   | { kind: "file"; data: FsReadResponse }
   | { kind: "diff"; data: GitDiffResponse; structured?: GitStructuredDiffResponse | null };
 
-interface PreviewStageProps {
+export interface PreviewStageProps {
   target: PreviewTarget | null;
   loading: boolean;
   error: string | null;
@@ -83,11 +83,12 @@ interface PreviewStageProps {
     relPath: string,
     opts?: { startLine?: number; endLine?: number },
   ) => void;
-  hideTabBar?: boolean;
   embeddedHeader?: boolean;
   headerActionsHost?: HTMLDivElement | null;
   onPinTab?: () => void;
-  onClose?: () => void;
+  draftContent?: string | null;
+  editing?: boolean;
+  onDraftChange?: (draftContent: string | null, editing: boolean) => void;
 }
 
 const PREVIEW_LINE_STEP = DEFAULT_PREVIEW_VISIBLE_LINES;
@@ -201,6 +202,9 @@ export const PreviewStage = memo(function PreviewStage({
   embeddedHeader = false,
   headerActionsHost = null,
   onPinTab,
+  draftContent: propDraftContent,
+  editing: propEditing,
+  onDraftChange,
 }: PreviewStageProps) {
   const [copied, setCopied] = useState(false);
   const [sent, setSent] = useState(false);
@@ -209,25 +213,47 @@ export const PreviewStage = memo(function PreviewStage({
   const [reviewSent, setReviewSent] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const [mediaLoadErr, setMediaLoadErr] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [draftContent, setDraftContent] = useState("");
+  const [localEditing, setLocalEditing] = useState(false);
+  const [localDraftContent, setLocalDraftContent] = useState("");
+  const isControlledDraft = Boolean(onDraftChange);
+  const editing = isControlledDraft ? Boolean(propEditing) : localEditing;
+  const draftContent = isControlledDraft ? (propDraftContent ?? "") : localDraftContent;
+  const setEditingState = useCallback(
+    (nextEditing: boolean, nextDraft?: string) => {
+      if (onDraftChange) {
+        onDraftChange(nextDraft ?? propDraftContent ?? null, nextEditing);
+      } else {
+        setLocalEditing(nextEditing);
+        if (nextDraft !== undefined) {
+          setLocalDraftContent(nextDraft);
+        }
+      }
+    },
+    [onDraftChange, propDraftContent],
+  );
+  const setDraftText = useCallback(
+    (nextText: string) => {
+      if (onDraftChange) {
+        onDraftChange(nextText, true);
+      } else {
+        setLocalDraftContent(nextText);
+      }
+    },
+    [onDraftChange],
+  );
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [lineChanges, setLineChanges] = useState<GitFileLineChangesResponse | null>(null);
   const [lineChangesRev, setLineChangesRev] = useState(0);
   const [annotatingRef, setAnnotatingRef] = useState<string | null>(null);
   const [annotationDraft, setAnnotationDraft] = useState("");
-  const [localAnnotationsMap, setLocalAnnotationsMap] = useState<
-    Record<string, PreviewAnnotation[]>
-  >({});
   const [contextMenu, setContextMenu] = useState<SendToSessionContextMenuState | null>(null);
 
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const restoringScrollRef = useRef(false);
   const lastScrolledSeqRef = useRef(0);
 
-  const sessionKey = session?.id ?? "__none__";
-  const annotations = propAnnotations ?? (localAnnotationsMap[sessionKey] ?? []);
+  const annotations = propAnnotations ?? [];
 
   const { selStart, selEnd, visibleLines } = viewMeta;
   const fileContent = target?.kind === "file" ? target.data.content : "";
@@ -293,10 +319,12 @@ export const PreviewStage = memo(function PreviewStage({
 
   useEffect(() => {
     setMediaLoadErr(false);
-    setEditing(false);
+    if (!isControlledDraft) {
+      setLocalEditing(false);
+    }
     setSaveError(null);
     setContextMenu(null);
-  }, [viewKey, rawFileUrl]);
+  }, [viewKey, rawFileUrl, isControlledDraft]);
 
   useEffect(() => {
     if (
@@ -411,7 +439,7 @@ export const PreviewStage = memo(function PreviewStage({
         path: target.data.rel_path,
         content: draftContent,
       });
-      setEditing(false);
+      setEditingState(false, "");
       setLineChangesRev((r) => r + 1);
       onPinTab?.();
       onFileSaved?.(res.rel_path, draftContent, res.size);
@@ -420,7 +448,7 @@ export const PreviewStage = memo(function PreviewStage({
     } finally {
       setSaving(false);
     }
-  }, [session, target, saving, draftContent, onPinTab, onFileSaved]);
+  }, [session, target, saving, draftContent, onPinTab, onFileSaved, setEditingState]);
 
   const handleViewerScroll = () => {
     if (restoringScrollRef.current || !viewerRef.current) return;
@@ -551,27 +579,13 @@ export const PreviewStage = memo(function PreviewStage({
       refString: nextRef,
       comment,
     };
-    if (onAddAnnotation) {
-      onAddAnnotation(item);
-    } else {
-      setLocalAnnotationsMap((prev) => ({
-        ...prev,
-        [sessionKey]: [...(prev[sessionKey] ?? []), item],
-      }));
-    }
+    onAddAnnotation?.(item);
     setAnnotatingRef(null);
     setAnnotationDraft("");
   };
 
   const removeAnnotation = (id: string) => {
-    if (onRemoveAnnotation) {
-      onRemoveAnnotation(id);
-    } else {
-      setLocalAnnotationsMap((prev) => ({
-        ...prev,
-        [sessionKey]: (prev[sessionKey] ?? []).filter((a) => a.id !== id),
-      }));
-    }
+    onRemoveAnnotation?.(id);
   };
 
   const handleSendAllReview = async () => {
@@ -798,9 +812,8 @@ export const PreviewStage = memo(function PreviewStage({
           className="icon-btn"
           onClick={() => {
             onPinTab?.();
-            setDraftContent(fileContent);
             setSaveError(null);
-            setEditing(true);
+            setEditingState(true, fileContent);
           }}
           aria-label="Edit"
           title="Edit file in CodeMirror"
@@ -827,7 +840,7 @@ export const PreviewStage = memo(function PreviewStage({
             className="icon-btn"
             disabled={saving}
             onClick={() => {
-              setEditing(false);
+              setEditingState(false);
               setSaveError(null);
             }}
             title="Discard changes and exit editor"
@@ -1013,7 +1026,7 @@ export const PreviewStage = memo(function PreviewStage({
             selEnd={selEnd}
             scrollToLineReq={scrollToLineReq}
             initialScrollTop={initialScrollTop}
-            onChange={setDraftContent}
+            onChange={setDraftText}
             onSave={() => void handleSaveFile()}
             onTextSelection={(start, end) => onUpdateViewMeta({ selStart: start, selEnd: end })}
             onLineClick={handleLineClick}

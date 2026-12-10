@@ -228,4 +228,191 @@ describe("api client daemon profiles", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("derives hubScopeKey cleanly for default vs custom hubs", async () => {
+    vi.resetModules();
+    const { hubScopeKey } = await import("./hubProfiles");
+    expect(hubScopeKey({ id: "default", url: "" })).toBe("");
+    expect(hubScopeKey({ id: "remote-1", url: "https://hub.example.com/" })).toBe(
+      ":https://hub.example.com",
+    );
+  });
+
+  it("propagates caller AbortSignal and parses API error responses in HubApiClient", async () => {
+    vi.resetModules();
+    const capturedSignals: Array<AbortSignal | null | undefined> = [];
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedSignals.push(init?.signal);
+      if (init?.signal?.aborted) {
+        throw new DOMException("The operation was aborted", "AbortError");
+      }
+      return new Response(JSON.stringify({ message: "project locked" }), {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { HubApiClient } = await import("./hubClient");
+      const api = new HubApiClient(() => "http://127.0.0.1:4321");
+
+      const controller = new AbortController();
+      const promise = api.readSessionFile("s1", "README.md", controller.signal);
+      await expect(promise).rejects.toThrow("project locked");
+      expect(capturedSignals[0]).toBeDefined();
+
+      const aborted = new AbortController();
+      aborted.abort();
+      await expect(api.listProjects(aborted.signal)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      expect(capturedSignals[1]?.aborted).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("applies exponential backoff, Ping/Pong timeouts, and offline PTY input buffering", async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+
+    class FakeWs {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      static instances: FakeWs[] = [];
+
+      readyState = FakeWs.CONNECTING;
+      binaryType = "blob";
+      sent: Array<string | ArrayBuffer> = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string | ArrayBuffer }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+
+      constructor(_url: string) {
+        FakeWs.instances.push(this);
+      }
+
+      send(data: string | ArrayBuffer) {
+        this.sent.push(data);
+      }
+
+      close() {
+        if (this.readyState === FakeWs.CLOSED) return;
+        this.readyState = FakeWs.CLOSED;
+        this.onclose?.();
+      }
+    }
+
+    vi.stubGlobal("WebSocket", FakeWs);
+    try {
+      const { HubWsClient } = await import("./hubWs");
+      const { SUPPORTED_PROTOCOL_VERSION } = await import("./hubProfiles");
+
+      const client = new HubWsClient(() => "ws://127.0.0.1:4321/ws", {
+        pingIntervalMs: 1000,
+        pongTimeoutMs: 500,
+        reconnectInitialMs: 500,
+        reconnectMaxMs: 4000,
+      });
+
+      const warnings: Array<{ sessionId: string; message: string }> = [];
+      const unsubWarn = client.onInputWarning((sessionId, message) =>
+        warnings.push({ sessionId, message }),
+      );
+
+      client.ensureConnected();
+      expect(FakeWs.instances).toHaveLength(1);
+
+      // Reject unversioned offline input, buffer generation-bound inputs, and drop oldest after 64 chunks.
+      const sid = "00000000-0000-0000-0000-000000000077";
+      client.sendPtyInput(sid, "unsafe");
+      expect(warnings.some((w) => w.message.includes("without process identity"))).toBe(true);
+
+      for (let i = 0; i < 66; i++) {
+        client.sendPtyInput(sid, `k${i}`, "gen-1");
+      }
+      expect(warnings.some((w) => w.message.includes("buffering terminal input"))).toBe(true);
+      expect(warnings.some((w) => w.message.includes("oldest keystrokes were dropped"))).toBe(true);
+
+      // Drop first socket before Hello -> reconnect waits 500ms, then 1000ms on second drop.
+      FakeWs.instances[0]!.close();
+      await vi.advanceTimersByTimeAsync(499);
+      expect(FakeWs.instances).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeWs.instances).toHaveLength(2);
+
+      FakeWs.instances[1]!.close();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(FakeWs.instances).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeWs.instances).toHaveLength(3);
+
+      // Complete Hello on third socket -> buffered inputs remain held until generation verification.
+      const ws3 = FakeWs.instances[2]!;
+      ws3.readyState = FakeWs.OPEN;
+      ws3.onopen?.();
+      ws3.onmessage?.({
+        data: JSON.stringify({
+          type: "hello",
+          version: "0.2.1",
+          protocol_version: SUPPORTED_PROTOCOL_VERSION,
+        }),
+      });
+      expect(ws3.sent.filter((item) => item instanceof ArrayBuffer)).toHaveLength(0);
+
+      // Verify matching generation replays the 64 buffered chunks cleanly.
+      client.flushOfflineInputs(new Map([[sid, "gen-1"]]));
+      const binaryInputs = ws3.sent.filter((item) => item instanceof ArrayBuffer);
+      expect(binaryInputs).toHaveLength(64);
+
+      // Matching Ping timestamp keeps socket alive on Pong; binary PTY output must NOT satisfy Pong timeout.
+      await vi.advanceTimersByTimeAsync(1000);
+      const pingMsg = ws3.sent.find(
+        (item): item is string => typeof item === "string" && item.includes('"type":"ping"'),
+      );
+      expect(pingMsg).toBeDefined();
+      const pingTs = (JSON.parse(pingMsg!) as { timestamp_ms: number }).timestamp_ms;
+      ws3.onmessage?.({ data: JSON.stringify({ type: "pong", timestamp_ms: pingTs }) });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(ws3.readyState).toBe(FakeWs.OPEN);
+
+      // Next Ping without Pong must still close even if binary PTY frames keep arriving.
+      await vi.advanceTimersByTimeAsync(400);
+      const binOut = new Uint8Array(18);
+      binOut[0] = 0x01;
+      ws3.onmessage?.({ data: binOut.buffer });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(ws3.readyState).toBe(FakeWs.CLOSED);
+
+      // Reconnect again and verify different generation discards offline buffer with warning.
+      client.sendPtyInput(sid, "stale-enter\r", "gen-old");
+      await vi.advanceTimersByTimeAsync(500);
+      const ws4 = FakeWs.instances[3]!;
+      ws4.readyState = FakeWs.OPEN;
+      ws4.onopen?.();
+      ws4.onmessage?.({
+        data: JSON.stringify({
+          type: "hello",
+          version: "0.2.1",
+          protocol_version: SUPPORTED_PROTOCOL_VERSION,
+        }),
+      });
+      client.flushOfflineInputs(new Map([[sid, "gen-new"]]));
+      expect(ws4.sent.filter((item) => item instanceof ArrayBuffer)).toHaveLength(0);
+      expect(
+        warnings.some((w) =>
+          w.message.includes("terminal process restarted or stopped while disconnected"),
+        ),
+      ).toBe(true);
+
+      unsubWarn();
+      client.disconnect(true);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
 });

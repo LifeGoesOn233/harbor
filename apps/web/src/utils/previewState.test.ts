@@ -4,12 +4,13 @@ import {
   EMPTY_PREVIEW_VIEW,
   descriptorShortLabel,
   descriptorsEqual,
-  loadPersistedPreviews,
+  loadPersistedPreviewEntries,
   previewDescriptorKey,
+  previewEntryId,
   previewTargetsEqual,
-  savePersistedPreviews,
+  savePersistedPreviewEntries,
   type PreviewDescriptor,
-  type SessionPreviewState,
+  type PreviewDocumentEntry,
 } from "./previewState";
 
 describe("previewState", () => {
@@ -107,80 +108,43 @@ describe("previewState", () => {
     expect(previewTargetsEqual(diffA, diffB)).toBe(false);
   });
 
-  it("round-trips persisted previews with scrollMap, scope isolation, and sanitization", () => {
-    const readmeDesc: PreviewDescriptor = { kind: "file", relPath: "README.md" };
-    const appDesc: PreviewDescriptor = { kind: "file", relPath: "src/App.tsx" };
-    const diffDesc: PreviewDescriptor = {
-      kind: "diff",
-      repoRelPath: ".",
-      filePath: "src/App.tsx",
-      staged: false,
-    };
-
-    const tabs = [readmeDesc, appDesc, diffDesc].map((descriptor, idx) => ({
-      key: previewDescriptorKey(descriptor)!,
-      descriptor,
-      target: null,
-      loading: false,
-      error: null,
-      view: {
-        ...EMPTY_PREVIEW_VIEW,
-        scrollTop: idx * 25,
-        visibleLines: DEFAULT_PREVIEW_VISIBLE_LINES + idx,
-        ...(descriptor.kind === "file" ? { markdownView: "source" as const } : { diffMode: "split" as const }),
-      },
-    }));
-
-    const map: Record<string, SessionPreviewState> = {
-      __none__: {
-        open: true,
+  it("round-trips >12 preview entries per session without truncation, migrates legacy entries, and preserves scope isolation", () => {
+    const entries: Record<string, PreviewDocumentEntry> = {};
+    const scrollMap: Record<string, number> = {};
+    for (let i = 0; i < 15; i++) {
+      const desc: PreviewDescriptor = { kind: "file", relPath: `src/file-${i}.ts` };
+      const key = previewDescriptorKey(desc)!;
+      const id = previewEntryId("s1", key);
+      entries[id] = {
+        sessionId: "s1",
+        previewKey: key,
+        descriptor: desc,
         target: null,
-        descriptor: appDesc,
-        loading: false,
-        error: null,
-        view: EMPTY_PREVIEW_VIEW,
-      },
-      s1: {
-        open: true,
-        target: null,
-        descriptor: diffDesc,
         loading: false,
         error: null,
         view: {
           ...EMPTY_PREVIEW_VIEW,
-          scrollTop: 50,
-          selStart: 10,
-          selEnd: 20,
-          diffMode: "split",
+          scrollTop: i * 10,
+          visibleLines: DEFAULT_PREVIEW_VISIBLE_LINES + i,
+          markdownView: "source",
         },
-        tabs,
-        activeTabKey: previewDescriptorKey(diffDesc),
-      },
-    };
+        draftContent: null,
+        editing: false,
+      };
+      scrollMap[id] = i * 20;
+    }
 
-    savePersistedPreviews(
-      map,
-      {
-        [`s1::${previewDescriptorKey(readmeDesc)}`]: 120,
-        [`s1::${previewDescriptorKey(diffDesc)}`]: 420,
-      },
-      "::hub-a",
-    );
+    savePersistedPreviewEntries(entries, scrollMap, ":hub-a");
+    expect(loadPersistedPreviewEntries(":hub-b")).toEqual({});
 
-    expect(loadPersistedPreviews("::hub-b")).toEqual({});
+    const loaded = loadPersistedPreviewEntries(":hub-a");
+    expect(Object.keys(loaded)).toHaveLength(15);
+    expect(loaded[previewEntryId("s1", "file::src/file-0.ts")]?.view.scrollTop).toBe(0);
+    expect(loaded[previewEntryId("s1", "file::src/file-14.ts")]?.view.scrollTop).toBe(280);
 
-    const loaded = loadPersistedPreviews("::hub-a");
-    expect(loaded.__none__).toBeUndefined();
-    expect(loaded.s1.open).toBe(true);
-    expect(loaded.s1.descriptor).toEqual(diffDesc);
-    expect(loaded.s1.view.scrollTop).toBe(420);
-    expect(loaded.s1.view.diffMode).toBe("split");
-    expect(loaded.s1.tabs?.map((t) => t.descriptor)).toEqual([readmeDesc, appDesc, diffDesc]);
-    expect(loaded.s1.tabs?.[0]?.view.scrollTop).toBe(120);
-    expect(loaded.s1.tabs?.[2]?.view.scrollTop).toBe(420);
-
+    // Legacy v1 shape with top-level descriptor and malformed entries migrates cleanly.
     window.localStorage.setItem(
-      "harbor.sessionPreviews.v1::hub-a",
+      "harbor.sessionPreviews.v1:hub-a",
       JSON.stringify({
         bad0: "not-an-object",
         bad1: { open: true, descriptor: { kind: "file", relPath: "" }, view: null },
@@ -191,11 +155,9 @@ describe("previewState", () => {
         },
       }),
     );
-    const sanitized = loadPersistedPreviews("::hub-a");
-    expect(sanitized.bad0).toBeUndefined();
-    expect(sanitized.bad1?.open).toBe(false);
-    expect(sanitized.bad1?.descriptor).toBeNull();
-    expect(sanitized.s2.view).toEqual({
+    const sanitized = loadPersistedPreviewEntries(":hub-a");
+    expect(Object.keys(sanitized)).toEqual([previewEntryId("s2", "file::notes.md")]);
+    expect(sanitized[previewEntryId("s2", "file::notes.md")]?.view).toEqual({
       scrollTop: 0,
       visibleLines: DEFAULT_PREVIEW_VISIBLE_LINES,
       selStart: null,

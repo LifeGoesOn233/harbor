@@ -29,6 +29,7 @@ import { containTerminalIme } from "../utils/terminalIme";
 import { fitTerminalSafely } from "../utils/terminalFit";
 import { shouldBypassTerminalKeyEvent } from "../utils/shortcuts";
 import { displayState, sessionExitCode } from "../utils/sessionStatus";
+import { selectHasBlockingOverlay, useOverlayStore } from "../stores/overlayStore";
 import { getTerminalTheme } from "../utils/terminalThemes";
 
 interface TerminalPaneProps {
@@ -512,7 +513,7 @@ export const TerminalPane = memo(function TerminalPane({
       if (ev.key === "Enter" && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
         if (!isStoppedRef.current) {
-          harborWs.sendPtyInput(session.id, "\x1b\r");
+          harborWs.sendPtyInput(session.id, "\x1b\r", sessionRef.current.facts.generation);
         }
         return false;
       }
@@ -530,7 +531,11 @@ export const TerminalPane = memo(function TerminalPane({
             ?.readText()
             .then((txt) => {
               if (txt) {
-                harborWs.sendPtyInput(session.id, `\x1b[200~${txt}\x1b[201~`);
+                harborWs.sendPtyInput(
+                  session.id,
+                  `\x1b[200~${txt}\x1b[201~`,
+                  sessionRef.current.facts.generation,
+                );
               }
             })
             .catch(() => {});
@@ -567,6 +572,11 @@ export const TerminalPane = memo(function TerminalPane({
         showTempToast(evt.message);
       }
     });
+    const inputWarnUnsub = harborWs.onInputWarning((sid, msg) => {
+      if (sid === session.id) {
+        showTempToast(msg);
+      }
+    });
 
     const dataDisposable = term.onData((input) => {
       if (isStoppedRef.current) return;
@@ -574,7 +584,7 @@ export const TerminalPane = memo(function TerminalPane({
       if (replayWriteInFlightRef.current > 0 && TERMINAL_QUERY_REPLY_RE.test(input)) {
         return;
       }
-      harborWs.sendPtyInput(session.id, input);
+      harborWs.sendPtyInput(session.id, input, sessionRef.current.facts.generation);
     });
 
     const keyDisposable = term.onKey(() => {
@@ -670,6 +680,7 @@ export const TerminalPane = memo(function TerminalPane({
       readers.delete(session.id);
       sizes.delete(session.id);
       inputErrorUnsub();
+      inputWarnUnsub();
       releaseWebgl(session.id);
       ro.disconnect();
       screen?.removeEventListener("mousedown", reserveLinkPress);
@@ -740,7 +751,7 @@ export const TerminalPane = memo(function TerminalPane({
         }
         savedScrollTopRef.current = null;
       }
-      if (focusedRef.current) {
+      if (focusedRef.current && !selectHasBlockingOverlay(useOverlayStore.getState())) {
         termRef.current?.focus();
       }
     };
@@ -760,7 +771,7 @@ export const TerminalPane = memo(function TerminalPane({
   }, [visible, isStopped, session.id, session.created_at, fitAndResize, ensureSubscribed]);
 
   useEffect(() => {
-    if (visible && focused) {
+    if (visible && focused && !selectHasBlockingOverlay(useOverlayStore.getState())) {
       termRef.current?.focus();
     }
   }, [visible, focused]);
@@ -819,7 +830,11 @@ export const TerminalPane = memo(function TerminalPane({
     e.stopPropagation();
     try {
       const saved = await harborApi.pasteSessionImage(session.id, file);
-      harborWs.sendPtyInput(session.id, `${shellQuotePath(saved.path)} `);
+      harborWs.sendPtyInput(
+        session.id,
+        `${shellQuotePath(saved.path)} `,
+        sessionRef.current.facts.generation,
+      );
       showTempToast(`Injected screenshot: ${saved.path}`);
     } catch (err) {
       showTempToast(err instanceof Error ? err.message : "Failed to paste screenshot");
@@ -848,7 +863,11 @@ export const TerminalPane = memo(function TerminalPane({
       }
     }
     if (injected.length > 0) {
-      harborWs.sendPtyInput(session.id, `${injected.join(" ")} `);
+      harborWs.sendPtyInput(
+        session.id,
+        `${injected.join(" ")} `,
+        sessionRef.current.facts.generation,
+      );
       showTempToast(`Injected ${injected.length} dropped path(s)`);
     }
   };
@@ -883,7 +902,11 @@ export const TerminalPane = memo(function TerminalPane({
     try {
       const txt = await navigator.clipboard?.readText();
       if (txt) {
-        harborWs.sendPtyInput(session.id, `\x1b[200~${txt}\x1b[201~`);
+        harborWs.sendPtyInput(
+          session.id,
+          `\x1b[200~${txt}\x1b[201~`,
+          sessionRef.current.facts.generation,
+        );
         termRef.current?.focus();
       }
     } catch {

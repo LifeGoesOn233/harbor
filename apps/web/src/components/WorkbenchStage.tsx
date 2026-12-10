@@ -22,12 +22,14 @@ import {
   X,
 } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type DragEvent,
   type MutableRefObject,
   type ReactNode,
 } from "react";
@@ -36,14 +38,8 @@ import type { AgentPreset, Project, SessionLocation, SessionSummary } from "../g
 import { AgentPresetIcon } from "./icons/AgentPresetIcon";
 import { FileTypeIcon } from "./icons/FileTypeIcon";
 import type { AppearanceSettings } from "../utils/appearance";
-import {
-  descriptorShortLabel,
-  EMPTY_PREVIEW_VIEW,
-  EMPTY_SESSION_PREVIEW,
-  type PreviewAnnotation,
-  type PreviewViewMeta,
-  type SessionPreviewState,
-} from "../utils/previewState";
+import { descriptorShortLabel, previewEntryId } from "../utils/previewState";
+import { computeMountedTerminalIds } from "../utils/terminalPool";
 import {
   activeTabInPane,
   listPanes,
@@ -55,10 +51,125 @@ import {
   type WorkbenchDragPayload,
   type WorkbenchTab,
 } from "../utils/workbenchLayout";
-import { PreviewStage } from "./PreviewStage";
+import { usePreviewStore } from "../stores/previewStore";
+import { useWorkbenchStore } from "../stores/workbenchStore";
+import { PreviewPaneHost } from "./PreviewPaneHost";
 import { needsAttention, useDisplayState } from "../utils/sessionStatus";
 import { SessionStateGlyph, SessionStatePill, sessionStateDescription } from "./SessionStateBadge";
 import { TerminalPane } from "./TerminalPane";
+
+interface PreviewTabButtonProps {
+  paneId: string;
+  tab: Extract<WorkbenchTab, { kind: "preview" }>;
+  isActive: boolean;
+  isDraggingThis: boolean;
+  hasDragPayload: boolean;
+  onDragStart: (e: DragEvent<HTMLDivElement>) => void;
+  onDragEnter: (e: DragEvent<HTMLDivElement>) => void;
+  onDragOver: (e: DragEvent<HTMLDivElement>) => void;
+  onDrop: (e: DragEvent<HTMLDivElement>) => void;
+  onDragEnd: () => void;
+  onFocus: () => void;
+  onPin: () => void;
+  onClose: () => void;
+  onContextMenu: (x: number, y: number) => void;
+}
+
+const PreviewTabButton = memo(function PreviewTabButton({
+  tab,
+  isActive,
+  isDraggingThis,
+  onDragStart,
+  onDragEnter,
+  onDragOver,
+  onDrop,
+  onDragEnd,
+  onFocus,
+  onPin,
+  onClose,
+  onContextMenu,
+}: PreviewTabButtonProps) {
+  const fileSize = usePreviewStore((s) => {
+    const t = s.entries[previewEntryId(tab.sessionId, tab.previewKey)]?.target;
+    return t?.kind === "file" ? t.data.size : null;
+  });
+  const label = descriptorShortLabel(tab.descriptor);
+  const isEphemeral = Boolean(tab.isPreview);
+  const sizeText = fileSize !== null ? ` (${(fileSize / 1024).toFixed(1)} KB)` : "";
+  const fullTitle =
+    (tab.descriptor.kind === "file"
+      ? tab.descriptor.relPath
+      : `${tab.descriptor.repoRelPath}${tab.descriptor.filePath ? `/${tab.descriptor.filePath}` : ""}`) +
+    sizeText +
+    (isEphemeral ? " (Preview — double-click to keep open)" : "");
+
+  return (
+    <div
+      tabIndex={0}
+      draggable
+      role="tab"
+      aria-selected={isActive}
+      className={`tab-btn wb-tab-preview ${isActive ? "active" : ""} ${isEphemeral ? "wb-tab-ephemeral" : ""} ${isDraggingThis ? "dragging" : ""}`}
+      data-preview-tab={tab.previewKey}
+      data-pane-tab={tab.id}
+      data-tab-preview={isEphemeral ? "true" : "false"}
+      onDragStart={onDragStart}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDrop={onDrop}
+      onDragEnd={onDragEnd}
+      onClick={(e) => {
+        e.stopPropagation();
+        onFocus();
+      }}
+      onDoubleClick={(e) => {
+        if (!isEphemeral) return;
+        e.stopPropagation();
+        onPin();
+      }}
+      onAuxClick={(e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onFocus();
+        onContextMenu(e.clientX, e.clientY);
+      }}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onFocus();
+        }
+      }}
+      title={fullTitle}
+    >
+      {tab.descriptor.kind === "diff" ? (
+        <GitCompareArrows size={12} color="var(--status-warn)" />
+      ) : (
+        <FileTypeIcon path={tab.descriptor.relPath} size={13} />
+      )}
+      <span className="tree-name">{label}</span>
+      <button
+        type="button"
+        className="icon-btn tab-close-btn"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClose();
+        }}
+        aria-label={`Close ${label}`}
+        title={`Close ${label}`}
+      >
+        <X size={11} />
+      </button>
+    </div>
+  );
+});
 
 interface TerminalSlotProps {
   sessionId: string;
@@ -130,10 +241,6 @@ export interface WorkbenchStageProps {
   appearance: AppearanceSettings;
   presets: AgentPreset[];
   spawnError: string | null;
-  sessionPreviews: Record<string, SessionPreviewState>;
-  previewScrollMap: Record<string, number>;
-  scrollToLineReq: { line: number; seq: number } | null;
-  annotationsBySession: Record<string, PreviewAnnotation[]>;
   dragPayload: WorkbenchDragPayload | null;
   onDragStartTab: (fromPaneId: string, tabId: string) => void;
   onDragEnd: () => void;
@@ -168,17 +275,8 @@ export interface WorkbenchStageProps {
   onOpenFileLink: (
     session: SessionSummary,
     relPath: string,
-    opts?: { startLine?: number; endLine?: number },
+    opts?: { startLine?: number; endLine?: number; pin?: boolean },
   ) => void;
-  onPreviewFileSaved: (sessionId: string, relPath: string, nextContent: string, newSize: number) => void;
-  onAddAnnotation: (sessionKey: string, annotation: PreviewAnnotation) => void;
-  onRemoveAnnotation: (sessionKey: string, id: string) => void;
-  onUpdatePreviewViewMeta: (
-    sessionId: string,
-    previewKey: string,
-    patch: Partial<PreviewViewMeta>,
-  ) => void;
-  onPreviewScrollChange: (sessionId: string, previewKey: string, scrollTop: number) => void;
   onToggleDiffStaged: (
     sessionId: string,
     repoRelPath: string,
@@ -227,10 +325,6 @@ export function WorkbenchStage({
   appearance,
   presets,
   spawnError,
-  sessionPreviews,
-  previewScrollMap,
-  scrollToLineReq,
-  annotationsBySession,
   dragPayload,
   onDragStartTab,
   onDragEnd,
@@ -254,15 +348,12 @@ export function WorkbenchStage({
   onOpenNewSessionModal,
   onOpenAddProjectModal,
   onOpenFileLink,
-  onPreviewFileSaved,
-  onAddAnnotation,
-  onRemoveAnnotation,
-  onUpdatePreviewViewMeta,
-  onPreviewScrollChange,
   onToggleDiffStaged,
   onSendToTui,
   onSendToSession,
 }: WorkbenchStageProps) {
+  const allLayouts = useWorkbenchStore((s) => s.layouts);
+
   const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null);
   const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([]);
   const [editingTab, setEditingTab] = useState<{ id: string; value: string } | null>(null);
@@ -311,7 +402,10 @@ export function WorkbenchStage({
     [sessions],
   );
 
-  const menuFileOwner = tabContextMenu ? sessionMap.get(tabContextMenu.tab.sessionId) : undefined;
+  const menuFileOwner =
+    tabContextMenu && tabContextMenu.tab.kind !== "surface"
+      ? sessionMap.get(tabContextMenu.tab.sessionId)
+      : undefined;
 
   const liveProjectSessions = useMemo(
     () => sessions.filter((s) => isSessionLive(s)),
@@ -326,11 +420,10 @@ export function WorkbenchStage({
 
   const handleTerminalFocus = useCallback(
     (sessionId: string) => {
-      const locPane = panesRef.current.find(
-        (p) =>
-          activeTabInPane(p)?.kind === "terminal" &&
-          activeTabInPane(p)?.sessionId === sessionId,
-      );
+      const locPane = panesRef.current.find((p) => {
+        const act = activeTabInPane(p);
+        return act?.kind === "terminal" && act.sessionId === sessionId;
+      });
       if (locPane) {
         onFocusPane(locPane.id);
       }
@@ -347,11 +440,10 @@ export function WorkbenchStage({
 
   const handleTerminalSplit = useCallback(
     (sessionId: string, dir: SplitDirection) => {
-      const locPane = panesRef.current.find(
-        (p) =>
-          activeTabInPane(p)?.kind === "terminal" &&
-          activeTabInPane(p)?.sessionId === sessionId,
-      );
+      const locPane = panesRef.current.find((p) => {
+        const act = activeTabInPane(p);
+        return act?.kind === "terminal" && act.sessionId === sessionId;
+      });
       onSplitPane(locPane?.id ?? focusedPaneIdRef.current, dir);
     },
     [onSplitPane],
@@ -401,36 +493,53 @@ export function WorkbenchStage({
     }
   }, [dragPayload]);
 
-  useEffect(() => {
-    setMountedSessionIds((prev) => {
-      const aliveIds = new Set(allSessions.map((s) => s.id));
-      const next = prev.filter((id) => aliveIds.has(id));
-      let changed = next.length !== prev.length;
-      for (const sid of visibleSessionIds) {
-        if (aliveIds.has(sid) && !next.includes(sid)) {
-          next.push(sid);
-          changed = true;
+  const openTabSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const projLayout of Object.values(allLayouts)) {
+      for (const pane of listPanes(projLayout.root)) {
+        for (const tab of pane.tabs) {
+          if (tab.kind === "terminal") {
+            ids.add(tab.sessionId);
+          }
         }
       }
-      return changed ? next : prev;
-    });
-  }, [allSessions, visibleSessionIds]);
+    }
+    return ids;
+  }, [allLayouts]);
 
-  // Clean up orphan portal host divs only when sessions are permanently deleted
   useEffect(() => {
-    const aliveIds = new Set(allSessions.map((s) => s.id));
+    const aliveActiveIds = new Set(
+      allSessions.filter((s) => !s.archived).map((s) => s.id),
+    );
+    setMountedSessionIds((prev) => {
+      const next = computeMountedTerminalIds({
+        prevOrder: prev,
+        visibleIds: visibleSessionIds,
+        openTabSessionIds,
+        aliveActiveIds,
+      });
+      if (next.length === prev.length && next.every((id, idx) => id === prev[idx])) {
+        return prev;
+      }
+      return next;
+    });
+  }, [allSessions, visibleSessionIds, openTabSessionIds]);
+
+  // Dispose evicted/archived/deleted terminal portal host divs after React unmounts their portals.
+  useEffect(() => {
+    const mountedSet = new Set(mountedSessionIds);
     for (const [sid, host] of hostMapRef.current.entries()) {
-      if (!aliveIds.has(sid)) {
+      if (!mountedSet.has(sid)) {
         host.remove();
         hostMapRef.current.delete(sid);
       }
     }
-  }, [allSessions]);
+  }, [mountedSessionIds]);
 
   const pooledSessions = useMemo(
     () =>
       allSessions.filter(
-        (s) => visibleSessionIds.has(s.id) || mountedSessionIds.includes(s.id),
+        (s) => !s.archived && (visibleSessionIds.has(s.id) || mountedSessionIds.includes(s.id)),
       ),
     [allSessions, visibleSessionIds, mountedSessionIds],
   );
@@ -599,68 +708,21 @@ export function WorkbenchStage({
   const renderPreviewTabBody = (
     tab: Extract<WorkbenchTab, { kind: "preview" }>,
     paneId: string,
-  ) => {
-    const sessPreview = sessionPreviews[tab.sessionId] ?? EMPTY_SESSION_PREVIEW;
-    const tabState = sessPreview.tabs?.find((t) => t.key === tab.previewKey);
-    const target = tabState?.target ?? null;
-    const loading = tabState ? tabState.loading : true;
-    const error = tabState?.error ?? null;
-    const viewMeta = tabState?.view ?? EMPTY_PREVIEW_VIEW;
-    const viewKey = `${tab.sessionId}::${tab.previewKey}`;
-    const initialScrollTop =
-      previewScrollMap[viewKey] ?? previewScrollMap[tab.sessionId] ?? viewMeta.scrollTop;
-    const previewSession = sessionMap.get(tab.sessionId) ?? focusedSession;
-
-    return (
-      <PreviewStage
-        hideTabBar
-        embeddedHeader
-        headerActionsHost={previewSlots[paneId] ?? null}
-        onPinTab={() => onPinTab(paneId, tab.id)}
-        target={target}
-        loading={loading}
-        error={error}
-        hasActiveSession={effectivePasteSessionId !== null}
-        session={previewSession}
-        viewKey={viewKey}
-        viewMeta={viewMeta}
-        initialScrollTop={initialScrollTop}
-        scrollToLineReq={scrollToLineReq}
-        annotations={annotationsBySession[tab.sessionId] ?? []}
-        onAddAnnotation={(ann) => onAddAnnotation(tab.sessionId, ann)}
-        onRemoveAnnotation={(id) => onRemoveAnnotation(tab.sessionId, id)}
-        onUpdateViewMeta={(patch) =>
-          onUpdatePreviewViewMeta(tab.sessionId, tab.previewKey, patch)
-        }
-        onScrollChange={(scrollTop) =>
-          onPreviewScrollChange(tab.sessionId, tab.previewKey, scrollTop)
-        }
-        onToggleDiffStaged={(staged) => {
-          if (target?.kind === "diff") {
-            onToggleDiffStaged(
-              tab.sessionId,
-              target.data.repo_rel_path,
-              target.data.file_path ?? undefined,
-              staged,
-            );
-          }
-        }}
-        onFileSaved={(relPath, nextContent, newSize) =>
-          onPreviewFileSaved(tab.sessionId, relPath, nextContent, newSize)
-        }
-        onSendToTui={onSendToTui}
-        targetSessions={liveProjectSessions}
-        defaultTargetSessionId={effectivePasteSessionId}
-        onSendToSession={onSendToSession}
-        onOpenFileLink={(relPath, opts) => {
-          if (previewSession) {
-            onOpenFileLink(previewSession, relPath, opts);
-          }
-        }}
-        onClose={() => onCloseTab(paneId, tab)}
-      />
-    );
-  };
+  ) => (
+    <PreviewPaneHost
+      tab={tab}
+      paneId={paneId}
+      headerActionsHost={previewSlots[paneId] ?? null}
+      session={sessionMap.get(tab.sessionId) ?? focusedSession}
+      liveProjectSessions={liveProjectSessions}
+      effectivePasteSessionId={effectivePasteSessionId}
+      onPinTab={onPinTab}
+      onToggleDiffStaged={onToggleDiffStaged}
+      onSendToTui={onSendToTui}
+      onSendToSession={onSendToSession}
+      onOpenFileLink={onOpenFileLink}
+    />
+  );
 
   const renderPane = (pane: PaneNode): ReactNode => {
     const isFocused = pane.id === layout.focusedPaneId;
@@ -856,31 +918,64 @@ export function WorkbenchStage({
                 );
               }
 
-              const label = descriptorShortLabel(tab.descriptor);
-              const isEphemeral = Boolean(tab.isPreview);
-              const sessPrev = sessionPreviews[tab.sessionId];
-              const targetSize = sessPrev?.tabs?.find((t) => t.key === tab.previewKey)?.target;
-              const sizeText =
-                targetSize?.kind === "file"
-                  ? ` (${(targetSize.data.size / 1024).toFixed(1)} KB)`
-                  : "";
-              const fullTitle =
-                (tab.descriptor.kind === "file"
-                  ? tab.descriptor.relPath
-                  : `${tab.descriptor.repoRelPath}${tab.descriptor.filePath ? `/${tab.descriptor.filePath}` : ""}`) +
-                sizeText +
-                (isEphemeral ? " (Preview — double-click to keep open)" : "");
+              if (tab.kind === "surface") {
+                return (
+                  <div
+                    key={tab.id}
+                    tabIndex={0}
+                    draggable
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`tab-btn ${isActive ? "active" : ""} ${tab.isPreview ? "wb-tab-ephemeral" : ""} ${isDraggingThis ? "dragging" : ""}`}
+                    data-surface-tab={tab.surfaceId}
+                    data-pane-tab={tab.id}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onFocusPane(pane.id, tab.id);
+                    }}
+                    onDoubleClick={(e) => {
+                      if (!tab.isPreview) return;
+                      e.stopPropagation();
+                      onPinTab(pane.id, tab.id);
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onCloseTab(pane.id, tab);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onFocusPane(pane.id, tab.id);
+                      setTabContextMenu({ x: e.clientX, y: e.clientY, paneId: pane.id, tab });
+                    }}
+                  >
+                    <span className="tree-name">{tab.title}</span>
+                    <button
+                      type="button"
+                      className="icon-btn tab-close-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCloseTab(pane.id, tab);
+                      }}
+                      aria-label={`Close ${tab.title}`}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              }
+
               return (
-                <div
+                <PreviewTabButton
                   key={tab.id}
-                  tabIndex={0}
-                  draggable
-                  role="tab"
-                  aria-selected={isActive}
-                  className={`tab-btn wb-tab-preview ${isActive ? "active" : ""} ${isEphemeral ? "wb-tab-ephemeral" : ""} ${isDraggingThis ? "dragging" : ""}`}
-                  data-preview-tab={tab.previewKey}
-                  data-pane-tab={tab.id}
-                  data-tab-preview={isEphemeral ? "true" : "false"}
+                  paneId={pane.id}
+                  tab={tab}
+                  isActive={isActive}
+                  isDraggingThis={isDraggingThis}
+                  hasDragPayload={Boolean(dragPayload)}
                   onDragStart={(e) => {
                     e.dataTransfer.effectAllowed = "move";
                     e.dataTransfer.setData("text/plain", `tab:${tab.id}`);
@@ -916,61 +1011,16 @@ export function WorkbenchStage({
                     setTabBarHoverPaneId(null);
                     onDragEnd();
                   }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onFocusPane(pane.id, tab.id);
-                  }}
-                  onDoubleClick={(e) => {
-                    if (!isEphemeral) return;
-                    e.stopPropagation();
-                    onPinTab(pane.id, tab.id);
-                  }}
-                  onAuxClick={(e) => {
-                    if (e.button === 1) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onCloseTab(pane.id, tab);
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onFocusPane(pane.id, tab.id);
-                    setTabContextMenu({ x: e.clientX, y: e.clientY, paneId: pane.id, tab });
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onFocusPane(pane.id, tab.id);
-                    }
-                  }}
-                  title={fullTitle}
-                >
-                  {tab.descriptor.kind === "diff" ? (
-                    <GitCompareArrows size={12} color="var(--status-warn)" />
-                  ) : (
-                    <FileTypeIcon path={tab.descriptor.relPath} size={13} />
-                  )}
-                  <span className="tree-name">{label}</span>
-                  <button
-                    type="button"
-                    className="icon-btn tab-close-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onCloseTab(pane.id, tab);
-                    }}
-                    aria-label={`Close ${label}`}
-                    title={`Close ${label}`}
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
+                  onFocus={() => onFocusPane(pane.id, tab.id)}
+                  onPin={() => onPinTab(pane.id, tab.id)}
+                  onClose={() => onCloseTab(pane.id, tab)}
+                  onContextMenu={(x, y) => setTabContextMenu({ x, y, paneId: pane.id, tab })}
+                />
               );
             })}
           </div>
 
-          {project && (
+          {(project || activeTab?.kind === "surface") && (
             <div className="wb-pane-actions">
               {activeTab?.kind === "preview" ? (
                 <>
@@ -1107,6 +1157,14 @@ export function WorkbenchStage({
             />
           ) : activeTab?.kind === "preview" ? (
             renderPreviewTabBody(activeTab, pane.id)
+          ) : activeTab?.kind === "surface" ? (
+            <div className="agent-stage-body" data-surface-id={activeTab.surfaceId}>
+              <div className="empty-state">
+                <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
+                  {activeTab.title}
+                </div>
+              </div>
+            </div>
           ) : (
             <div className="agent-stage-body">{renderEmptyProjectStage()}</div>
           )}
@@ -1226,7 +1284,7 @@ export function WorkbenchStage({
           onDragEnd();
         }}
       >
-        {!project || !hasAnyTabs ? (
+        {!hasAnyTabs ? (
           <div className="agent-stage-body" style={{ position: "relative" }}>
             {renderEmptyProjectStage()}
             {project && dragPayload && dropHover && (
@@ -1330,6 +1388,7 @@ export function WorkbenchStage({
                 type="button"
                 className="term-ctx-item"
                 onClick={() => {
+                  if (tabContextMenu.tab.kind !== "terminal") return;
                   const s = sessionMap.get(tabContextMenu.tab.sessionId);
                   setTabContextMenu(null);
                   if (s) setEditingTab({ id: s.id, value: s.title });
@@ -1338,6 +1397,7 @@ export function WorkbenchStage({
                 <Pencil aria-hidden="true" /> Rename Session
               </button>
               {(() => {
+                if (tabContextMenu.tab.kind !== "terminal") return null;
                 const s = sessionMap.get(tabContextMenu.tab.sessionId);
                 if (!s || isSessionStopped(s)) return null;
                 return (
@@ -1358,6 +1418,7 @@ export function WorkbenchStage({
                 type="button"
                 className="term-ctx-item"
                 onClick={() => {
+                  if (tabContextMenu.tab.kind !== "terminal") return;
                   const sid = tabContextMenu.tab.sessionId;
                   setTabContextMenu(null);
                   onArchiveSession(sid, true);
@@ -1369,6 +1430,7 @@ export function WorkbenchStage({
                 type="button"
                 className="term-ctx-item danger"
                 onClick={() => {
+                  if (tabContextMenu.tab.kind === "surface") return;
                   const sid = tabContextMenu.tab.sessionId;
                   setTabContextMenu(null);
                   onDeleteSession(sid);
@@ -1377,7 +1439,7 @@ export function WorkbenchStage({
                 <Trash2 aria-hidden="true" /> Delete Session
               </button>
             </>
-          ) : (
+          ) : tabContextMenu.tab.kind === "preview" ? (
             <>
               {tabContextMenu.tab.descriptor.kind === "file" && menuFileOwner && <>
                 <FileContextActions session={menuFileOwner}
@@ -1441,6 +1503,31 @@ export function WorkbenchStage({
                 }}
               >
                 <Rows2 aria-hidden="true" /> Split Down
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="term-ctx-item"
+                onClick={() => {
+                  const { paneId, tab } = tabContextMenu;
+                  setTabContextMenu(null);
+                  onCloseTab(paneId, tab);
+                }}
+              >
+                <X aria-hidden="true" /> Close Tab
+              </button>
+              <button
+                type="button"
+                className="term-ctx-item"
+                onClick={() => {
+                  const { paneId, tab } = tabContextMenu;
+                  setTabContextMenu(null);
+                  onCloseOtherTabs(paneId, tab.id);
+                }}
+              >
+                <CopyX aria-hidden="true" /> Close Other Tabs
               </button>
             </>
           )}

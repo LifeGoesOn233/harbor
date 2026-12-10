@@ -1,8 +1,7 @@
 import type { PreviewTarget } from "../components/PreviewStage";
+import { sessionPreviewsKey } from "./storage";
 
 export const DEFAULT_PREVIEW_VISIBLE_LINES = 1000;
-export const MAX_PREVIEW_TABS = 12;
-const STORAGE_KEY = "harbor.sessionPreviews.v1";
 const MAX_PERSISTED_SESSIONS = 64;
 
 export interface PreviewViewMeta {
@@ -22,13 +21,16 @@ export type PreviewDescriptor =
   | { kind: "file"; relPath: string }
   | { kind: "diff"; repoRelPath: string; filePath?: string; staged: boolean; commit?: string };
 
-export interface PreviewTabState {
-  key: string;
+export interface PreviewDocumentEntry {
+  sessionId: string;
+  previewKey: string;
   descriptor: PreviewDescriptor;
   target: PreviewTarget | null;
   loading: boolean;
   error: string | null;
   view: PreviewViewMeta;
+  draftContent: string | null;
+  editing: boolean;
 }
 
 export interface PreviewAnnotation {
@@ -37,15 +39,8 @@ export interface PreviewAnnotation {
   comment: string;
 }
 
-export interface SessionPreviewState {
-  open: boolean;
-  target: PreviewTarget | null;
-  descriptor: PreviewDescriptor | null;
-  loading: boolean;
-  error: string | null;
-  view: PreviewViewMeta;
-  tabs?: PreviewTabState[];
-  activeTabKey?: string | null;
+export function previewEntryId(sessionId: string, previewKey: string): string {
+  return `${sessionId}::${previewKey}`;
 }
 
 export function descriptorShortLabel(d: PreviewDescriptor): string {
@@ -68,15 +63,6 @@ export const EMPTY_PREVIEW_VIEW: PreviewViewMeta = {
   visibleLines: DEFAULT_PREVIEW_VISIBLE_LINES,
   selStart: null,
   selEnd: null,
-};
-
-export const EMPTY_SESSION_PREVIEW: SessionPreviewState = {
-  open: false,
-  target: null,
-  descriptor: null,
-  loading: false,
-  error: null,
-  view: EMPTY_PREVIEW_VIEW,
 };
 
 export function previewDescriptorKey(d: PreviewDescriptor | null): string | null {
@@ -141,11 +127,7 @@ interface PersistedPreviewTabEntry {
 }
 
 interface PersistedSessionPreviewEntry {
-  open: boolean;
-  descriptor: PreviewDescriptor | null;
-  view: PreviewViewMeta;
-  tabs?: PersistedPreviewTabEntry[];
-  activeTabKey?: string | null;
+  tabs: PersistedPreviewTabEntry[];
 }
 
 function isValidDescriptor(value: unknown): value is PreviewDescriptor {
@@ -225,73 +207,67 @@ function normalizeViewMeta(value: unknown): PreviewViewMeta {
   };
 }
 
-/** Loads persisted per-session preview metadata from localStorage; targets hydrate on demand. */
-export function loadPersistedPreviews(scope = ""): Record<string, SessionPreviewState> {
+/**
+ * Loads persisted per-document preview entries keyed by `previewEntryId(sessionId, previewKey)`.
+ * Supports both unified v4 entries and legacy SessionPreviewState snapshots without truncating >12 tabs.
+ */
+export function loadPersistedPreviewEntries(scope = ""): Record<string, PreviewDocumentEntry> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY + scope);
+    const raw = window.localStorage.getItem(sessionPreviewsKey(scope));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
 
-    const result: Record<string, SessionPreviewState> = {};
+    const result: Record<string, PreviewDocumentEntry> = {};
     for (const [sessionId, entry] of Object.entries(parsed as Record<string, unknown>)) {
       if (!sessionId || sessionId === "__none__") continue;
-      if (!entry || typeof entry !== "object") continue;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const rec = entry as Record<string, unknown>;
-      const open = typeof rec.open === "boolean" ? rec.open : false;
-      const descriptor = isValidDescriptor(rec.descriptor)
-        ? sanitizeDescriptor(rec.descriptor)
-        : null;
-      const view = normalizeViewMeta(rec.view);
+      const seenKeys = new Set<string>();
 
       const rawTabs = Array.isArray(rec.tabs) ? rec.tabs : [];
-      const tabs: PreviewTabState[] = [];
       for (const rt of rawTabs) {
         if (!rt || typeof rt !== "object") continue;
         const rto = rt as Record<string, unknown>;
         if (!isValidDescriptor(rto.descriptor)) continue;
-        const d = sanitizeDescriptor(rto.descriptor);
-        const key = previewDescriptorKey(d);
-        if (!key || tabs.some((t) => t.key === key)) continue;
-        tabs.push({
-          key,
-          descriptor: d,
+        const descriptor = sanitizeDescriptor(rto.descriptor);
+        const previewKey = previewDescriptorKey(descriptor);
+        if (!previewKey || seenKeys.has(previewKey)) continue;
+        seenKeys.add(previewKey);
+        const id = previewEntryId(sessionId, previewKey);
+        result[id] = {
+          sessionId,
+          previewKey,
+          descriptor,
           target: null,
           loading: false,
           error: null,
           view: normalizeViewMeta(rto.view),
-        });
+          draftContent: null,
+          editing: false,
+        };
       }
-      if (descriptor) {
-        const activeKey = previewDescriptorKey(descriptor);
-        if (activeKey && !tabs.some((t) => t.key === activeKey)) {
-          tabs.push({
-            key: activeKey,
+
+      // Migrate legacy top-level descriptor if not already in tabs[].
+      if (isValidDescriptor(rec.descriptor)) {
+        const descriptor = sanitizeDescriptor(rec.descriptor);
+        const previewKey = previewDescriptorKey(descriptor);
+        if (previewKey && !seenKeys.has(previewKey)) {
+          const id = previewEntryId(sessionId, previewKey);
+          result[id] = {
+            sessionId,
+            previewKey,
             descriptor,
             target: null,
             loading: false,
             error: null,
-            view,
-          });
+            view: normalizeViewMeta(rec.view),
+            draftContent: null,
+            editing: false,
+          };
         }
       }
-      const activeTabKey =
-        typeof rec.activeTabKey === "string" && tabs.some((t) => t.key === rec.activeTabKey)
-          ? rec.activeTabKey
-          : previewDescriptorKey(descriptor);
-
-      if (!open && !descriptor && tabs.length === 0) continue;
-      result[sessionId] = {
-        open: Boolean(open && descriptor),
-        target: null,
-        descriptor,
-        loading: false,
-        error: null,
-        view,
-        tabs: tabs.slice(-MAX_PREVIEW_TABS),
-        activeTabKey,
-      };
     }
     return result;
   } catch {
@@ -299,57 +275,43 @@ export function loadPersistedPreviews(scope = ""): Record<string, SessionPreview
   }
 }
 
-/** Saves per-session preview descriptors and view metadata (without file content) to localStorage. */
-export function savePersistedPreviews(
-  map: Record<string, SessionPreviewState>,
+/** Persists all open preview descriptors and view metadata without artificial tab-count eviction. */
+export function savePersistedPreviewEntries(
+  entries: Record<string, PreviewDocumentEntry>,
   scrollMap: Record<string, number>,
   scope = "",
 ): void {
   if (typeof window === "undefined") return;
   try {
-    const entries: Array<[string, PersistedSessionPreviewEntry]> = [];
-    for (const [sessionId, state] of Object.entries(map)) {
-      if (!sessionId || sessionId === "__none__") continue;
-      const hasTabs = (state.tabs?.length ?? 0) > 0;
-      if (!state.open && !state.descriptor && !hasTabs) continue;
-      const activeKey = state.activeTabKey ?? previewDescriptorKey(state.descriptor);
-      const activeScroll =
-        (activeKey ? scrollMap[`${sessionId}::${activeKey}`] : undefined) ??
-        scrollMap[sessionId] ??
-        state.view.scrollTop;
-      const persistedTabs = (state.tabs ?? []).slice(-MAX_PREVIEW_TABS).map((tab) => {
-        const tabScroll =
-          scrollMap[`${sessionId}::${tab.key}`] ??
-          (tab.key === activeKey ? activeScroll : tab.view.scrollTop);
-        return {
-          key: tab.key,
-          descriptor: tab.descriptor,
-          view: {
-            ...(tab.key === activeKey ? state.view : tab.view),
-            scrollTop: Number.isFinite(tabScroll) && tabScroll >= 0 ? tabScroll : 0,
-          },
-        };
-      });
-      entries.push([
-        sessionId,
-        {
-          open: state.open,
-          descriptor: state.descriptor,
-          view: {
-            ...state.view,
-            scrollTop: Number.isFinite(activeScroll) && activeScroll >= 0 ? activeScroll : 0,
-          },
-          tabs: persistedTabs,
-          activeTabKey: activeKey,
+    const bySession = new Map<string, PersistedPreviewTabEntry[]>();
+    for (const entry of Object.values(entries)) {
+      if (!entry.sessionId || entry.sessionId === "__none__") continue;
+      const scrollKey = previewEntryId(entry.sessionId, entry.previewKey);
+      const scrollTop = scrollMap[scrollKey] ?? entry.view.scrollTop;
+      const list = bySession.get(entry.sessionId) ?? [];
+      list.push({
+        key: entry.previewKey,
+        descriptor: entry.descriptor,
+        view: {
+          ...entry.view,
+          scrollTop: Number.isFinite(scrollTop) && scrollTop >= 0 ? scrollTop : 0,
         },
-      ]);
+      });
+      bySession.set(entry.sessionId, list);
     }
+
+    const sessionEntries: Array<[string, PersistedSessionPreviewEntry]> = Array.from(
+      bySession.entries(),
+    ).map(([sessionId, tabs]) => [sessionId, { tabs }]);
     const capped =
-      entries.length > MAX_PERSISTED_SESSIONS
-        ? entries.slice(entries.length - MAX_PERSISTED_SESSIONS)
-        : entries;
-    window.localStorage.setItem(STORAGE_KEY + scope, JSON.stringify(Object.fromEntries(capped)));
+      sessionEntries.length > MAX_PERSISTED_SESSIONS
+        ? sessionEntries.slice(sessionEntries.length - MAX_PERSISTED_SESSIONS)
+        : sessionEntries;
+    window.localStorage.setItem(
+      sessionPreviewsKey(scope),
+      JSON.stringify(Object.fromEntries(capped)),
+    );
   } catch {
-    // ignore quota or privacy-mode storage errors
+    // ignore storage quota or privacy-mode storage errors
   }
 }
