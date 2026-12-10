@@ -301,7 +301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             );
             let _manifest_guard = ManifestGuard::write(&data_dir, &args.host, actual_port)?;
-            let _watchdog = node_state.spawn_idle_monitor();
+            node_state.spawn_idle_monitor();
             tracing::info!(
                 "harbor-daemon v{} (mode=node) listening on http://{} (data_dir={})",
                 env!("CARGO_PKG_VERSION"),

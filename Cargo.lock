@@ -631,8 +631,10 @@ name = "harbor-cli"
 version = "0.2.1"
 dependencies = [
  "clap",
+ "harbor-core",
  "harbor-protocol",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
 ]

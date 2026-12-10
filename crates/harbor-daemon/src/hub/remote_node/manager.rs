@@ -8,7 +8,8 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::client::{
-    PtyChannel, RemoteNodeClient, SharedPtyHub, SharedSessionRoutes, normalize_endpoint,
+    PtyChannel, RemoteNodeClient, RemotePtyEvent, SharedPtyHub, SharedSessionRoutes,
+    normalize_endpoint,
 };
 
 const DEFAULT_OUTBOUND_QUEUE_CAP: usize = 512;
@@ -59,8 +60,10 @@ impl Drop for PtyUnsubGuard {
 
 /// Multiplexed Hub-side subscription to one remote Node PTY stream.
 pub struct RemotePtySubscription {
+    pub initial_sync: Option<(u64, u64, bool, bool)>,
     pub snapshot: Bytes,
-    pub live_rx: broadcast::Receiver<Bytes>,
+    pub is_first_subscriber: bool,
+    pub live_rx: broadcast::Receiver<RemotePtyEvent>,
     pub guard: PtyUnsubGuard,
 }
 
@@ -314,9 +317,10 @@ impl NodeManager {
         client: &RemoteNodeClient,
     ) -> Result<RemotePtySubscription, String> {
         self.register_session(session_id, &client.endpoint);
-        let (snapshot, live_rx, need_sub_from) = {
+        let (initial_sync, snapshot, is_first_subscriber, live_rx, need_sub_from) = {
             let mut hub = self.pty_hub.lock().expect("pty hub lock");
             let ch = hub.entry(session_id).or_insert_with(PtyChannel::new);
+            let is_first_subscriber = ch.active_subscribers == 0;
             ch.active_subscribers += 1;
             let live_rx = ch.output_tx.subscribe();
             let need = if ch.subscribed_endpoint.as_deref() != Some(client.endpoint.as_str()) {
@@ -324,7 +328,20 @@ impl NodeManager {
             } else {
                 None
             };
-            (ch.snapshot_bytes(), live_rx, need)
+            if let Some(synced_off) = ch.synced_offset {
+                let snapshot = ch.snapshot_bytes();
+                let start_offset = synced_off.saturating_sub(snapshot.len() as u64);
+                let end_offset = synced_off.max(ch.target_end_offset);
+                (
+                    Some((start_offset, end_offset, false, true)),
+                    snapshot,
+                    is_first_subscriber,
+                    live_rx,
+                    need,
+                )
+            } else {
+                (None, Bytes::new(), is_first_subscriber, live_rx, need)
+            }
         };
 
         if let Some(from_offset) = need_sub_from {
@@ -351,7 +368,9 @@ impl NodeManager {
         }
 
         Ok(RemotePtySubscription {
+            initial_sync,
             snapshot,
+            is_first_subscriber,
             live_rx,
             guard: PtyUnsubGuard {
                 session_id,
@@ -471,7 +490,7 @@ mod tests {
     use axum::{Json, Router};
     use futures_util::StreamExt;
     use harbor_protocol::{
-        AgentHookRequest, ApiError, NodeRef, PROTOCOL_VERSION, SessionCapabilities, SessionState,
+        AgentHookRequest, ApiError, NodeRef, PROTOCOL_VERSION, SessionCapabilities,
         TurnState, WsClientEvent, WsServerEvent,
     };
 
@@ -625,7 +644,7 @@ mod tests {
         let before = nodes.sync_sessions(&endpoints).await.remove(0).facts;
         online.send(false).unwrap();
         wait_connected(false).await;
-        hook.state = SessionState::Done;
+        hook.state = TurnState::Ended;
         node.core.apply_hook(&hook).unwrap();
         let stale = nodes.sync_sessions(&endpoints).await.remove(0).facts;
         assert_eq!(stale, before);
@@ -832,6 +851,7 @@ mod tests {
                                             start_offset: cursor,
                                             end_offset: chunks.last().map(|c| c.2).unwrap_or(0),
                                             reset: false,
+                                            already_attached: false,
                                         })
                                         .unwrap();
                                         let _ = socket.send(axum::extract::ws::Message::Text(sync.into())).await;
@@ -869,10 +889,18 @@ mod tests {
         .await
         .unwrap();
 
+        async fn recv_chunk(rx: &mut broadcast::Receiver<RemotePtyEvent>) -> Bytes {
+            loop {
+                match rx.recv().await.unwrap() {
+                    RemotePtyEvent::Chunk(b) => return b,
+                    RemotePtyEvent::Sync { .. } => continue,
+                }
+            }
+        }
+
         let mut sub = mgr.subscribe_remote_pty(sid, &c1).await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(2), sub.live_rx.recv())
+        let first = tokio::time::timeout(Duration::from_secs(2), recv_chunk(&mut sub.live_rx))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(first.as_ref(), b"BEFORE|");
 
@@ -886,9 +914,8 @@ mod tests {
         .await
         .unwrap();
 
-        let second = tokio::time::timeout(Duration::from_secs(2), sub.live_rx.recv())
+        let second = tokio::time::timeout(Duration::from_secs(2), recv_chunk(&mut sub.live_rx))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(second.as_ref(), b"AFTER");
         assert_eq!(*offsets1.lock().unwrap(), vec![None]);

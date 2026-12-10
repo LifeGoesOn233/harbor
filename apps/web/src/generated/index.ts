@@ -55,6 +55,7 @@ export type { SessionFacts } from "./SessionFacts";
 export type { SessionLocation } from "./SessionLocation";
 export type { SessionState } from "./SessionState";
 export type { SessionSummary } from "./SessionSummary";
+export type { SessionTailResponse } from "./SessionTailResponse";
 export type { SessionWorkload } from "./SessionWorkload";
 export type { SshHostEntry } from "./SshHostEntry";
 export type { TurnOutcome } from "./TurnOutcome";

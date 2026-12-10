@@ -49,14 +49,28 @@ pub fn http_to_ws_url(endpoint: &str, path_suffix: &str) -> String {
     format!("{ws_base}{path_suffix}")
 }
 
+/// Multiplexed event pushed through `PtyChannel` so remote `PtySync` boundaries stay strictly
+/// ordered relative to `Chunk` bytes for every browser subscriber.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemotePtyEvent {
+    Sync {
+        start_offset: u64,
+        end_offset: u64,
+        reset: bool,
+        already_attached: bool,
+    },
+    Chunk(Bytes),
+}
+
 /// Shared session-keyed remote PTY stream state managed by `NodeManager` so SSH tunnel/client
 /// replacement never strands open browser subscribers or duplicates scrollback history.
 pub(crate) struct PtyChannel {
     pub scrollback: VecDeque<u8>,
-    pub output_tx: broadcast::Sender<Bytes>,
+    pub output_tx: broadcast::Sender<RemotePtyEvent>,
     pub active_subscribers: usize,
     pub subscribed_endpoint: Option<String>,
     pub synced_offset: Option<u64>,
+    pub target_end_offset: u64,
 }
 
 impl PtyChannel {
@@ -68,6 +82,7 @@ impl PtyChannel {
             active_subscribers: 0,
             subscribed_endpoint: None,
             synced_offset: None,
+            target_end_offset: 0,
         }
     }
 
@@ -470,7 +485,7 @@ impl RemoteNodeClient {
                                         let mut hub = pty_hub.lock().expect("pty hub lock");
                                         let ch = hub.entry(uuid).or_insert_with(PtyChannel::new);
                                         ch.append(&chunk);
-                                        let _ = ch.output_tx.send(chunk);
+                                        let _ = ch.output_tx.send(RemotePtyEvent::Chunk(chunk));
                                     }
                                 }
                                 Some(Ok(TungsteniteMsg::Text(txt))) => {
@@ -478,8 +493,9 @@ impl RemoteNodeClient {
                                         if let WsServerEvent::PtySync {
                                             ref session_id,
                                             start_offset,
+                                            end_offset,
                                             reset,
-                                            ..
+                                            already_attached,
                                         } = evt
                                             && let Ok(uuid) = Uuid::parse_str(session_id)
                                         {
@@ -487,10 +503,15 @@ impl RemoteNodeClient {
                                             let ch = hub.entry(uuid).or_insert_with(PtyChannel::new);
                                             if reset {
                                                 ch.scrollback.clear();
-                                                // Clear open browser xterm before full replay on rolled-off cursor.
-                                                let _ = ch.output_tx.send(Bytes::from_static(b"\x1b[2J\x1b[3J\x1b[H"));
                                             }
                                             ch.synced_offset = Some(start_offset);
+                                            ch.target_end_offset = end_offset;
+                                            let _ = ch.output_tx.send(RemotePtyEvent::Sync {
+                                                start_offset,
+                                                end_offset,
+                                                reset,
+                                                already_attached,
+                                            });
                                             continue;
                                         }
                                         if matches!(evt, WsServerEvent::ResyncRequired) {

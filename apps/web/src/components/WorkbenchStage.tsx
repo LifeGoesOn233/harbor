@@ -79,11 +79,30 @@ function TerminalSlot({ sessionId, hostMapRef, parkingRef }: TerminalSlotProps) 
       hostMapRef.current.set(sessionId, host);
     }
     if (host.parentElement !== slot) {
+      const savedTop = host.dataset.savedScrollTop;
+      host.style.width = "";
+      host.style.height = "";
       slot.appendChild(host);
+      if (savedTop !== undefined) {
+        const vp = host.querySelector<HTMLElement>(".xterm-viewport");
+        if (vp) {
+          vp.scrollTop = Number(savedTop);
+        }
+        delete host.dataset.savedScrollTop;
+      }
     }
     return () => {
       const parking = parkingRef.current;
       if (parking && host && host.parentElement === slot) {
+        const rect = slot.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          host.style.width = `${rect.width}px`;
+          host.style.height = `${rect.height}px`;
+        }
+        const vp = host.querySelector<HTMLElement>(".xterm-viewport");
+        if (vp) {
+          host.dataset.savedScrollTop = String(vp.scrollTop);
+        }
         parking.appendChild(host);
       }
     };
@@ -1223,8 +1242,8 @@ export function WorkbenchStage({
         )}
       </div>
 
-      {/* Hidden parking container & stable portals so moving/splitting never unmounts xterm */}
-      <div ref={parkingRef} style={{ display: "none" }} aria-hidden="true" />
+      {/* Offscreen layout-preserving parking container & stable portals so switching/splitting never resets xterm */}
+      <div ref={parkingRef} className="wb-term-parking" aria-hidden="true" />
       {pooledSessions.map((s) =>
         createPortal(
           <TerminalPane

@@ -509,6 +509,13 @@ type ControlListener = (evt: WsServerEvent) => void;
 type StatusListener = (connected: boolean) => void;
 type ProtocolErrorListener = (message: string) => void;
 type PtyOutputListener = (chunk: Uint8Array) => void;
+export type PtySyncEvent = {
+  start_offset: number;
+  end_offset: number;
+  reset: boolean;
+  already_attached: boolean;
+};
+type PtySyncListener = (sync: PtySyncEvent) => void;
 
 const WS_HANDSHAKE_TIMEOUT_MS = 5000;
 
@@ -522,6 +529,7 @@ class HarborWsManager {
   private protocolErrorListeners = new Set<ProtocolErrorListener>();
   private readyWaiters = new Set<(ready: boolean) => void>();
   private ptyListeners = new Map<string, Set<PtyOutputListener>>();
+  private ptySyncListeners = new Map<string, Set<PtySyncListener>>();
   private lastPtySize = new Map<string, { cols: number; rows: number }>();
 
   private clearHandshakeTimer() {
@@ -643,6 +651,18 @@ class HarborWsManager {
       if (typeof ev.data === "string") {
         try {
           const parsed = JSON.parse(ev.data) as WsServerEvent;
+          if (parsed.type === "pty_sync") {
+            const syncListeners = this.ptySyncListeners.get(parsed.session_id);
+            if (syncListeners) {
+              const info: PtySyncEvent = {
+                start_offset: parsed.start_offset,
+                end_offset: parsed.end_offset,
+                reset: parsed.reset,
+                already_attached: Boolean(parsed.already_attached),
+              };
+              for (const cb of syncListeners) cb(info);
+            }
+          }
           for (const cb of this.controlListeners) cb(parsed);
         } catch {
           // ignore malformed control events
@@ -685,6 +705,7 @@ class HarborWsManager {
     if (switchingHub) {
       // Only a reconnect to the same hub may replay terminal subscriptions.
       this.ptyListeners.clear();
+      this.ptySyncListeners.clear();
       this.lastPtySize.clear();
     }
     this.clearHandshakeTimer();
@@ -735,7 +756,11 @@ class HarborWsManager {
     return () => this.protocolErrorListeners.delete(cb);
   }
 
-  subscribeSession(sessionId: string, cb: PtyOutputListener): () => void {
+  subscribeSession(
+    sessionId: string,
+    cb: PtyOutputListener,
+    onSync?: PtySyncListener,
+  ): () => void {
     this.ensureConnected();
     let set = this.ptyListeners.get(sessionId);
     const isFirst = !set || set.size === 0;
@@ -744,6 +769,14 @@ class HarborWsManager {
       this.ptyListeners.set(sessionId, set);
     }
     set.add(cb);
+    if (onSync) {
+      let syncSet = this.ptySyncListeners.get(sessionId);
+      if (!syncSet) {
+        syncSet = new Set();
+        this.ptySyncListeners.set(sessionId, syncSet);
+      }
+      syncSet.add(onSync);
+    }
     if (isFirst && this.connected) {
       this.sendControl({ type: "subscribe_session", session_id: sessionId });
     }
@@ -751,8 +784,16 @@ class HarborWsManager {
       const current = this.ptyListeners.get(sessionId);
       if (!current) return;
       current.delete(cb);
+      if (onSync) {
+        const syncSet = this.ptySyncListeners.get(sessionId);
+        syncSet?.delete(onSync);
+        if (syncSet && syncSet.size === 0) {
+          this.ptySyncListeners.delete(sessionId);
+        }
+      }
       if (current.size === 0) {
         this.ptyListeners.delete(sessionId);
+        this.ptySyncListeners.delete(sessionId);
         this.lastPtySize.delete(sessionId);
         this.sendControl({ type: "unsubscribe_session", session_id: sessionId });
       }

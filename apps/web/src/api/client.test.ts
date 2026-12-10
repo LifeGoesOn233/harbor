@@ -171,6 +171,37 @@ describe("api client daemon profiles", () => {
         }),
       ]);
 
+      // Dispatches pty_sync metadata before subsequent binary PTY frames.
+      const eventsOrder: string[] = [];
+      const syncSessionId = "00000000-0000-0000-0000-000000000099";
+      const unsubSync = client.harborWs.subscribeSession(
+        syncSessionId,
+        () => eventsOrder.push("chunk"),
+        (sync) =>
+          eventsOrder.push(
+            `sync:${sync.start_offset}:${sync.end_offset}:${sync.reset}:${sync.already_attached}`,
+          ),
+      );
+      ws1.onmessage?.({
+        data: JSON.stringify({
+          type: "pty_sync",
+          session_id: syncSessionId,
+          start_offset: 100,
+          end_offset: 250,
+          reset: false,
+          already_attached: true,
+        }),
+      });
+      const binFrame = new Uint8Array(17 + 2);
+      binFrame[0] = 0x01;
+      // 00000000-0000-0000-0000-000000000099 -> last byte 0x99
+      binFrame[16] = 0x99;
+      binFrame[17] = 65;
+      binFrame[18] = 66;
+      ws1.onmessage?.({ data: binFrame.buffer });
+      expect(eventsOrder).toEqual(["sync:100:250:false:true", "chunk"]);
+      unsubSync();
+
       // Incompatible protocol in Hello disconnects immediately and notifies onProtocolError.
       client.harborWs.disconnect(true);
       client.harborWs.subscribeSession("00000000-0000-0000-0000-000000000002", () => {});

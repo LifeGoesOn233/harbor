@@ -489,6 +489,18 @@
   overflow: hidden;
 }
 
+.wb-term-parking {
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 960px;
+  height: 600px;
+  visibility: hidden;
+  pointer-events: none;
+  overflow: hidden;
+  contain: strict;
+}
+
 .wb-drop-catch-layer {
   position: absolute;
   inset: 0;

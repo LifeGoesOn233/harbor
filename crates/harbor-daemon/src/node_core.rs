@@ -19,12 +19,13 @@ use harbor_protocol::{
     GitDiscardRequest, GitFileLineChangesResponse, GitLogResponse, GitStageRequest,
     GitStructuredDiffResponse, GitSyncRequest, HealthResponse, NodeCreateSessionRequest,
     NodeDiscoverResponse, NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse,
-    SessionSummary, WsServerEvent,
+    SessionSummary, SessionTailResponse, WsServerEvent,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::pty::{PtyManager, PtySubscription, SpawnSessionTarget};
+use crate::pty::{PtyManager, PtySubscription, PtyWriteError, SpawnSessionTarget};
+use crate::turn::TurnTransition;
 
 pub type NodeCoreErr = (StatusCode, Json<ApiError>);
 
@@ -357,13 +358,43 @@ impl NodeCore {
         self.pty.kill_session(id)
     }
 
-    pub fn bracketed_paste_uuid(
+    pub async fn bracketed_paste_uuid(
         &self,
         id: Uuid,
         text: &str,
         submit: bool,
-    ) -> Result<(), String> {
-        self.pty.bracketed_paste(id, text, submit)
+    ) -> Result<(), PtyWriteError> {
+        self.pty.bracketed_paste(id, text, submit).await
+    }
+
+    #[allow(dead_code)]
+    pub fn child_pid(&self, id: Uuid) -> Option<u32> {
+        self.pty.child_pid(id)
+    }
+
+    #[allow(dead_code)]
+    pub fn subscribe_transitions(&self) -> broadcast::Receiver<TurnTransition> {
+        self.pty.subscribe_transitions()
+    }
+
+    pub fn session_tail(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        strip_ansi: bool,
+    ) -> Result<SessionTailResponse, NodeCoreErr> {
+        let uuid = Uuid::parse_str(id).map_err(|_| {
+            node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID")
+        })?;
+        self.pty
+            .read_scrollback_tail(uuid, max_bytes, strip_ansi)
+            .ok_or_else(|| {
+                node_core_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("Session '{id}' not found"),
+                )
+            })
     }
 
     pub fn apply_hook_uuid(&self, id: Uuid, req: &AgentHookRequest) -> Result<(), String> {
@@ -378,11 +409,11 @@ impl NodeCore {
         self.pty.subscribe_from(id, from_offset)
     }
 
-    pub fn write_pty_input(&self, id: Uuid, data: &[u8]) -> Result<(), String> {
-        self.pty.write_input(id, data)
+    pub fn try_write_pty_input(&self, id: Uuid, data: &[u8]) -> Result<(), PtyWriteError> {
+        self.pty.try_write_input(id, data)
     }
 
-    pub fn resize_pty(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), String> {
+    pub fn resize_pty(&self, id: Uuid, cols: u16, rows: u16) -> Result<(), PtyWriteError> {
         self.pty.resize(id, cols, rows)
     }
 
@@ -424,6 +455,8 @@ impl NodeCore {
             repos,
             commands: Vec::new(),
             forwards: Vec::new(),
+            parent_session_id: req.parent_session_id.clone(),
+            role: req.role.clone(),
         };
         let create_req = CreateSessionRequest {
             project_id: req.project_id,
@@ -437,6 +470,8 @@ impl NodeCore {
             title: req.title,
             commands: Vec::new(),
             forwards: Vec::new(),
+            parent_session_id: req.parent_session_id,
+            role: req.role,
             cols: req.cols,
             rows: req.rows,
         };
@@ -462,15 +497,37 @@ impl NodeCore {
         }
     }
 
-    pub fn paste_session(&self, id: &str, req: &PasteSessionRequest) -> Result<(), NodeCoreErr> {
+    pub async fn paste_session(&self, id: &str, req: &PasteSessionRequest) -> Result<(), NodeCoreErr> {
         let uuid = Uuid::parse_str(id)
             .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
         self.pty
             .bracketed_paste(uuid, &req.text, req.submit)
-            .map_err(|msg| node_core_err(StatusCode::BAD_REQUEST, "pty_write_error", msg))
+            .await
+            .map_err(|err| match err {
+                PtyWriteError::NotFound => node_core_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("Session '{id}' not found"),
+                ),
+                PtyWriteError::QueueFull | PtyWriteError::Timeout => node_core_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pty_queue_full",
+                    err.to_string(),
+                ),
+                PtyWriteError::Closed | PtyWriteError::Io(_) => {
+                    node_core_err(StatusCode::BAD_REQUEST, "pty_write_error", err.to_string())
+                }
+            })
     }
 
     pub fn apply_hook(&self, req: &AgentHookRequest) -> Result<(), NodeCoreErr> {
+        if req.generation.trim().is_empty() {
+            return Err(node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_hook",
+                "Hook generation is required",
+            ));
+        }
         let uuid = Uuid::parse_str(req.session_id.trim())
             .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
         self.pty

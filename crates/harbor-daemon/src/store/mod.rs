@@ -229,12 +229,18 @@ mod tests {
             commands: Vec::new(),
             forwards: Vec::new(),
             archived: false,
+            agent_session_id: Some("agent-uuid-123".into()),
+            parent_session_id: Some("parent-uuid-456".into()),
+            role: Some("reviewer".into()),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         store.upsert_session(&summary).await.unwrap();
 
         let reloaded = store.get_stored_session(&sid).await.unwrap().unwrap();
         assert_eq!(reloaded.forward_ssh_host.as_deref(), Some("bastion-gpu"));
+        assert_eq!(reloaded.agent_session_id.as_deref(), Some("agent-uuid-123"));
+        assert_eq!(reloaded.parent_session_id.as_deref(), Some("parent-uuid-456"));
+        assert_eq!(reloaded.role.as_deref(), Some("reviewer"));
         assert!(reloaded.capabilities.forwards);
         assert!(reloaded.capabilities.git);
 

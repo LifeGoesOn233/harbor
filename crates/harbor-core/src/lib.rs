@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod config;
 pub mod discovery;
 pub mod fs;

@@ -61,10 +61,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', () =
     await expect(tab).toBeHidden();
     await expect(row).toBeVisible(); // Closing the tab does not stop the process.
     expect(await page.evaluate(() => document.hasFocus())).toBe(true);
-    for (const state of ["working", "done"]) {
-      const res = await page.request.post(`${daemon.url}/api/hooks/agent`, { data: { session_id: id, state } });
+    const sessRes = await page.request.get(`${daemon.url}/api/sessions`);
+    const sessList = (await sessRes.json()) as Array<{ id: string; facts: { generation: string } }>;
+    const generation = sessList.find((s) => s.id === id)!.facts.generation;
+    for (const [hookState, domState] of [
+      ["working", "working"],
+      ["ended", "done"],
+    ] as const) {
+      const res = await page.request.post(`${daemon.url}/api/hooks/agent`, {
+        data: { session_id: id, generation, state: hookState },
+      });
       expect(res.ok()).toBe(true);
-      await expect(row).toHaveAttribute("data-session-state", state);
+      await expect(row).toHaveAttribute("data-session-state", domState);
     }
     await expect.poll(() => notifications.slice()).toEqual([id, id, id]);
     await expect.poll(desktopCalls, { timeout: 3000 }).toEqual([id]);

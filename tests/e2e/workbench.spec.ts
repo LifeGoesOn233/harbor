@@ -839,10 +839,15 @@ test.describe("Harbor Web Workbench", () => {
     await expect(page.locator('aside[aria-label="Projects and Sessions"]')).toBeVisible();
 
     // Approval jump from footer chip back to proj-beta-pinned's waiting session
+    const sessBetaList = (await (
+      await request.get(`${daemon.url}/api/sessions?project_id=${betaId}`)
+    ).json()) as Array<{ id: string; facts: { generation: string } }>;
+    const betaGeneration = sessBetaList.find((s) => s.id === betaSessionId)!.facts.generation;
     const hookRes = await request.post(`${daemon.url}/api/hooks/agent`, {
       data: {
         session_id: betaSessionId,
-        state: "waiting_approval",
+        generation: betaGeneration,
+        state: "approval",
         message: "Phase 1A approval jump check",
       },
     });
@@ -885,13 +890,16 @@ test.describe("Harbor Web Workbench", () => {
     await page.locator(".tree-row", { hasText: "quoted-empty.csv" }).click();
     const values = page.getByTestId("csv-table-viewer").locator("tbody tr td:last-child");
     await expect(values).toHaveText(["", "middle", ""]);
-    await expect(terminal).toHaveCSS("display", "flex");
+    await expect(terminal).toBeVisible();
+    await expect(terminal).toHaveCSS("visibility", "visible");
     const preview = page.locator(".wb-pane.pane-preview");
     await preview.getByRole("button", { name: "Maximize current tab" }).click();
     // Check the terminal's own visible prop, even when its split parent is hidden.
-    await expect(terminal).toHaveCSS("display", "none");
+    await expect(terminal).toBeHidden();
+    await expect(terminal).toHaveCSS("visibility", "hidden");
     await preview.getByRole("button", { name: "Restore layout" }).click();
-    await expect(terminal).toHaveCSS("display", "flex");
+    await expect(terminal).toBeVisible();
+    await expect(terminal).toHaveCSS("visibility", "visible");
   });
 
   for (const kind of ["ssh", "remote_daemon"] as const) {
@@ -1207,12 +1215,27 @@ test.describe("Harbor Web Workbench", () => {
     await expect(page.locator(`.sidebar-session-row[data-session-id="${alphaSid}"]`)).toBeVisible();
 
     // Wave 1: State Views (Needs Input / Done) & Session Archive -> Archived tab -> Unarchive
+    const alphaSessions = (await (
+      await request.get(`${daemon.url}/api/sessions`)
+    ).json()) as Array<{ id: string; facts: { generation: string } }>;
+    const alphaGen = alphaSessions.find((s) => s.id === alphaSid)!.facts.generation;
+    const secondGen = alphaSessions.find((s) => s.id === secondSid)!.facts.generation;
     const hookWaitRes = await request.post(`${daemon.url}/api/hooks/agent`, {
-      data: { session_id: alphaSid, state: "waiting_approval", message: "Review wave4" },
+      data: {
+        session_id: alphaSid,
+        generation: alphaGen,
+        state: "approval",
+        message: "Review wave4",
+      },
     });
     expect(hookWaitRes.ok()).toBeTruthy();
     const hookDoneRes = await request.post(`${daemon.url}/api/hooks/agent`, {
-      data: { session_id: secondSid, state: "done", message: "Wave4 ready" },
+      data: {
+        session_id: secondSid,
+        generation: secondGen,
+        state: "ended",
+        message: "Wave4 ready",
+      },
     });
     expect(hookDoneRes.ok()).toBeTruthy();
 

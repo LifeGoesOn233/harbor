@@ -16,6 +16,34 @@ interface XtermCellDimensions {
   };
 }
 
+let cachedPlatformScrollbarWidth: number | null = null;
+
+function measurePlatformScrollbarWidth(): number {
+  if (cachedPlatformScrollbarWidth !== null) {
+    return cachedPlatformScrollbarWidth;
+  }
+  if (typeof document === "undefined" || !document.body) {
+    return 8;
+  }
+  try {
+    const probe = document.createElement("div");
+    probe.style.position = "fixed";
+    probe.style.left = "-9999px";
+    probe.style.top = "-9999px";
+    probe.style.width = "100px";
+    probe.style.height = "100px";
+    probe.style.overflowY = "scroll";
+    probe.style.visibility = "hidden";
+    document.body.appendChild(probe);
+    const w = probe.offsetWidth - probe.clientWidth;
+    document.body.removeChild(probe);
+    cachedPlatformScrollbarWidth = w > 0 ? w : 8;
+  } catch {
+    cachedPlatformScrollbarWidth = 8;
+  }
+  return cachedPlatformScrollbarWidth;
+}
+
 /**
  * Safely computes and applies terminal cols/rows against an unpadded mount container,
  * clamping FitAddon's proposal to avoid bottom prompt clipping and right-edge overflow.
@@ -42,13 +70,10 @@ export function fitTerminalSafely(
   if (cell && cell.width && cell.width > 0 && cell.height && cell.height > 0) {
     let scrollbarWidth = 0;
     if (term.options.scrollback !== 0) {
+      const baseWidth = measurePlatformScrollbarWidth();
       const viewport = mountEl.querySelector<HTMLElement>(".xterm-viewport");
-      if (viewport) {
-        const measured = viewport.offsetWidth - viewport.clientWidth;
-        scrollbarWidth = measured > 0 ? measured + 2 : 10;
-      } else {
-        scrollbarWidth = 10;
-      }
+      const measured = viewport ? Math.max(0, viewport.offsetWidth - viewport.clientWidth) : 0;
+      scrollbarWidth = Math.max(baseWidth, measured) + 2;
     }
     const maxRows = Math.max(1, Math.floor(mountEl.clientHeight / cell.height));
     const maxCols = Math.max(2, Math.floor((mountEl.clientWidth - scrollbarWidth) / cell.width));

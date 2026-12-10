@@ -10,4 +10,4 @@ export type CreateSessionRequest = { project_id: string, node: NodeRef | null, f
 /**
  * Optional subpath relative to `root_path` (e.g., `"repo-core"`).
  */
-cwd_rel: string | null, title: string | null, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, cols: number | null, rows: number | null, };
+cwd_rel: string | null, title: string | null, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, parent_session_id?: string, role?: string, cols: number | null, rows: number | null, };

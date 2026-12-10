@@ -3,8 +3,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use futures_util::future::join_all;
 use harbor_core::config::load_project_config;
 use harbor_core::discovery::discover_project_repos;
@@ -18,7 +20,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::hub::remote_node::normalize_endpoint;
-use crate::pty::SpawnSessionTarget;
+use crate::hub::remote_node::proxy::forward_to_node;
+use crate::pty::{PtyWriteError, SpawnSessionTarget};
 use crate::state::{AppState, validate_local_dir};
 use crate::store::sessions::RemoteKillTarget;
 
@@ -27,6 +30,12 @@ use super::{ApiErr, api_err};
 #[derive(Debug, Deserialize)]
 pub(super) struct SessionListQuery {
     project_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SessionTailQuery {
+    max_bytes: Option<usize>,
+    strip_ansi: Option<bool>,
 }
 
 /// Lightweight routing target for data-plane endpoints (`fs/*`, `git/*`, `forwards/*`):
@@ -179,6 +188,15 @@ fn merge_remote_metadata(live: &mut SessionSummary, stored: &SessionSummary, tit
     if live.forward_ssh_host.is_none() {
         live.forward_ssh_host.clone_from(&stored.forward_ssh_host);
     }
+    if live.agent_session_id.is_none() {
+        live.agent_session_id.clone_from(&stored.agent_session_id);
+    }
+    if live.parent_session_id.is_none() {
+        live.parent_session_id.clone_from(&stored.parent_session_id);
+    }
+    if live.role.is_none() {
+        live.role.clone_from(&stored.role);
+    }
     live.capabilities =
         SessionCapabilities::for_target(&live.node, live.forward_ssh_host.as_deref());
     live.archived = stored.archived;
@@ -231,6 +249,18 @@ pub(super) async fn resolve_session_summary(
     ))
 }
 
+fn normalize_node_ref(node: &NodeRef) -> NodeRef {
+    match node {
+        NodeRef::Local => NodeRef::Local,
+        NodeRef::Ssh { ssh_host } => NodeRef::Ssh {
+            ssh_host: ssh_host.trim().to_string(),
+        },
+        NodeRef::RemoteDaemon { endpoint } => NodeRef::RemoteDaemon {
+            endpoint: normalize_endpoint(endpoint),
+        },
+    }
+}
+
 pub(super) async fn spawn_resolved_session(
     state: &AppState,
     project: &Project,
@@ -256,24 +286,43 @@ pub(super) async fn spawn_resolved_session(
         None => (false, None),
     };
 
+    let requested_node = req.node.as_ref().map(normalize_node_ref);
+
     let (node, raw_path, mut commands, mut forwards, mut forward_ssh_host) = match raw_root {
         Some(path) => (
-            req.node.clone().unwrap_or(NodeRef::Local),
+            requested_node.unwrap_or(NodeRef::Local),
             path,
             std::mem::take(&mut req.commands),
             std::mem::take(&mut req.forwards),
             req_fwd_ssh,
         ),
         None => {
-            let loc = project.locations.first().ok_or_else(|| {
-                api_err(
-                    StatusCode::BAD_REQUEST,
-                    "missing_location",
-                    "Specify a directory path or add an initial location to the Project",
-                )
-            })?;
+            let loc = if let Some(ref target_node) = requested_node {
+                project
+                    .locations
+                    .iter()
+                    .find(|l| normalize_node_ref(&l.node) == *target_node)
+                    .ok_or_else(|| {
+                        api_err(
+                            StatusCode::BAD_REQUEST,
+                            "missing_location",
+                            format!(
+                                "No saved location for the requested node on project '{}'; specify --path / root_path",
+                                project.name
+                            ),
+                        )
+                    })?
+            } else {
+                project.locations.first().ok_or_else(|| {
+                    api_err(
+                        StatusCode::BAD_REQUEST,
+                        "missing_location",
+                        "Specify a directory path or add an initial location to the Project",
+                    )
+                })?
+            };
             (
-                loc.node.clone(),
+                normalize_node_ref(&loc.node),
                 loc.root_path.clone(),
                 if req.commands.is_empty() {
                     loc.commands.clone()
@@ -297,7 +346,7 @@ pub(super) async fn spawn_resolved_session(
     if let Some(loc) = project
         .locations
         .iter()
-        .find(|l| l.node == node && l.root_path == raw_path)
+        .find(|l| normalize_node_ref(&l.node) == node && l.root_path == raw_path)
     {
         if commands.is_empty() {
             commands = loc.commands.clone();
@@ -337,6 +386,8 @@ pub(super) async fn spawn_resolved_session(
                 repos,
                 commands: commands.clone(),
                 forwards: forwards.clone(),
+                parent_session_id: req.parent_session_id.clone(),
+                role: req.role.clone(),
             };
             req.node = Some(NodeRef::Local);
             req.root_path = Some(canonical_str);
@@ -369,6 +420,8 @@ pub(super) async fn spawn_resolved_session(
                     args: req.args,
                     cwd_rel: req.cwd_rel,
                     title: req.title,
+                    parent_session_id: req.parent_session_id,
+                    role: req.role,
                     cols: req.cols,
                     rows: req.rows,
                 })
@@ -403,6 +456,8 @@ pub(super) async fn spawn_resolved_session(
                     args: req.args,
                     cwd_rel: req.cwd_rel,
                     title: req.title,
+                    parent_session_id: req.parent_session_id,
+                    role: req.role,
                     cols: req.cols,
                     rows: req.rows,
                 })
@@ -637,6 +692,8 @@ pub(super) async fn restart_session(
         title: Some(prev.title.clone()),
         commands: prev.commands.clone(),
         forwards: prev.forwards.clone(),
+        parent_session_id: prev.parent_session_id.clone(),
+        role: prev.role.clone(),
         cols: None,
         rows: None,
     };
@@ -739,12 +796,27 @@ pub(super) async fn paste_session(
 ) -> Result<StatusCode, ApiErr> {
     let uuid = Uuid::parse_str(&id)
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
-    if state
+    match state
         .local_core
         .bracketed_paste_uuid(uuid, &req.text, req.submit)
-        .is_ok()
+        .await
     {
-        return Ok(StatusCode::NO_CONTENT);
+        Ok(()) => return Ok(StatusCode::NO_CONTENT),
+        Err(PtyWriteError::NotFound) => {}
+        Err(err @ (PtyWriteError::QueueFull | PtyWriteError::Timeout)) => {
+            return Err(api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "pty_queue_full",
+                err.to_string(),
+            ));
+        }
+        Err(err @ (PtyWriteError::Closed | PtyWriteError::Io(_))) => {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "pty_write_error",
+                err.to_string(),
+            ));
+        }
     }
     let client = if let Some(c) = state.nodes.client_for_session(uuid) {
         c
@@ -770,10 +842,64 @@ pub(super) async fn paste_session(
         .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_paste_error", msg))
 }
 
+pub(super) async fn tail_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<SessionTailQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let max_bytes = query.max_bytes.unwrap_or(32_768);
+    let strip_ansi = query.strip_ansi.unwrap_or(false);
+    if let Ok(uuid) = Uuid::parse_str(&id)
+        && state.local_core.session_summary(uuid).is_some()
+    {
+        return match state.local_core.session_tail(&id, max_bytes, strip_ansi) {
+            Ok(tail) => (StatusCode::OK, Json(tail)).into_response(),
+            Err(err) => err.into_response(),
+        };
+    }
+
+    let target = match resolve_session_target(&state, &id).await {
+        Ok(t) => t,
+        Err(err) => return err.into_response(),
+    };
+    if matches!(target.node, NodeRef::Local) {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Session '{id}' is not running locally"),
+        )
+        .into_response();
+    }
+
+    let client = match state.resolve_remote_client(&target.node).await {
+        Ok(c) => c,
+        Err(msg) => return api_err(StatusCode::BAD_GATEWAY, "node_tail_error", msg).into_response(),
+    };
+    let max_str = max_bytes.to_string();
+    let strip_str = strip_ansi.to_string();
+    forward_to_node(
+        &client,
+        Method::GET,
+        &format!("/node/sessions/{id}/tail"),
+        &[("max_bytes", max_str.as_str()), ("strip_ansi", strip_str.as_str())],
+        &headers,
+        Body::empty(),
+    )
+    .await
+}
+
 pub(super) async fn agent_hook(
     State(state): State<AppState>,
     Json(req): Json<AgentHookRequest>,
 ) -> Result<StatusCode, ApiErr> {
+    if req.generation.trim().is_empty() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_hook",
+            "Hook generation is required",
+        ));
+    }
     let uuid = Uuid::parse_str(req.session_id.trim())
         .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
     if state.local_core.apply_hook_uuid(uuid, &req).is_ok() {

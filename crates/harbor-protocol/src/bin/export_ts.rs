@@ -15,8 +15,8 @@ use harbor_protocol::{
     NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
     ProjectGitStatusResponse, RegisterProjectRequest, ReorderProjectsRequest, RepoGitStatus,
     RestartSessionRequest, RuntimeStatusResponse, SaveSshHostRequest, SessionCapabilities,
-    SessionLocation, SessionState, SessionSummary, SessionWorkload, SshHostEntry,
-    UpdateProjectRequest, UpdateSessionRequest, WsClientEvent, WsServerEvent,
+    SessionLocation, SessionState, SessionSummary, SessionTailResponse, SessionWorkload,
+    SshHostEntry, UpdateProjectRequest, UpdateSessionRequest, WsClientEvent, WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -40,6 +40,7 @@ fn export_all_types(staging_dir: &Path) -> Result<(), Box<dyn std::error::Error>
     SessionWorkload::export_all(&cfg)?;
     SessionState::export_all(&cfg)?;
     SessionSummary::export_all(&cfg)?;
+    SessionTailResponse::export_all(&cfg)?;
     CreateSessionRequest::export_all(&cfg)?;
     UpdateSessionRequest::export_all(&cfg)?;
     RestartSessionRequest::export_all(&cfg)?;

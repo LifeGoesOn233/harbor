@@ -313,7 +313,28 @@ pub struct SessionSummary {
     pub forwards: Vec<PortForwardSpec>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<String>,
     pub created_at: String,
+}
+
+/// Read-only scrollback tail snapshot returned by `GET /api/sessions/{id}/tail`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionTailResponse {
+    pub session_id: String,
+    pub content: String,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    pub truncated: bool,
+    pub stripped_ansi: bool,
 }
 
 /// Request payload for `POST /api/sessions`.
@@ -338,6 +359,12 @@ pub struct CreateSessionRequest {
     pub commands: Vec<CommandSpec>,
     #[serde(default)]
     pub forwards: Vec<PortForwardSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
 }
@@ -369,6 +396,12 @@ pub struct NodeCreateSessionRequest {
     pub args: Option<Vec<String>>,
     pub cwd_rel: Option<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
 }
@@ -779,9 +812,7 @@ pub struct RuntimeStatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct AgentHookRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub generation: Option<String>,
+    pub generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub turn_id: Option<String>,
@@ -793,7 +824,7 @@ pub struct AgentHookRequest {
     pub result: Option<TurnResult>,
 
     pub session_id: String,
-    pub state: SessionState,
+    pub state: TurnState,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
@@ -837,6 +868,13 @@ pub enum WsServerEvent {
         #[ts(type = "number")]
         end_offset: u64,
         reset: bool,
+        #[serde(default)]
+        already_attached: bool,
+    },
+    PtyInputError {
+        session_id: String,
+        code: String,
+        message: String,
     },
     SessionNotification {
         session_id: String,

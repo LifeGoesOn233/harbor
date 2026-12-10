@@ -85,6 +85,7 @@ pub fn build_router(state: AppState) -> Router {
             post(sessions::restart_session),
         )
         .route("/api/sessions/{id}/paste", post(sessions::paste_session))
+        .route("/api/sessions/{id}/tail", get(sessions::tail_session))
         .route("/api/sessions/{id}/fs/list", get(fs::list_session_files))
         .route("/api/sessions/{id}/fs/read", get(fs::read_session_file))
         .route("/api/sessions/{id}/fs/raw", get(fs::read_session_raw_file))
@@ -321,6 +322,9 @@ mod tests {
                 commands: Vec::new(),
                 forwards: Vec::new(),
                 archived: false,
+                agent_session_id: None,
+                parent_session_id: None,
+                role: None,
                 created_at: chrono::Utc::now().to_rfc3339(),
             })
             .await
@@ -360,6 +364,9 @@ mod tests {
                 commands: Vec::new(),
                 forwards: Vec::new(),
                 archived: false,
+                agent_session_id: None,
+                parent_session_id: None,
+                role: None,
                 created_at: chrono::Utc::now().to_rfc3339(),
             })
             .await
@@ -396,6 +403,9 @@ mod tests {
                 commands: Vec::new(),
                 forwards: Vec::new(),
                 archived: false,
+                agent_session_id: None,
+                parent_session_id: None,
+                role: None,
                 created_at: chrono::Utc::now().to_rfc3339(),
             })
             .await
@@ -947,6 +957,8 @@ mod tests {
             title: Some("Race".into()),
             commands: Vec::new(),
             forwards: Vec::new(),
+            parent_session_id: None,
+            role: None,
             cols: Some(80),
             rows: Some(24),
         };
@@ -1099,6 +1111,656 @@ mod tests {
 
         node_server.abort();
         node_runtime.shutdown();
+        state.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_tail_and_strict_agent_hook_work_locally_and_across_remote_nodes() {
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
+
+        let dir = std::env::temp_dir().join(format!("hb-tail-hook-{}", Uuid::new_v4()));
+        let local_root = dir.join("local-ws");
+        let remote_root = dir.join("remote-ws");
+        std::fs::create_dir_all(&local_root).unwrap();
+        std::fs::create_dir_all(&remote_root).unwrap();
+
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: None,
+                ..Default::default()
+            },
+        );
+        let node_app = build_node_router(node_runtime.clone());
+        let node_server = tokio::spawn(async move {
+            axum::serve(node_listener, node_app).await.unwrap();
+        });
+
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("tail-hook".into()),
+                root_path: None,
+                node: None,
+                forward_ssh_host: None,
+            })
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+
+        let create_sess = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/sessions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::CREATED);
+                serde_json::from_slice::<SessionSummary>(
+                    &to_bytes(res.into_body(), 32 * 1024).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+
+        let local = create_sess(serde_json::json!({
+            "project_id": project.id,
+            "node": { "kind": "local" },
+            "root_path": local_root.to_string_lossy(),
+            "command": "/bin/sh",
+            "args": ["-c", "printf '\\033[32mLOCAL_TAIL_OK\\033[0m\\n'; sleep 5"],
+            "parent_session_id": "parent-1",
+            "role": "worker"
+        }))
+        .await;
+        assert_eq!(local.parent_session_id.as_deref(), Some("parent-1"));
+        assert_eq!(local.role.as_deref(), Some("worker"));
+
+        let remote = create_sess(serde_json::json!({
+            "project_id": project.id,
+            "node": { "kind": "remote_daemon", "endpoint": node_endpoint },
+            "root_path": remote_root.to_string_lossy(),
+            "command": "/bin/sh",
+            "args": ["-c", "printf '\\033[36mREMOTE_TAIL_OK\\033[0m\\n'; sleep 5"],
+            "parent_session_id": local.id,
+            "role": "subagent"
+        }))
+        .await;
+        assert_eq!(remote.parent_session_id.as_deref(), Some(local.id.as_str()));
+        assert_eq!(remote.role.as_deref(), Some("subagent"));
+
+        // Wait briefly for initial scrollback on both PTYs.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let local_raw: harbor_protocol::SessionTailResponse = serde_json::from_slice(
+            &to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/sessions/{}/tail?max_bytes=4096", local.id))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                32 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!local_raw.stripped_ansi);
+        assert!(local_raw.content.contains("LOCAL_TAIL_OK"));
+
+        let remote_clean: harbor_protocol::SessionTailResponse = serde_json::from_slice(
+            &to_bytes(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/sessions/{}/tail?max_bytes=4096&strip_ansi=true",
+                                remote.id
+                            ))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_body(),
+                32 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(remote_clean.stripped_ansi);
+        assert!(remote_clean.content.contains("REMOTE_TAIL_OK"));
+        assert!(!remote_clean.content.contains("\x1b[36m"));
+
+        // Strict hook rejects empty generation (400) and accepts TurnState::NeedsInput directly.
+        let empty_gen = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hooks/agent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "session_id": local.id,
+                            "generation": "",
+                            "state": "needs_input"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_gen.status(), StatusCode::BAD_REQUEST);
+
+        let needs_input_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hooks/agent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "session_id": remote.id,
+                            "generation": remote.facts.generation,
+                            "state": "needs_input",
+                            "message": "Clarify target branch"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(needs_input_res.status(), StatusCode::NO_CONTENT);
+
+        let updated_sessions: Vec<SessionSummary> = serde_json::from_slice(
+            &to_bytes(
+                app.oneshot(
+                    Request::builder()
+                        .uri(format!("/api/sessions?project_id={}", project.id))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+                32 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let updated_remote = updated_sessions.iter().find(|s| s.id == remote.id).unwrap();
+        assert_eq!(updated_remote.facts.turn, TurnState::NeedsInput);
+
+        node_server.abort();
+        node_runtime.shutdown();
+        state.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_session_honors_explicit_node_without_root_path_and_rejects_missing_location() {
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
+
+        let dir = std::env::temp_dir().join(format!("hb-node-loc-{}", Uuid::new_v4()));
+        let local_root = dir.join("local-ws");
+        let remote_root = dir.join("remote-ws");
+        std::fs::create_dir_all(&local_root).unwrap();
+        std::fs::create_dir_all(&remote_root).unwrap();
+
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: None,
+                ..Default::default()
+            },
+        );
+        let node_app = build_node_router(node_runtime.clone());
+        let node_server = tokio::spawn(async move {
+            axum::serve(node_listener, node_app).await.unwrap();
+        });
+
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("multi-loc".into()),
+                root_path: Some(local_root.to_string_lossy().into_owned()),
+                node: Some(NodeRef::Local),
+                forward_ssh_host: None,
+            })
+            .await
+            .unwrap();
+        state
+            .record_project_location(
+                &project.id,
+                "remote-ws",
+                &NodeRef::RemoteDaemon {
+                    endpoint: node_endpoint.clone(),
+                },
+                &remote_root.to_string_lossy(),
+                None,
+                &[],
+                &[],
+            )
+            .await;
+
+        let client = state.nodes.client_for(&node_endpoint);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !client.is_connected() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let app = build_router(state.clone());
+
+        // Omit root_path while targeting RemoteDaemon -> must resolve RemoteDaemon location, NOT Local[0].
+        let remote_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_id": project.id,
+                            "node": { "kind": "remote_daemon", "endpoint": format!("{node_endpoint}/") },
+                            "command": "/bin/cat",
+                            "args": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_res.status(), StatusCode::CREATED);
+        let remote_sess: SessionSummary = serde_json::from_slice(
+            &to_bytes(remote_res.into_body(), 32 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            remote_sess.node,
+            NodeRef::RemoteDaemon {
+                endpoint: node_endpoint.clone()
+            }
+        );
+        assert_eq!(remote_sess.root_path, remote_root.to_string_lossy());
+
+        // Omit root_path while targeting an unregistered SSH host -> 400 missing_location, 0 created.
+        let missing_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_id": project.id,
+                            "node": { "kind": "ssh", "ssh_host": "nonexistent-ssh" },
+                            "command": "/bin/cat",
+                            "args": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), StatusCode::BAD_REQUEST);
+        let err: ApiError = serde_json::from_slice(
+            &to_bytes(missing_res.into_body(), 16 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err.code, "missing_location");
+        assert_eq!(state.local_core.pty.list_sessions(None).len(), 0);
+        assert_eq!(node_runtime.core.pty.list_sessions(None).len(), 1);
+
+        node_server.abort();
+        node_runtime.shutdown();
+        state.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_first_subscribe_forwards_true_node_pty_sync_boundary_and_live_io() {
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
+        use futures_util::{SinkExt, StreamExt};
+        use harbor_protocol::{FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, SessionTailResponse, WsClientEvent};
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
+
+        let dir = std::env::temp_dir().join(format!("hb-remote-sync-{}", Uuid::new_v4()));
+        let remote_root = dir.join("remote-ws");
+        std::fs::create_dir_all(&remote_root).unwrap();
+
+        let node_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_endpoint = format!("http://{}", node_listener.local_addr().unwrap());
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            node_endpoint.clone(),
+            NodeServerConfig {
+                auth_token: None,
+                ..Default::default()
+            },
+        );
+        let node_app = build_node_router(node_runtime.clone());
+        let node_server = tokio::spawn(async move {
+            axum::serve(node_listener, node_app).await.unwrap();
+        });
+
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("remote-sync".into()),
+                root_path: None,
+                node: None,
+                forward_ssh_host: None,
+            })
+            .await
+            .unwrap();
+
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let hub_server = tokio::spawn(async move {
+            axum::serve(hub_listener, app).await.unwrap();
+        });
+
+        let create_res = reqwest::Client::new()
+            .post(format!("http://{hub_addr}/api/sessions"))
+            .json(&serde_json::json!({
+                "project_id": project.id,
+                "node": { "kind": "remote_daemon", "endpoint": node_endpoint },
+                "root_path": remote_root.to_string_lossy(),
+                "command": "/bin/sh",
+                "args": ["-c", "printf 'HIST_LINE_1\\n'; while IFS= read -r line; do printf 'LIVE:%s\\n' \"$line\"; done"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: SessionSummary = create_res.json().await.unwrap();
+        let sid_uuid = Uuid::parse_str(&created.id).unwrap();
+
+        // Confirm Node already produced history while Hub cache has never subscribed yet.
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let tail: SessionTailResponse = reqwest::get(format!(
+                    "{node_endpoint}/node/sessions/{}/tail?raw=true",
+                    created.id
+                ))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+                if tail.content.contains("HIST_LINE_1") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // First subscribe over Hub WS must receive non-zero PtySync BEFORE HIST_LINE_1 binary frames.
+        let (mut ws1, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
+        let _ = ws1.next().await;
+        ws1.send(TungsteniteMsg::Text(
+            serde_json::to_string(&WsClientEvent::SubscribeSession {
+                session_id: created.id.clone(),
+                from_offset: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let (first_sync_end, seen_hist_in_ws1) =
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                let mut sync_info: Option<(u64, u64, bool)> = None;
+                let mut buf = Vec::new();
+                while let Some(Ok(msg)) = ws1.next().await {
+                    match msg {
+                        TungsteniteMsg::Text(txt) => {
+                            if let Ok(WsServerEvent::PtySync {
+                                session_id,
+                                start_offset,
+                                end_offset,
+                                already_attached,
+                                ..
+                            }) = serde_json::from_str::<WsServerEvent>(&txt)
+                                && session_id == created.id
+                            {
+                                assert!(
+                                    buf.is_empty(),
+                                    "PtySync must arrive BEFORE snapshot binary bytes"
+                                );
+                                sync_info = Some((start_offset, end_offset, already_attached));
+                            }
+                        }
+                        TungsteniteMsg::Binary(bin)
+                            if bin.first() == Some(&FRAME_PTY_OUTPUT)
+                                && bin.len() >= 17
+                                && bin[1..17] == *sid_uuid.as_bytes() =>
+                        {
+                            buf.extend_from_slice(&bin[17..]);
+                            if let Some((s, e, already)) = sync_info
+                                && String::from_utf8_lossy(&buf).contains("HIST_LINE_1")
+                            {
+                                assert_eq!(s, 0);
+                                assert!(e >= 12, "expected non-zero Node snapshot end_offset, got {e}");
+                                assert!(!already);
+                                return (e, buf);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("ws1 closed before receiving PtySync and history");
+            })
+            .await
+            .unwrap();
+        assert!(!seen_hist_in_ws1.is_empty());
+
+        // Live bytes after snapshot succeed cleanly.
+        let mut live_in = Vec::with_capacity(17 + 6);
+        live_in.push(FRAME_PTY_INPUT);
+        live_in.extend_from_slice(sid_uuid.as_bytes());
+        live_in.extend_from_slice(b"ping1\n");
+        ws1.send(TungsteniteMsg::Binary(live_in.into())).await.unwrap();
+        let got_live1 = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            let mut acc = Vec::new();
+            while let Some(Ok(TungsteniteMsg::Binary(bin))) = ws1.next().await {
+                if bin.first() == Some(&FRAME_PTY_OUTPUT)
+                    && bin.len() >= 17
+                    && bin[1..17] == *sid_uuid.as_bytes()
+                {
+                    acc.extend_from_slice(&bin[17..]);
+                    if String::from_utf8_lossy(&acc).contains("LIVE:ping1") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(got_live1);
+
+        // Drop ws1 so Hub unsubscribes and Hub cache is cleared, then reconnect with ws2.
+        drop(ws1);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let (mut ws2, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
+        let _ = ws2.next().await;
+        ws2.send(TungsteniteMsg::Text(
+            serde_json::to_string(&WsClientEvent::SubscribeSession {
+                session_id: created.id.clone(),
+                from_offset: None,
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            let mut sync_info: Option<(u64, u64, bool)> = None;
+            let mut buf = Vec::new();
+            while let Some(Ok(msg)) = ws2.next().await {
+                match msg {
+                    TungsteniteMsg::Text(txt) => {
+                        if let Ok(WsServerEvent::PtySync {
+                            session_id,
+                            start_offset,
+                            end_offset,
+                            already_attached,
+                            ..
+                        }) = serde_json::from_str::<WsServerEvent>(&txt)
+                            && session_id == created.id
+                        {
+                            assert!(buf.is_empty(), "second PtySync must arrive BEFORE snapshot");
+                            sync_info = Some((start_offset, end_offset, already_attached));
+                        }
+                    }
+                    TungsteniteMsg::Binary(bin)
+                        if bin.first() == Some(&FRAME_PTY_OUTPUT)
+                            && bin.len() >= 17
+                            && bin[1..17] == *sid_uuid.as_bytes() =>
+                    {
+                        buf.extend_from_slice(&bin[17..]);
+                        if let Some((s, e, already)) = sync_info
+                            && String::from_utf8_lossy(&buf).contains("LIVE:ping1")
+                        {
+                            assert_eq!(s, 0);
+                            assert!(e > first_sync_end);
+                            assert!(already, "re-attach must mark already_attached = true");
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("ws2 closed before receiving PtySync and history");
+        })
+        .await
+        .unwrap();
+
+        hub_server.abort();
+        node_server.abort();
+        node_runtime.shutdown();
+        state.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paste_route_returns_error_when_local_pty_is_closed() {
+        let dir = std::env::temp_dir().join(format!("hb-paste-closed-{}", Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("paste-closed".into()),
+                root_path: Some(ws.to_string_lossy().into_owned()),
+                node: Some(NodeRef::Local),
+                forward_ssh_host: None,
+            })
+            .await
+            .unwrap();
+
+        let mut rx = state.events_tx.subscribe();
+        let app = build_router(state.clone());
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_id": project.id,
+                            "command": "/bin/sh",
+                            "args": ["-c", "exit 0"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let created: SessionSummary =
+            serde_json::from_slice(&to_bytes(create_res.into_body(), 32 * 1024).await.unwrap())
+                .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Ok(WsServerEvent::SessionStateChanged { session_id, facts }) = rx.recv().await
+                    && session_id == created.id
+                    && facts.process == ProcessState::Exited
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let paste_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/paste", created.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "text": "hello", "submit": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paste_res.status(), StatusCode::BAD_REQUEST);
+        let err: ApiError =
+            serde_json::from_slice(&to_bytes(paste_res.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(err.code, "pty_write_error");
+
         state.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }

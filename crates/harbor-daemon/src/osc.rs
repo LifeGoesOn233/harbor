@@ -24,6 +24,7 @@ pub enum OscEvent {
         title: String,
         explicit: bool,
     },
+    AltScreen(bool),
 }
 
 /// Stateful bypass OSC scanner built on `vte::Parser` (L2 agent state detection).
@@ -65,6 +66,19 @@ struct OscPerformer {
 }
 
 impl Perform for OscPerformer {
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+        if !ignore && intermediates == b"?" && matches!(action, 'h' | 'l') {
+            let enter = action == 'h';
+            for sub in params.iter() {
+                if let Some(&mode) = sub.first()
+                    && matches!(mode, 47 | 1047 | 1049)
+                {
+                    self.events.push(OscEvent::AltScreen(enter));
+                }
+            }
+        }
+    }
+
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
         let Some(cmd) = params.first() else {
             return;
@@ -280,6 +294,54 @@ fn looks_like_shell_prompt_title(s: &str) -> bool {
     false
 }
 
+/// Stateful plain-text extractor that strips ANSI CSI/OSC/ESC sequences across arbitrary chunk
+/// boundaries and appends readable UTF-8 bytes (`print` chars + `\n`, `\r`, `\t`).
+pub struct PlainTextExtractor {
+    parser: Parser,
+}
+
+impl Default for PlainTextExtractor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlainTextExtractor {
+    pub fn new() -> Self {
+        Self {
+            parser: Parser::new(),
+        }
+    }
+
+    pub fn advance_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        struct BytePerformer<'a>(&'a mut Vec<u8>);
+
+        impl Perform for BytePerformer<'_> {
+            fn print(&mut self, c: char) {
+                let mut buf = [0u8; 4];
+                self.0.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+
+            fn execute(&mut self, byte: u8) {
+                if matches!(byte, b'\n' | b'\r' | b'\t') {
+                    self.0.push(byte);
+                }
+            }
+        }
+
+        let mut performer = BytePerformer(out);
+        self.parser.advance(&mut performer, bytes);
+    }
+}
+
+/// Strips ANSI CSI/OSC/ESC control sequences while keeping readable UTF-8 text and line breaks.
+#[cfg(test)]
+pub fn strip_ansi_escape_sequences(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len());
+    PlainTextExtractor::new().advance_into(bytes, &mut out);
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +499,23 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn vte_csi_detects_alt_screen_across_arbitrary_byte_splits_and_strips_ansi() {
+        let mut scanner = OscScanner::new();
+        let mut collected = Vec::new();
+        for &b in b"hello \x1b[?2004;1049hscreen\x1b[?1049lbye" {
+            collected.extend(scanner.advance(&[b]));
+        }
+        assert_eq!(
+            collected,
+            vec![OscEvent::AltScreen(true), OscEvent::AltScreen(false)]
+        );
+
+        let stripped = strip_ansi_escape_sequences(
+            b"\x1b[32mgreen\x1b[0m\r\n\x1b]0;title\x07\x1b[?2026$pline2",
+        );
+        assert_eq!(stripped, "green\r\nline2");
     }
 }

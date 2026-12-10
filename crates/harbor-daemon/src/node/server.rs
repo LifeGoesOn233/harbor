@@ -19,7 +19,8 @@ use harbor_protocol::{
     GitBranchesResponse, GitCheckoutRequest, GitCommitRequest, GitDiffResponse, GitDiscardRequest,
     GitFileLineChangesResponse, GitLogResponse, GitStageRequest, GitStructuredDiffResponse,
     GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse,
-    PasteSessionRequest, ProjectGitStatusResponse, SessionSummary, WsServerEvent,
+    PasteSessionRequest, ProjectGitStatusResponse, SessionSummary, SessionTailResponse,
+    WsServerEvent,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast;
@@ -49,6 +50,7 @@ pub struct NodeRuntime {
     orphan_timeout_secs: u64,
     shutdown_requested: Arc<AtomicBool>,
     shutdown_tx: broadcast::Sender<()>,
+    idle_monitor: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl NodeRuntime {
@@ -74,6 +76,7 @@ impl NodeRuntime {
             orphan_timeout_secs: config.orphan_timeout_secs,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
+            idle_monitor: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -97,12 +100,12 @@ impl NodeRuntime {
     }
 
     /// Spawns background idle + orphan watchdog for SSH-bootstrapped ephemeral nodes (Strategy ②).
-    pub fn spawn_idle_monitor(&self) -> Option<JoinHandle<()>> {
+    pub fn spawn_idle_monitor(&self) {
         if self.idle_shutdown_secs == 0 && self.orphan_timeout_secs == 0 {
-            return None;
+            return;
         }
         let runtime = self.clone();
-        Some(tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -140,10 +143,16 @@ impl NodeRuntime {
                     break;
                 }
             }
-        }))
+        });
+        if let Some(prev) = self.idle_monitor.lock().expect("idle monitor lock").replace(handle) {
+            prev.abort();
+        }
     }
 
     pub fn shutdown(&self) {
+        if let Some(handle) = self.idle_monitor.lock().expect("idle monitor lock").take() {
+            handle.abort();
+        }
         self.core.shutdown();
     }
 }
@@ -256,6 +265,7 @@ pub fn build_node_router(state: NodeRuntime) -> Router {
         )
         .route("/node/sessions/{id}", delete(node_delete_session))
         .route("/node/sessions/{id}/paste", post(node_paste_session))
+        .route("/node/sessions/{id}/tail", get(node_tail_session))
         .route("/node/hooks/agent", post(node_agent_hook))
         .route("/api/hooks/agent", post(node_agent_hook))
         .route("/node/ws", get(node_ws_handler))
@@ -613,6 +623,25 @@ async fn node_delete_session(
     state.core.kill_session(&id).map(Json)
 }
 
+#[derive(Debug, Deserialize)]
+struct NodeTailQuery {
+    max_bytes: Option<usize>,
+    strip_ansi: Option<bool>,
+}
+
+async fn node_tail_session(
+    State(state): State<NodeRuntime>,
+    Path(id): Path<String>,
+    Query(query): Query<NodeTailQuery>,
+) -> Result<Json<SessionTailResponse>, NodeCoreErr> {
+    let max_bytes = query.max_bytes.unwrap_or(32_768);
+    let strip_ansi = query.strip_ansi.unwrap_or(false);
+    state
+        .core
+        .session_tail(&id, max_bytes, strip_ansi)
+        .map(Json)
+}
+
 async fn node_paste_session(
     State(state): State<NodeRuntime>,
     Path(id): Path<String>,
@@ -621,6 +650,7 @@ async fn node_paste_session(
     state
         .core
         .paste_session(&id, &req)
+        .await
         .map(|_| StatusCode::NO_CONTENT)
 }
 
@@ -756,7 +786,7 @@ mod tests {
             },
         );
         let mut rx = rt.subscribe_shutdown();
-        let _watchdog = rt.spawn_idle_monitor().unwrap();
+        rt.spawn_idle_monitor();
 
         let summary = rt
             .core
@@ -770,6 +800,8 @@ mod tests {
                     repos: vec![],
                     commands: vec![],
                     forwards: vec![],
+                    parent_session_id: None,
+                    role: None,
                 },
                 serde_json::from_value(serde_json::json!({
                     "project_id": "p",

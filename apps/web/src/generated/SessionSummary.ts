@@ -10,4 +10,4 @@ import type { SessionWorkload } from "./SessionWorkload";
 /**
  * A managed TUI Agent or Shell session persisted by Hub and executed on a Node.
  */
-export type SessionSummary = { facts: SessionFacts, capabilities: SessionCapabilities, id: string, project_id: string, title: string, workload: SessionWorkload, node: NodeRef, forward_ssh_host?: string, root_path: string, preset_id: string | null, command: string, args: Array<string>, cwd: string, repos: Array<GitRepoRef>, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, archived: boolean, created_at: string, };
+export type SessionSummary = { facts: SessionFacts, capabilities: SessionCapabilities, id: string, project_id: string, title: string, workload: SessionWorkload, node: NodeRef, forward_ssh_host?: string, root_path: string, preset_id: string | null, command: string, args: Array<string>, cwd: string, repos: Array<GitRepoRef>, commands: Array<CommandSpec>, forwards: Array<PortForwardSpec>, archived: boolean, agent_session_id?: string, parent_session_id?: string, role?: string, created_at: string, };

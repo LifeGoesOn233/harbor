@@ -86,6 +86,8 @@ export const TerminalPane = memo(function TerminalPane({
   const searchRef = useRef<SearchAddon | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
   const appearanceRef = useRef(appearance);
   appearanceRef.current = appearance;
   const sessionRef = useRef(session);
@@ -169,12 +171,15 @@ export const TerminalPane = memo(function TerminalPane({
 
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
+  const ptyResizeTimerRef = useRef<number | null>(null);
   const resizeRafRef = useRef<number | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
-  const replayGuardUntilRef = useRef(0);
+  const replayBytesRemainingRef = useRef(0);
+  const replayWriteInFlightRef = useRef(0);
+  const savedScrollTopRef = useRef<number | null>(null);
 
   const fitAndResize = useCallback(
-    (forceRefresh = false, forceSendResize = false) => {
+    (forceRefresh = false, immediateBackendResize = false) => {
       const el = containerRef.current;
       const fit = fitRef.current;
       const term = termRef.current;
@@ -182,13 +187,37 @@ export const TerminalPane = memo(function TerminalPane({
       if (el.offsetWidth === 0 || el.offsetHeight === 0) return;
 
       try {
+        // Cancel any stale pending resize target before measuring the current viewport.
+        if (ptyResizeTimerRef.current !== null) {
+          window.clearTimeout(ptyResizeTimerRef.current);
+          ptyResizeTimerRef.current = null;
+        }
         const fitted = fitTerminalSafely(term, fit, el);
         if (!fitted) return;
         const last = lastSentSizeRef.current;
-        if (forceSendResize || !last || last.cols !== fitted.cols || last.rows !== fitted.rows) {
-          lastSentSizeRef.current = { cols: fitted.cols, rows: fitted.rows };
-          harborWs.sendPtyResize(session.id, fitted.cols, fitted.rows);
+        const sizeChanged = !last || last.cols !== fitted.cols || last.rows !== fitted.rows;
+
+        if (!last || immediateBackendResize) {
+          if (immediateBackendResize || sizeChanged) {
+            lastSentSizeRef.current = { cols: fitted.cols, rows: fitted.rows };
+            harborWs.sendPtyResize(session.id, fitted.cols, fitted.rows);
+          }
+        } else if (sizeChanged) {
+          // Debounce backend SIGWINCH on continuous drag resizes and read live term size when firing.
+          ptyResizeTimerRef.current = window.setTimeout(() => {
+            ptyResizeTimerRef.current = null;
+            const liveTerm = termRef.current;
+            if (!liveTerm || !visibleRef.current) return;
+            const targetCols = liveTerm.cols;
+            const targetRows = liveTerm.rows;
+            const prevSent = lastSentSizeRef.current;
+            if (!prevSent || prevSent.cols !== targetCols || prevSent.rows !== targetRows) {
+              lastSentSizeRef.current = { cols: targetCols, rows: targetRows };
+              harborWs.sendPtyResize(session.id, targetCols, targetRows);
+            }
+          }, 100);
         }
+
         if (forceRefresh) {
           term.refresh(0, Math.max(0, term.rows - 1));
         }
@@ -202,10 +231,39 @@ export const TerminalPane = memo(function TerminalPane({
   const ensureSubscribed = useCallback(() => {
     const term = termRef.current;
     if (isStoppedRef.current || !term || unsubRef.current !== null) return;
-    replayGuardUntilRef.current = Date.now() + 450;
-    unsubRef.current = harborWs.subscribeSession(session.id, (chunk) => {
-      term.write(chunk);
-    });
+    replayBytesRemainingRef.current = 0;
+    replayWriteInFlightRef.current = 0;
+    const rawUnsub = harborWs.subscribeSession(
+      session.id,
+      (chunk) => {
+        if (replayBytesRemainingRef.current > 0) {
+          const snapLen = Math.min(chunk.length, replayBytesRemainingRef.current);
+          replayBytesRemainingRef.current -= snapLen;
+          replayWriteInFlightRef.current += 1;
+          term.write(chunk.subarray(0, snapLen), () => {
+            replayWriteInFlightRef.current = Math.max(0, replayWriteInFlightRef.current - 1);
+          });
+          if (snapLen < chunk.length) {
+            term.write(chunk.subarray(snapLen));
+          }
+          return;
+        }
+        term.write(chunk);
+      },
+      (sync) => {
+        if (sync.reset) {
+          term.reset();
+        }
+        replayBytesRemainingRef.current = sync.already_attached
+          ? Math.max(0, sync.end_offset - sync.start_offset)
+          : 0;
+      },
+    );
+    unsubRef.current = () => {
+      replayBytesRemainingRef.current = 0;
+      replayWriteInFlightRef.current = 0;
+      rawUnsub();
+    };
   }, [session.id]);
 
   useEffect(() => {
@@ -489,8 +547,10 @@ export const TerminalPane = memo(function TerminalPane({
 
     const termWin = window as Window & {
       __HARBOR_TERM_READERS__?: Map<string, () => string>;
+      __HARBOR_TERM_SIZES__?: Map<string, () => { cols: number; rows: number }>;
     };
     const readers = (termWin.__HARBOR_TERM_READERS__ ??= new Map());
+    const sizes = (termWin.__HARBOR_TERM_SIZES__ ??= new Map());
     readers.set(session.id, () => {
       const buf = term.buffer.active;
       const lines: string[] = [];
@@ -500,10 +560,18 @@ export const TerminalPane = memo(function TerminalPane({
       }
       return lines.join("\n");
     });
+    sizes.set(session.id, () => ({ cols: term.cols, rows: term.rows }));
+
+    const inputErrorUnsub = harborWs.onControl((evt) => {
+      if (evt.type === "pty_input_error" && evt.session_id === session.id) {
+        showTempToast(evt.message);
+      }
+    });
 
     const dataDisposable = term.onData((input) => {
       if (isStoppedRef.current) return;
-      if (Date.now() < replayGuardUntilRef.current && TERMINAL_QUERY_REPLY_RE.test(input)) {
+      // Only suppress query auto-replies while flushing historical scrollback snapshot bytes.
+      if (replayWriteInFlightRef.current > 0 && TERMINAL_QUERY_REPLY_RE.test(input)) {
         return;
       }
       harborWs.sendPtyInput(session.id, input);
@@ -591,11 +659,17 @@ export const TerminalPane = memo(function TerminalPane({
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
       }
+      if (ptyResizeTimerRef.current !== null) {
+        window.clearTimeout(ptyResizeTimerRef.current);
+        ptyResizeTimerRef.current = null;
+      }
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
       }
       readers.delete(session.id);
+      sizes.delete(session.id);
+      inputErrorUnsub();
       releaseWebgl(session.id);
       ro.disconnect();
       screen?.removeEventListener("mousedown", reserveLinkPress);
@@ -613,7 +687,7 @@ export const TerminalPane = memo(function TerminalPane({
       fitRef.current = null;
       lastSentSizeRef.current = null;
     };
-  }, [session.id, fitAndResize, openSearch]);
+  }, [session.id, fitAndResize, openSearch, showTempToast]);
 
   useEffect(() => {
     if (!searchTriggerSeq || searchTriggerSeq === lastSearchTriggerRef.current) return;
@@ -635,9 +709,14 @@ export const TerminalPane = memo(function TerminalPane({
     unsubRef.current = null;
   }, [session.id, session.created_at, isStopped]);
 
-  // Fit BEFORE subscribing on first visibility so alt-screen TUIs (codex/claude) replay & SIGWINCH cleanly
+  // Fit BEFORE subscribing on visibility so alt-screen TUIs replay & attach cleanly without focus churn.
   useEffect(() => {
+    const el = containerRef.current;
     if (!visible) {
+      const vp = el?.querySelector<HTMLElement>(".xterm-viewport");
+      if (vp) {
+        savedScrollTopRef.current = vp.scrollTop;
+      }
       markWebglHidden(session.id);
       return;
     }
@@ -650,28 +729,41 @@ export const TerminalPane = memo(function TerminalPane({
       );
     }
 
-    const attachAndFocus = () => {
+    const attach = () => {
       const firstAttach = unsubRef.current === null;
-      fitAndResize(true, firstAttach);
+      fitAndResize(false, firstAttach);
       ensureSubscribed();
-      if (focused) {
+      if (savedScrollTopRef.current !== null && containerRef.current) {
+        const vp = containerRef.current.querySelector<HTMLElement>(".xterm-viewport");
+        if (vp) {
+          vp.scrollTop = savedScrollTopRef.current;
+        }
+        savedScrollTopRef.current = null;
+      }
+      if (focusedRef.current) {
         termRef.current?.focus();
       }
     };
 
-    const el = containerRef.current;
     if (el && el.offsetWidth > 0 && el.offsetHeight > 0) {
-      attachAndFocus();
+      attach();
+      return;
     }
 
     const rafId = window.requestAnimationFrame(() => {
-      attachAndFocus();
+      attach();
     });
 
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [visible, focused, isStopped, session.id, session.created_at, fitAndResize, ensureSubscribed]);
+  }, [visible, isStopped, session.id, session.created_at, fitAndResize, ensureSubscribed]);
+
+  useEffect(() => {
+    if (visible && focused) {
+      termRef.current?.focus();
+    }
+  }, [visible, focused]);
 
   // Live-update typography, cursor, theme & renderer without dropping PTY scrollback
   useEffect(() => {
@@ -802,7 +894,7 @@ export const TerminalPane = memo(function TerminalPane({
   return (
     <div
       className={`terminal-pane-wrap ${focused ? "focused" : ""}`}
-      style={{ display: visible ? "flex" : "none" }}
+      style={visible ? undefined : { visibility: "hidden", pointerEvents: "none" }}
       data-session-id={session.id}
       data-session-state={displayState(session)}
       onMouseDown={() => onFocusRef.current(session.id)}

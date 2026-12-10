@@ -107,6 +107,18 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
         .get::<_, Option<String>>(16)?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let agent_session_id: Option<String> = row
+        .get::<_, Option<String>>(17)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let parent_session_id: Option<String> = row
+        .get::<_, Option<String>>(18)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let role: Option<String> = row
+        .get::<_, Option<String>>(19)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let node = decode_node_ref(&node_kind, &node_target);
     let capabilities = SessionCapabilities::for_target(&node, forward_ssh_host.as_deref());
     Ok(SessionSummary {
@@ -127,11 +139,14 @@ fn map_stored_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSu
         commands: serde_json::from_str(&cmds_json).unwrap_or_default(),
         forwards: serde_json::from_str(&fwds_json).unwrap_or_default(),
         archived: archived != 0,
+        agent_session_id,
+        parent_session_id,
+        role,
         created_at: row.get(13)?,
     })
 }
 
-const SESSION_SELECT_COLS: &str = "id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts, forward_ssh_host";
+const SESSION_SELECT_COLS: &str = "id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, created_at, archived, terminal_facts, forward_ssh_host, agent_session_id, parent_session_id, role";
 
 impl Store {
     pub fn persist_terminal_facts(&self, id: &str, facts: &SessionFacts) {
@@ -167,11 +182,29 @@ impl Store {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let agent_session_id = summary
+                .agent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let parent_session_id = summary
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let role = summary
+                .role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let facts_json = serde_json::to_string(&summary.facts).expect("serialize facts");
 
             conn.execute(
-                "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at, terminal_facts, forward_ssh_host)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                "INSERT INTO sessions (id, project_id, title, kind, node_kind, node_target, root_path, cwd, preset_id, command, args_json, commands_json, forwards_json, archived, created_at, terminal_facts, forward_ssh_host, agent_session_id, parent_session_id, role)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(id) DO UPDATE SET
                    title = excluded.title,
                    kind = excluded.kind,
@@ -186,6 +219,9 @@ impl Store {
                    forwards_json = excluded.forwards_json,
                    archived = excluded.archived,
                    forward_ssh_host = excluded.forward_ssh_host,
+                   agent_session_id = COALESCE(excluded.agent_session_id, sessions.agent_session_id),
+                   parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+                   role = COALESCE(excluded.role, sessions.role),
                    terminal_facts = CASE
                      WHEN json_extract(sessions.terminal_facts, '$.generation') = json_extract(excluded.terminal_facts, '$.generation')
                        AND json_extract(sessions.terminal_facts, '$.seq') > json_extract(excluded.terminal_facts, '$.seq')
@@ -208,6 +244,9 @@ impl Store {
                     &summary.created_at,
                     facts_json,
                     fwd_ssh,
+                    agent_session_id,
+                    parent_session_id,
+                    role,
                 ],
             )
             .map_err(|e| e.to_string())?;

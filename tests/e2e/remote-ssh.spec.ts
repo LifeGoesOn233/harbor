@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { startFakeNode, type FakeNodeInstance } from "./helpers/fakeNode";
 import { startFakeSsh, type FakeSshInstance } from "./helpers/fakeSsh";
@@ -542,5 +543,90 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
       fakeNode.cleanup();
       isoFixtures.cleanup();
     }
+  });
+
+  test("harbor CLI --node ssh spawns on matching SSH location without --path and rejects unknown node", async ({
+    request,
+  }) => {
+    const projects = (await (await request.get(`${daemon.url}/api/projects`)).json()) as Array<{
+      id: string;
+      locations: Array<{ node: { kind: string; ssh_host?: string }; root_path: string }>;
+    }>;
+    const proj = projects[0];
+    expect(proj.locations[0].node.kind).toBe("local");
+
+    const harborBin = path.resolve(process.cwd(), "target/debug/harbor");
+    const sessionsBefore = (await (
+      await request.get(`${daemon.url}/api/sessions?project_id=${proj.id}`)
+    ).json()) as Array<{ id: string }>;
+
+    // Real CLI omits --path while explicitly requesting --node ssh --host fake-gpu.
+    const rawOut = execFileSync(
+      harborBin,
+      [
+        "--daemon-url",
+        daemon.url,
+        "--json",
+        "sessions",
+        "new",
+        proj.id,
+        "--node",
+        "ssh",
+        "--host",
+        fakeSsh.hostAlias,
+        "--preset",
+        "shell",
+      ],
+      { encoding: "utf8" },
+    );
+    const created = JSON.parse(rawOut) as {
+      id: string;
+      node: { kind: string; ssh_host?: string };
+      root_path: string;
+    };
+    expect(created.node).toEqual({ kind: "ssh", ssh_host: fakeSsh.hostAlias });
+    expect(created.root_path).toBe(fakeSsh.remotePath);
+
+    // Explicit --node ssh to a host without a saved location on the project fails and creates 0 sessions.
+    const countAfterCreate = (
+      (await (await request.get(`${daemon.url}/api/sessions?project_id=${proj.id}`)).json()) as Array<{
+        id: string;
+      }>
+    ).length;
+    expect(countAfterCreate).toBe(sessionsBefore.length + 1);
+
+    let failedMissing = false;
+    try {
+      execFileSync(
+        harborBin,
+        [
+          "--daemon-url",
+          daemon.url,
+          "sessions",
+          "new",
+          proj.id,
+          "--node",
+          "ssh",
+          "--host",
+          "unregistered-ssh-host",
+          "--preset",
+          "shell",
+        ],
+        { encoding: "utf8", stdio: "pipe" },
+      );
+    } catch {
+      failedMissing = true;
+    }
+    expect(failedMissing).toBe(true);
+
+    const countAfterFail = (
+      (await (await request.get(`${daemon.url}/api/sessions?project_id=${proj.id}`)).json()) as Array<{
+        id: string;
+      }>
+    ).length;
+    expect(countAfterFail).toBe(countAfterCreate);
+
+    const delRes = await request.delete(`${daemon.url}/api/sessions/${created.id}`);
+    expect(delRes.status()).toBe(204);
   });
 });

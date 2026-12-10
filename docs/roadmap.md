@@ -101,7 +101,9 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 
 目标：在保持克制、不破坏外部终端体验的前提下，引入轻量 Hook 与 `agent_session_id` 追踪，同时让 `harbor-daemon` 成为跨本地/远端 Agent 的控制总线，支持互发消息、派生子任务与隔离工作区。
 
-- [ ] **任务草稿、上下文收集与跨 Agent 交接（Handoff）**：让用户收集带来源的终端摘录、源码与 Diff 批注，整理目标、进展和待办后，确认并交给另一 Session；不承诺迁移 Agent 私有运行状态。详细需求见 `TODO.md` 的 Phase 2。
+- [ ] **注意力分配是工作台重点**：以 Session 为 IM 联系人，跨项目看谁在等我、为什么，以及哪些结果还没读。支持不切换焦点的只读快速预览；需要回应时再进入原 TUI。
+- [ ] **易读的 Git Diff 与可持续阅读的文件预览**：改善查找、修改块导航和空白过滤，不做逐文件已阅、审阅基线或逐轮精细比对，不针对 PR 做优化。文件变化时自动刷新预览，保留阅读位置和批注，不覆盖未保存编辑；多方案、多图片比较复用现有 Tab 分屏。
+- [ ] **文件批注与跨 Agent 交接（Handoff）**：逐处标注怎么改，支持整份文件评论及一条可选的批次总评，汇总后一次发给选定的 Agent。复用可持久化的任务草稿收集源码、Diff、终端摘录；需交接时补充目标、进展和待办，不迁移 Agent 私有运行状态。验收细节见 [TODO](../TODO.md)。
 - [ ] **轻量 Agent CLI Hook 集成与 `agent_session_id` 动态追踪 / 精确 Resume**
   - 区分 `shell` 与 `agent_cli` Session 类型，持久化外部 Agent CLI 自身的 `agent_session_id`。
   - 提供一键 Hook 探测/模板向导与统一入口 `harbor hook --ingest`（优先会话级注入，结合 `/proc/<pid>/fd` 与 `OSC 7501` 感知 `/clear`、`/resume` 导致的会话切换），实现带 ID 的精确自动 Resume。
@@ -126,8 +128,11 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 - [ ] **统一协作群（Channel）**
   - 统一 `Channel` 模型（不硬分 `chat` 与 `swarm` 两种 mode）；`scope` 支持灵活挂靠 `Global | Project`（UI 仅在有群或当前新建上下文展示，不渲染空占位）。
   - 成员表只存全局 `session_id[]`，天然跨目录、跨机器乃至跨 Project 拉齐 `@claude` / `@codex` / `@agy` 讨论协作，并支持按需附加任务清单与 Role 团队模板。
-- [ ] **跨端远程操控（Web / Mobile）**
-  - 为 Hub 提供安全外联模式（Tailscale / SSH Tunnel + Bearer Token / Passkey 鉴权）与移动端自适应轻量界面，支持在手机端实时查看终端输出、接收 `waiting_approval` 提醒、一键确认放行或发送指令。
+- **移动端暂缓**：保留 Web 客户端与 Hub 的协议边界，不排移动端开发。等 Agent Hook 完成后，再评估是否需要手机端查看输出、接收提醒和回复。
+- **Phase 3 体验候选（非交付承诺）**：
+  - 终端与导航：输出书签、跨 Session 历史搜索、临时终端、布局预设、命令面板最近使用项。
+  - 会话上下文：发现已有 Agent 会话、只读额度与重置时间、开发服务端口发现、侧栏上下文摘要、离席后的进展摘要。
+  - 项目与预览：项目操作手册、自定义面板；图片区域批注是文件批注的可选增强，不单设图片审阅流程。
 - [ ] **内置浏览器（Electron `WebContentsView`）**
   - 将内置 Chromium 页面作为 PreviewStage 原生 Tab，直接访问本地 Dev Server 或 SSH Port Forward 映射出的 Web 服务（无 iframe 同源/CSP 限制）。
   - 打通浏览器 **Console 报错 / 网络错误 / 选中 DOM 元素 / 区域截图 → 一键作为上下文注入当前 TUI Agent**。

@@ -6,6 +6,29 @@ use harbor_protocol::{
 use std::collections::HashSet;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct TurnTransition {
+    pub session_id: Uuid,
+    pub project_id: String,
+    pub generation: String,
+    pub prev_process: ProcessState,
+    pub next_process: ProcessState,
+    pub exit_code: Option<i32>,
+    pub prev_turn: TurnState,
+    pub next_turn: TurnState,
+    pub source: TurnSource,
+    pub turn_id: Option<String>,
+    pub request_id: Option<String>,
+    pub outcome: Option<TurnOutcome>,
+    pub at_ms: i64,
+}
+
+pub struct ObserveOutcome {
+    pub notify: bool,
+    pub transition: Option<TurnTransition>,
+}
+
 pub struct TurnTracker {
     pub facts: SessionFacts,
     // Unlike a bare Stop, a paired start or provider turn ID identifies a boundary.
@@ -67,6 +90,37 @@ impl TurnTracker {
         self.facts.seq += 1;
     }
 
+    pub fn terminate_with_transition(
+        &mut self,
+        session_id: Uuid,
+        project_id: &str,
+        process: ProcessState,
+        code: Option<i32>,
+        now: i64,
+    ) -> Option<TurnTransition> {
+        if self.facts.process != ProcessState::Running {
+            return None;
+        }
+        let prev_process = self.facts.process;
+        let prev_turn = self.facts.turn;
+        self.terminate(process, code);
+        Some(TurnTransition {
+            session_id,
+            project_id: project_id.to_owned(),
+            generation: self.facts.generation.clone(),
+            prev_process,
+            next_process: self.facts.process,
+            exit_code: self.facts.exit_code,
+            prev_turn,
+            next_turn: self.facts.turn,
+            source: TurnSource::None,
+            turn_id: None,
+            request_id: None,
+            outcome: None,
+            at_ms: now,
+        })
+    }
+
     pub fn accepts(&self, turn: TurnState, id: Option<&str>, request: Option<&str>) -> bool {
         let different = id.is_some() && id != self.facts.turn_id.as_deref();
         self.facts.process == ProcessState::Running
@@ -78,6 +132,7 @@ impl TurnTracker {
     /// Return a notification only for a newly observed request or result. A producer
     /// without a reliable start/ID keeps its native Stop notifications, not global
     /// same-state deduplication. Different sources closing the same turn are merged.
+    #[cfg(test)]
     pub fn observe(
         &mut self,
         turn: TurnState,
@@ -87,9 +142,41 @@ impl TurnTracker {
         result: Option<TurnResult>,
         now: i64,
     ) -> bool {
+        self.observe_with_transition(
+            Uuid::nil(),
+            "",
+            turn,
+            source,
+            turn_id,
+            request_id,
+            result,
+            now,
+        )
+        .notify
+    }
+
+    /// Return notification flag and atomic `TurnTransition` when semantic state/seq changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_with_transition(
+        &mut self,
+        session_id: Uuid,
+        project_id: &str,
+        turn: TurnState,
+        source: TurnSource,
+        turn_id: Option<&str>,
+        request_id: Option<&str>,
+        result: Option<TurnResult>,
+        now: i64,
+    ) -> ObserveOutcome {
         if !self.accepts(turn, turn_id, request_id) {
-            return false;
+            return ObserveOutcome {
+                notify: false,
+                transition: None,
+            };
         }
+        let prev_process = self.facts.process;
+        let prev_turn = self.facts.turn;
+        let prev_seq = self.facts.seq;
         let f = &mut self.facts;
         let different = turn_id.is_some() && turn_id != f.turn_id.as_deref();
         let new_turn =
@@ -126,15 +213,36 @@ impl TurnTracker {
                 let echo = self.completed && !self.merged_echo && self.completion_source != source;
                 if self.completed && (self.bounded || echo) {
                     self.merged_echo |= echo;
-                    if let (Some(outcome), Some(result)) = (&mut f.last_turn_outcome, result)
+                    let refined = if let (Some(outcome), Some(result)) = (&mut f.last_turn_outcome, result)
                         && outcome.result == TurnResult::Finished
                         && result != outcome.result
                     {
                         outcome.result = result;
                         f.source = source;
                         f.seq += 1;
-                    }
-                    return false;
+                        Some(outcome.clone())
+                    } else {
+                        None
+                    };
+                    let transition = refined.map(|outcome| TurnTransition {
+                        session_id,
+                        project_id: project_id.to_owned(),
+                        generation: f.generation.clone(),
+                        prev_process,
+                        next_process: f.process,
+                        exit_code: f.exit_code,
+                        prev_turn,
+                        next_turn: f.turn,
+                        source: f.source,
+                        turn_id: f.turn_id.clone(),
+                        request_id: f.request_id.clone(),
+                        outcome: Some(outcome),
+                        at_ms: now,
+                    });
+                    return ObserveOutcome {
+                        notify: false,
+                        transition,
+                    };
                 }
                 self.completed = true;
                 self.completion_source = source;
@@ -189,7 +297,24 @@ impl TurnTracker {
             f.source = source;
             f.seq += 1;
         }
-        notify
+        let transition = (f.seq != prev_seq).then(|| TurnTransition {
+            session_id,
+            project_id: project_id.to_owned(),
+            generation: f.generation.clone(),
+            prev_process,
+            next_process: f.process,
+            exit_code: f.exit_code,
+            prev_turn,
+            next_turn: f.turn,
+            source: f.source,
+            turn_id: f.turn_id.clone(),
+            request_id: f.request_id.clone(),
+            outcome: (f.turn == TurnState::Ended)
+                .then(|| f.last_turn_outcome.clone())
+                .flatten(),
+            at_ms: now,
+        });
+        ObserveOutcome { notify, transition }
     }
 }
 
@@ -278,5 +403,63 @@ mod tests {
         assert!(t.observe(Ended, Hook, None, None, None, 1));
         assert!(!t.observe(Ended, Osc7501, None, None, None, 2));
         assert!(t.observe(Ended, Hook, None, None, None, 3));
+    }
+
+    #[test]
+    fn transition_does_not_leak_previous_failed_outcome_into_next_working_turn() {
+        let sid = Uuid::new_v4();
+        let mut t = TurnTracker::new("gen-1".into());
+        let start = t.observe_with_transition(sid, "p1", Working, Hook, Some("t1"), None, None, 10);
+        let t1 = start.transition.unwrap();
+        assert_eq!(t1.next_turn, Working);
+        assert_eq!(t1.outcome, None);
+
+        let end = t.observe_with_transition(
+            sid,
+            "p1",
+            Ended,
+            Hook,
+            Some("t1"),
+            None,
+            Some(TurnResult::Failed),
+            20,
+        );
+        let t2 = end.transition.unwrap();
+        assert_eq!(t2.next_turn, Ended);
+        assert_eq!(t2.outcome.as_ref().unwrap().result, TurnResult::Failed);
+
+        let next = t.observe_with_transition(sid, "p1", Working, Hook, Some("t2"), None, None, 30);
+        let t3 = next.transition.unwrap();
+        assert_eq!(t3.prev_turn, Ended);
+        assert_eq!(t3.next_turn, Working);
+        assert_eq!(t3.outcome, None);
+    }
+
+    #[test]
+    fn terminate_with_transition_emits_exited_and_stopped_transitions_once() {
+        let sid = Uuid::new_v4();
+        let mut t1 = TurnTracker::new("gen-a".into());
+        t1.observe_with_transition(sid, "p1", Working, Hook, Some("t1"), None, None, 10);
+        let exited = t1
+            .terminate_with_transition(sid, "p1", ProcessState::Exited, Some(7), 20)
+            .unwrap();
+        assert_eq!(exited.prev_process, ProcessState::Running);
+        assert_eq!(exited.next_process, ProcessState::Exited);
+        assert_eq!(exited.exit_code, Some(7));
+        assert_eq!(exited.prev_turn, Working);
+        assert_eq!(exited.next_turn, TurnState::Unknown);
+        assert_eq!(exited.outcome, None);
+        assert!(t1.terminate_with_transition(sid, "p1", ProcessState::Stopped, None, 30).is_none());
+
+        let mut t2 = TurnTracker::new("gen-b".into());
+        t2.observe_with_transition(sid, "p1", Working, Hook, Some("t2"), None, None, 10);
+        let stopped = t2
+            .terminate_with_transition(sid, "p1", ProcessState::Stopped, None, 25)
+            .unwrap();
+        assert_eq!(stopped.prev_process, ProcessState::Running);
+        assert_eq!(stopped.next_process, ProcessState::Stopped);
+        assert_eq!(stopped.exit_code, None);
+        assert_eq!(stopped.prev_turn, Working);
+        assert_eq!(stopped.next_turn, TurnState::Unknown);
     }
 }

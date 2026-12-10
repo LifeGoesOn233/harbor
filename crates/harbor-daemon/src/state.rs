@@ -694,6 +694,9 @@ mod tests {
                 commands: Vec::new(),
                 forwards: Vec::new(),
                 archived: false,
+                agent_session_id: None,
+                parent_session_id: None,
+                role: None,
                 created_at: Utc::now().to_rfc3339(),
             })
             .await
@@ -832,6 +835,8 @@ mod tests {
                         repos: Vec::new(),
                         commands: Vec::new(),
                         forwards: Vec::new(),
+                        parent_session_id: None,
+                        role: None,
                     },
                     harbor_protocol::CreateSessionRequest {
                         project_id: project.id.clone(),
@@ -845,6 +850,8 @@ mod tests {
                         title: Some("Exit 7".into()),
                         commands: Vec::new(),
                         forwards: Vec::new(),
+                        parent_session_id: None,
+                        role: None,
                         cols: Some(80),
                         rows: Some(24),
                     },

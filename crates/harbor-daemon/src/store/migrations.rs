@@ -2,7 +2,7 @@ use rusqlite::{Connection, params};
 use uuid::Uuid;
 
 #[cfg(test)]
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -31,6 +31,13 @@ pub fn run_migrations(conn: &mut Connection) -> Result<(), Box<dyn std::error::E
 
     if version < 3 {
         migrate_to_v3(conn)?;
+    }
+
+    if version < 4 {
+        let tx = conn.transaction()?;
+        migrate_to_v4(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 4;")?;
+        tx.commit()?;
     }
 
     Ok(())
@@ -386,4 +393,17 @@ fn migrate_to_v3(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>
         let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
     }
     res
+}
+
+fn migrate_to_v4(conn: &Connection) -> Result<(), Box<dyn std::error::Error>> {
+    if !table_has_column(conn, "sessions", "agent_session_id")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN agent_session_id TEXT;")?;
+    }
+    if !table_has_column(conn, "sessions", "parent_session_id")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT;")?;
+    }
+    if !table_has_column(conn, "sessions", "role")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN role TEXT;")?;
+    }
+    Ok(())
 }

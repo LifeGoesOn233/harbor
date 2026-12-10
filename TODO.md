@@ -164,6 +164,14 @@
 - [ ] **评估整个项目，而非只拆前端状态**：检查工作台与桌面壳、终端/编辑器集成、Hub/Node、协议与持久化，以及构建测试和模块依赖。列出可删除的复杂性、影响可靠性的耦合、会阻碍 Phase 2 的结构问题。
 - [ ] **选方案并实施**：比较保留并优化、重划边界、替换技术栈或整体重写，不预设保留 React，也不为重写而重写。根据行为证据、迁移成本与长期维护成本记录决策；完成选定方案、数据/协议迁移与必要的回退验证，删除被替代的旧路径。
 - [ ] **退出条件**：用同一套本地/远端/桌面基线对照前后行为，复核真实日常使用，同步架构文档与交接说明；不得把本轮已认定必须解决的架构问题或半套迁移交给 Phase 2。
+- [x] **`agy` CLI（及全屏 TUI）resize 渲染错乱与切 Tab 闪烁**（归入 Wave 3 同步解决）：
+  - **现象**：`agy` CLI 在拖拽分屏或侧边栏调整宽度时出现错行、边框撕裂与残影，切换工作区 Tab 回到 `agy` 时伴随整屏闪烁。
+  - **根因**：
+    1. [TerminalPane.tsx](apps/web/src/components/TerminalPane.tsx) 首次订阅后 450ms 内无条件拦截 `TERMINAL_QUERY_REPLY_RE`（包含 DECRPM `$y`、DA1、DSR、OSC 10/11 回复），吞掉新建 `agy` 会话启动期探测 Mode 2026（`ESC[?2026$p`）同步输出的终端回复；
+    2. `ResizeObserver` 在每帧 rAF 内直接发送 `sendPtyResize`（约 60Hz `SIGWINCH`），前端 `term.resize()` reflow 与旧宽度 ANSI 输出帧（叠加 `transport/ws.rs` 4ms 合并窗口）产生竞态；
+    3. [terminalFit.ts](apps/web/src/utils/terminalFit.ts) 在滚动条刚显现或从 `display: none` 恢复时宽度估算在 `0 -> 10px` 与 `measured + 2` 间跳变，触发差 1 列的多余 resize；后端 [pty.rs](crates/harbor-daemon/src/pty.rs) 在 `in_alt_screen && prev_size == (cols, rows)` 时同瞬间连做 `rows - 1 -> rows` 假抖动，且原 `detect_alt_screen_transition` 跨 `read()` 块切割会漏检；
+    4. 切换 Tab 或焦点时 `TerminalPane.tsx` 将 `visible` 与 `focused` 耦合在同一 effect 中重复执行 `fitAndResize(true)`，且 [WorkbenchStage.tsx](apps/web/src/components/WorkbenchStage.tsx) 的 `parkingRef` 使用 `display: none` 停靠未激活终端，导致尺寸归零并重置 `scrollTop`。
+  - **修复与验收**：基于服务端 `PtySync` + `term.write(snapshot, callback)` 精确替代 450ms 盲拦；前端 `sendPtyResize` 增加 100ms 尾沿防抖并稳定缓存滚动条宽度估算；拆分 `visible`/`focused` effect，隐藏停靠改为保布局的 `visibility: hidden` + 固定宽高 + `scrollTop` 恢复；后端改用 `vte` 状态机精确追踪 alt-screen 并移除同尺寸 `rows - 1` 假抖动。验收覆盖 DECRPM 回复不被吞、切 Tab 不重发 `SIGWINCH` 及拖拽防抖。
 
 ##### Daemon / 前端职责整理（按实施顺序）
 
@@ -200,8 +208,11 @@
 
 > 原规划或讨论中需要向外部 Agent CLI（`claude`、`codex`、`agy` 等）注入配置/Hook 或依赖其内部会话格式的改造，全部集中在此阶段推进：
 
-- [ ] **将 States 改版为 IM 式会话视图（Chat / Threads / Events）**。以聊天和群聊组织会话列表，在会话中查看讨论线程与相关事件。列表跨 Project 展示，不按 Project 分组；用户可以直接在 States 中新建群聊，无需先选择 Project。
-- [ ] **任务草稿与上下文收集（Phase 2）**：将用户选取的终端摘录、源码行、Diff 批注收进可编辑、可持久化的草稿；保留来源与目标 Session，失败不清稿。不影响 Phase 1 的单次 `To TUI`。
+- [ ] **注意力分配（Phase 2 重点）：把每个 Session 当作一个 IM 联系人。** States 跨 Project 展示联系人：列表直接说明谁在等我、在等什么、等了多久，区分待输入与未读结果。打开联系人可看相关线程和事件、跳回原 TUI；读过消息不等于已处理请求。沿用现有 Session 状态，不另建收件箱或状态机。保留从 States 新建群聊、不必先选 Project 的入口。
+- [ ] **后台 Session 快速预览**：从联系人或侧栏只读查看最近输出，再决定是否打开。验收：预览另一个 Session 不切换当前工作区、不抢焦点、不发送输入或改变 PTY 尺寸。
+- [ ] **Git Diff 易用性**：在现有 Staged / Unstaged、Unified / Split 上补充简单的查找和修改块跳转，可切换忽略空白；默认仍直接展示实际变更。不做 Reviewed 标记、审阅进度、上次审阅或逐轮 Agent 对比，也不增加 PR 专用流程。
+- [ ] **文件批注：把修改意见一次发给 Agent。** 在文件、源码行或 Diff 上逐处说明怎么改；允许对整份文件留言（包括 Markdown），也可给这批意见写一条可选总评。沿用任务草稿保存跨文件批注和终端摘录，不另建 Review 系统。发送前显示来源和目标 Session，确认后一次投递；刷新或投递失败均不丢草稿，单次 `To TUI` 仍可用。
+- [ ] **预览文件自动刷新**：Agent 或外部工具修改已打开的文件后，更新对应 Tab，保留阅读位置和批注；原文变化导致批注无法定位时保留内容并提示，不静默贴到其他行。本地有未保存编辑时提示外部变化，不覆盖草稿。多方案、多图片继续用已有 Tab 分屏，不新增比较器。
 - [ ] **人工发起的跨 Agent 交接（Handoff，Phase 2）**：用户确认目标、已验证结论、未决问题和随附材料后交给目标 Session；区分工作树变更与 Agent 自身历史，不把交接等同于精确 Resume。
 - [ ] **轻量无感 Hook 与 `agent_session_id` 动态追踪 / 精确 Resume**
   - 区分 `shell` 与具体 `agent_cli` Session 类型，并增加可选的 `agent_session_id` 字段。
