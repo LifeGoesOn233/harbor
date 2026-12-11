@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project, SessionSummary } from "../generated";
 import { PreviewPaneHost } from "../components/PreviewPaneHost";
-import type { PreviewStageProps } from "../components/PreviewStage";
+import type { PreviewStageProps } from "../components/preview/types";
 import { workbenchActions } from "./workbenchActions";
 import { deriveWorkbenchContext } from "./workbenchSelectors";
 import { useHubStore } from "./hubStore";

@@ -7,14 +7,14 @@
 ## 1. 产品定位与设计原则
 
 ### 1.1 一句话定位
-**Harbor** 是一款面向 **Linux / macOS**、以 **TUI Coding Agents（Claude Code、Codex CLI、Agy CLI 等）为核心主角**、原生兼容**单仓与多仓 Bare Repo Pool Worktree**、统一**本地开发与零侵入 SSH/SFTP 远程查看/部署**的轻量级桌面 ADE（Agent Development Environment）。
+**Harbor** 是一款面向 **Linux / macOS**、以 **TUI Coding Agents（Claude Code、Codex CLI、Agy CLI 等）为核心主角**、原生兼容**单仓与多仓 Bare Repo Pool Worktree**、统一**本地开发与零侵入自动引导 SSH Node 远程查看/执行/部署**的轻量级桌面 ADE（Agent Development Environment）。
 
 ### 1.2 六条核心原则
 1. **Agent-First（主角反转）**：TUI Agent 终端永远占据中心主舞台；文件树、代码预览、多仓 Diff 审阅围绕 Agent 形成反馈闭环，而非把 Agent 塞进编辑器的角落。
 2. **Layout-Agnostic（零约束项目目录）**：Project 是可为空的逻辑分组。Session 绑定节点与工作目录，支持任意目录结构——普通单仓、多仓目录、Bare Repo Pool Worktree 组合目录、甚至非 Git 目录全部开箱即用。
-3. **Daemon 与 UI 彻底解耦**：daemon 负责数据和操作，前端负责交互和呈现。daemon 持有 PTY 与共享状态，前端保存本机外观和布局偏好。接口设计见 [ADR 0004](adr/0004-daemon-frontend-responsibilities.md)。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
-4. **Remote 渐进式零侵入**：远程默认走纯标准 **SSH + SFTP**（直接复用 `~/.ssh/config` 与 SSH Agent），**远端无需安装任何 Daemon**，优先满足远端文件查看、日志排查、部署运行与端口转发；架构上为未来可选 Remote Daemon 预留平滑扩展口。
-5. **统一驱动抽象**：本地文件系统与远端 SFTP 共享同一套 `WorkspaceFs` Trait，本地文件与远端文件复用完全一致的文件树与预览窗口。
+3. **Daemon 与 UI 彻底解耦**：daemon 负责数据和操作，前端负责交互和呈现。daemon 持有 PTY 与共享状态，前端通过 6 个 Zustand Store 管理交互投影与本机外观/布局偏好。接口设计见 [ADR 0004](adr/0004-daemon-frontend-responsibilities.md) 与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
+4. **Remote 自动引导、零预装扩展**：标准 SSH 工作区通过本地 OpenSSH（直接复用 `~/.ssh/config` 与 SSH Agent）自动探测并在远端 `$HOME/.local/share/harbor/` 引导单二进制 `harbor-daemon --mode node`（经 `ssh -N -L` 控制隧道接入），使 SSH 与常驻 `RemoteDaemon` 共享完整能力；同时解耦 `forward_ssh_host` 支持 HTTP Node 经独立 SSH 宿主做端口转发。
+5. **统一 `NodeCore` 与 `SafePath` 边界**：本地与远端 Node 共享同一套 `NodeCore` 执行核心、`WorkspaceFs` Trait（含根目录句柄约束与 `SafePath`）与多仓 Git 引擎，保证文件预览、编辑、搜索与 Git 操作一致。
 6. **Review-to-Agent 闭环**：在代码预览、多仓 Diff 或远端日志中选定内容或写下行级批注，一键通过终端 **Bracketed Paste** 注入指定 TUI Agent，避免手工复制粘贴。
 
 ---
@@ -149,14 +149,11 @@ cmd = "cargo test"
 2. **Agent TUI 主窗口（绝对核心）**：
    - 支持多 Tab 与水平/垂直 Split 分屏；
    - 既可以跑本地 TUI Agent（Claude Code / Codex / Agy CLI）和本地 Shell，也可以直接开某个 `Remote Target` 的 SSH 终端，方便左右对照“左边 Agent 改代码，右边 SSH 部署验证”。
-3. **可选预览窗口（按需展开的审阅画布，`Cmd/Ctrl+E`）**：
-   - 默认在纯跑 Agent 时可一键折叠（释放最大终端面积）；
-   - 点击右侧文件树、Git 变更、搜索结果、远端日志或端口转发链接时自动展开；
-   - 统一承载 5 类视图：**代码高亮/轻编辑**（`highlight.js` → 后续可升级 CodeMirror 6 / Monaco）、**多仓分组 Diff 审阅**（统一 Diff + 后续 `@pierre/diffs` 行级批注）、**Markdown / 图片 / SVG 预览**、**实时日志流（Tail）**、**端口转发 Web 预览**。
+- **Optional Preview Stage（按需加载的审阅画布，`Cmd/Ctrl+E`）**：默认在纯跑 Agent 时不预加载预览器与编辑器代码块（首屏 JS 保持 `< 1.1 MB`），点击右侧文件树、Git 变更、搜索结果或 `Quick Open` 时按需加载 `PreviewStage`、`CodeMirror 6`（`@codemirror/merge` 结构化 Diff 与 Git gutter）、`highlight.js/lib/core` Markdown（含隔离 Mermaid 时序图渲染）、PDF/MP4/音频与 JSON/CSV 专用视图。
 4. **右侧边栏（当前 Session 工作目录浏览器，`Cmd/Ctrl+J`）**：
    - 顶部内置 **Environment Switcher**（一键在 `Local` 与各个 `Remote Target` 之间切换）；
    - 切到 `Local` 时展示本地多仓文件树、多仓 Git Changes（按 Repo 分组，支持 `+ Worktree`、Stage/Commit/切换分支）、`ripgrep` 全局搜索；
-   - 切到某个 `Remote Target` 时，同一套 UI 切换为 **SFTP 远端文件树**、远端日志快捷入口、预设部署命令与 SSH 端口转发开关。
+   - 切到某个 `Remote Target` 时，同一套 UI 通过自动引导的 `NodeCore` 切换为远端文件树、多仓 Git 状态、全文搜索、远端日志快捷入口、预设部署命令与 SSH 端口转发开关。
 
 ### 3.2 关键联动闭环
 - **文件/选区 → TUI**：在文件树点击引用或在预览器选中代码行范围，触发后以 **Bracketed Paste** 模式将 `@rel/path.rs#L12-L40` 插入当前聚焦的 TUI 输入框（多行不会误触发回车）。
@@ -174,53 +171,46 @@ cmd = "cargo test"
 flowchart TB
     subgraph Client["前端展示层 (apps/web + apps/desktop)"]
         Desktop["Electron 薄桌面壳 (macOS / Linux, 零 Node 原生插件)"]
-        React["React 19 + TypeScript + Vite SPA"]
-        TermUI["终端视图 (xterm.js WebGL / 后续可评估 ghostty-web)"]
-        PreviewUI["预览与审阅 (highlight.js / CodeMirror 6 + Diff)"]
+        React["React 19 + TypeScript + Vite + 6 Zustand Stores"]
+        TermUI["终端视图 (xterm.js 按需 WebGL + DOM + Hooks)"]
+        PreviewUI["按需预览与审阅 (CodeMirror 6 + Merge + Markdown)"]
         Desktop --> React
         React --> TermUI
         React --> PreviewUI
     end
 
-    subgraph IPC["本地解耦通信层 (ts-rs 自动生成 TS 类型)"]
-        RPC["HTTP / JSON REST (控制面: 项目/文件/Git/SSH)"]
-        WS["Binary WebSocket (数据面: 高频 PTY 字节流 & 状态推送)"]
+    subgraph IPC["本地解耦通信层 (PROTOCOL_VERSION = 4, ts-rs 导出)"]
+        RPC["HTTP / JSON REST (控制面: 项目/会话/文件/Git/转发)"]
+        WS["Binary WebSocket (PtyOutput/Input/Resize + Hello/PtySync/ResyncRequired)"]
         HookAPI["Local Hook Callback (接收 CLI Agent 状态事件)"]
     end
 
-    subgraph Daemon["独立常驻 Rust 后端 (harbor-daemon)"]
-        Axum["Axum + Tokio 运行时"]
-        ProjectMgr["harbor-core: Project 探测 & RepoPool"]
-        PtyMgr["PtyManager (POSIX PTY + 2 MiB 环形缓冲 + 状态机)"]
-        GitEng["GitEngine (并发多仓 git status / diff / worktree)"]
-        FsLocal["LocalWorkspaceFs (tokio::fs + notify + ripgrep)"]
-        SshEng["SshEngine (russh + russh-sftp + PortForward)"]
-        Store["SQLite (rusqlite) + .harbor.toml"]
+    subgraph Daemon["独立常驻 Rust 后端 (harbor-daemon: Hub / NodeCore)"]
+        Axum["Axum + Tokio + Bearer Node Auth"]
+        NodeCore["NodeCore (PTY + WorkspaceFs/SafePath + Multi-Repo Git)"]
+        SshBoot["SshBootstrap & Tunnel Manager (ssh -N -L)"]
+        Sqlite["SQLite Dedicated Worker (WAL + FK)"]
 
-        Axum --> ProjectMgr
-        Axum --> PtyMgr
-        Axum --> GitEng
-        Axum --> FsLocal
-        Axum --> SshEng
-        ProjectMgr --> Store
+        Axum --> NodeCore
+        Axum --> SshBoot
+        Axum --> Sqlite
     end
 
     subgraph External["外部运行时"]
-        CLIs["本地 TUI Agent CLIs (claude / codex / agy / shell)"]
+        CLIs["本地/远端 TUI Agent CLIs (claude / codex / agy / shell)"]
         BareRepos["~/ws/git-repos/*.git & ~/ws/projects/*"]
-        RemoteHost["远程 Linux / GPU 服务器 (标准 sshd, 零侵入)"]
+        RemoteHost["远程 Linux / macOS 服务器 (自动引导 harbor-node 或直连 Node)"]
     end
 
     React <--> RPC
     TermUI <--> WS
     RPC <--> Axum
     WS <--> Axum
-    CLIs -. "Hooks / OSC" .-> HookAPI
-    HookAPI --> PtyMgr
-    PtyMgr <--> CLIs
-    GitEng <--> BareRepos
-    FsLocal <--> BareRepos
-    SshEng <-->|"SSH2 / SFTP / direct-tcpip"| RemoteHost
+    CLIs -. "Hooks / OSC 7501" .-> HookAPI
+    HookAPI --> NodeCore
+    NodeCore <--> CLIs
+    NodeCore <--> BareRepos
+    SshBoot <-->|"Control Tunnel + Port Forward"| RemoteHost
 ```
 
 ### 4.2 关键技术子系统设计
@@ -237,12 +227,11 @@ flowchart TB
 2. **L2（标准终端协议）**：在服务端通过 `vte::Parser` 旁路解析 PTY 输出流中的 `OSC` 序列（`OSC 9`、`OSC 777;notify` 与 `OSC 7501` 状态协议）。
 3. **L3（通用兜底）**：对任意未适配的 CLI，依据输出速率窗口（活跃输出 → `working`，静默超过 3 秒阈值 → `idle`）与进程退出码（`exited`）兜底。
 
-#### C. 统一 `WorkspaceFs` Trait 与零侵入 SSH/SFTP
-后端抽象统一的异步文件操作接口，使前端完全无感 Local 与 Remote 的差异：
-- **核心 Trait**：`list_dir`、`read_file`（含 512 KiB UTF-8 边界安全截断与二进制检测）；后续扩展 `stat`、`write_file`、`tail_stream`（日志流式跟踪）、`search`；
-- **Local 实现（已在 `v0.1.0` 实现）**：`LocalWorkspaceFs`（路径穿越防护 + 并发异步读取；后续集成 `notify` 与 `grep-searcher`）；
-- **Remote 实现（已在 `v0.1.0` 实现）**：`SshWorkspaceFs`（基于系统 `ssh -T -s sftp` + OpenSSH `ControlMaster` 复用 + `russh-sftp` 解码），自动复用用户完整的 `~/.ssh/config`（`ProxyJump`、`IdentityFile`、`SSH_AUTH_SOCK` 等），并配合独立 foreground `ssh -N -L` 隧道与交互式 SSH PTY；
-- **远期 L2 扩展口**：预留 `RuntimeDriver` Trait，未来如果某台远端主机需要常驻保活或运行远端 Agent，只需新增 `RemoteDaemonDriver`（直接把同一份 `harbor-daemon` 单二进制部署到远端即可），上层逻辑零改动。
+#### C. 统一 `NodeCore` 与零预装 SSH Auto-Bootstrapped Node
+后端以统一的 `NodeCore`（`crates/harbor-daemon/src/node/core.rs`）+ `SafePath` 根目录约束执行所有 Workspace 与 PTY 操作：
+- **核心边界**：`LocalWorkspaceFs`（openat/根目录句柄防穿越）与并发多仓 Git 引擎由 Hub 本机和 headless `--mode node` 共同运行，确保文件读写、Quick Open、`rg` 搜索、结构化 Diff 与行级状态完全一致；
+- **SSH 自动引导 (`crates/harbor-daemon/src/hub/ssh_bootstrap.rs`)**：连接 `ssh:<ssh_host>` 时通过标准 OpenSSH 复用用户 `~/.ssh/config`（`ProxyJump`、`IdentityFile`、Agent），探测远端 OS/架构后按需上传兼容版本 `harbor-daemon`（优先静态 Linux `musl` 包），经 stdin 交付 `0600` Bearer Token 并在远端原子锁内拉起后台 `--mode node`（支持 `--idle-shutdown-secs` / `--orphan-timeout-secs` 自动退出与 Hub 重启保活），再通过 `ssh -N -L` 控制隧道连接 `/node/*`；
+- **解耦转发宿主**：`forward_ssh_host` 与执行 `node` 独立配置，使通过隧道或直连的 `RemoteDaemon` 也可按需绑定 SSH 宿主启动端口转发（裸 HTTP Node 保持 `capabilities.forwards = false`）。
 
 #### D. 多仓 Git 与 Bare Repo Pool 引擎
 - **混合实现策略**：
@@ -255,13 +244,13 @@ flowchart TB
 | :--- | :--- | :--- |
 | **后端运行时** | Rust（Edition 2024）+ `tokio` + `axum` | 高并发、低内存、强类型、Linux/macOS 单二进制分发 |
 | **PTY & 终端解析** | `portable-pty` + `vte` | POSIX PTY 稳定控制（含 Alt-Screen `SIGWINCH` 重绘）+ 轻量 OSC 旁路解析 |
-| **零侵入 SSH/SFTP** | `ssh` (`ControlMaster`) + `russh-sftp` | 零入侵完整继承用户 OpenSSH `ProxyJump`/Agent/密钥配置 + SFTP 通道封装 |
-| **本地存储与搜索** | `rusqlite` + `toml` +（Phase 3 引入 `notify` / `grep-searcher`） | 本地优先、零外部数据库依赖、ripgrep 级搜索速度 |
+| **零预装 SSH Node** | OpenSSH (`ControlMaster` + `ssh -N -L`) + `harbor-daemon --mode node` | 完整继承用户 `ProxyJump`/Agent/密钥配置，自动引导 `NodeCore` 获得完整文件/Git/Hook/保活能力 |
+| **本地存储与搜索** | `rusqlite`（Dedicated Worker + WAL + FK）+ `toml` + `rg` 回退搜索 | 本地优先、零外部数据库依赖、线程隔离防锁争用 |
 | **跨语言类型桥** | `ts-rs` | Rust `#[derive(TS)]` 自动生成 TS 类型，前后端零漂移 |
 | **桌面壳** | 极薄无边框 Electron（Chromium + V8） | Linux/Windows 无边框自绘标题栏 + macOS `hiddenInset` + `webFrame` 缩放，规避 Linux WebKitGTK 渲染短板（见 [ADR 0002](adr/0002-electron-desktop-shell.md) 与 [ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)） |
-| **前端框架** | React 19 + TypeScript + Vite + **C3 暖炭浮岛设计系统** | 统一遵循 [DESIGN.md](DESIGN.md)（40px Activity Rail + 24px 状态栏 + `Cmd/Ctrl+K` 命令面板 + 96 DPI 清晰度修正） |
-| **前端终端渲染** | `@xterm/xterm`（Safe WebGL 探测 + DOM 自动降级 + 自定义 Nerd Font） | 优先 `Maple Mono NF CN` 与硬件 WebGL，探测到软件/沙盒故障时无缝切回清晰 DOM 渲染 |
-| **代码与 Diff 预览** | `highlight.js`（暖炭语法主题）+ 统一 Diff 视图（后续可升级 CodeMirror 6 + `@pierre/diffs`） | 启动快、体积小、平滑演进到行级 Diff 批注 |
+| **前端框架** | React 19 + TypeScript + Vite + Zustand Stores + CSS `@layer` | 遵循 [DESIGN.md](DESIGN.md) 与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)，首屏 JS `< 1.1 MB` |
+| **前端终端渲染** | `@xterm/xterm`（按需 `@xterm/addon-webgl` + DOM 降级 + 本机字体探测） | 按需加载 WebGL 并优先 Clear DOM 渲染；100ms 尾沿防抖 + `PtySync` 精准回放 |
+| **代码与 Diff 预览** | 按需 `CodeMirror 6`（`@codemirror/merge`）+ `highlight.js/lib/core` | 首屏零负载，按需加载结构化行内高亮 Diff、轻编辑、Markdown 时序图与富媒体预览 |
 
 ---
 
@@ -280,7 +269,7 @@ harbor/
 │   ├── protocol.md               # HTTP REST + Binary WS 协议规范
 │   ├── roadmap.md                # 三阶段需求清单与 Hub/Node 演进路线
 │   ├── HANDOFF.md                # 交接与本地续作指南
-│   └── adr/                      # 架构决策记录 (ADR 0001–0003)
+│   └── adr/                      # 架构决策记录 (ADR 0001–0005)
 ├── crates/
 │   ├── harbor-protocol/          # 共享 DTO / 事件类型 + ts-rs 导出工具
 │   ├── harbor-core/              # 纯领域逻辑: Project 探测 / Git / Fs Trait / Presets / .harbor.toml

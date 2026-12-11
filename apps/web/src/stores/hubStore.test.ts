@@ -402,4 +402,77 @@ describe("hubStore", () => {
     expect(useHubStore.getState().daemonError).toBeNull();
     expect(useHubStore.getState().sessions.map((s) => s.id)).toEqual(["s-recovered"]);
   });
+
+  it("preserves fast-exit facts across createSession, early WS state, and concurrent refreshSessions", async () => {
+    const { useHubStore } = await import("./hubStore");
+    const spawnPayload = {
+      project_id: "p1",
+      node: { kind: "local" as const },
+      forward_ssh_host: "",
+      root_path: "/tmp/p1",
+      preset_id: null,
+      command: "/bin/sh",
+      args: ["-c", "echo done"],
+      cwd_rel: null,
+      title: "Echo Marker",
+      commands: [],
+      forwards: [],
+      cols: 80,
+      rows: 24,
+    };
+
+    const disconnect = useHubStore.getState().connectSubscriptions();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Case 1: session_state_changed(exited) arrives BEFORE createSession HTTP response resolves.
+    let resolveSpawn1!: (s: SessionSummary) => void;
+    mocks.harborApi.createSession.mockImplementationOnce(
+      () => new Promise<SessionSummary>((res) => { resolveSpawn1 = res; }),
+    );
+    const pSpawn1 = useHubStore.getState().spawnAndActivateSession(spawnPayload);
+    mocks.harborWs.emitControl({
+      type: "session_state_changed",
+      session_id: "fast-1",
+      facts: makeFacts({ generation: "g1", seq: 2, process: "exited", turn: "ended", exit_code: 0 }),
+    });
+    resolveSpawn1(makeSession("fast-1", "p1", { generation: "g1", seq: 0, process: "running" }));
+    await pSpawn1;
+    expect(useHubStore.getState().sessions.find((s) => s.id === "fast-1")?.facts.process).toBe("exited");
+
+    // Case 2: sessions_changed triggers refreshSessions while createSession is in flight and resolves AFTER createSession.
+    let resolveSpawn2!: (s: SessionSummary) => void;
+    let resolveList2!: (s: SessionSummary[]) => void;
+    mocks.harborApi.createSession.mockImplementationOnce(
+      () => new Promise<SessionSummary>((res) => { resolveSpawn2 = res; }),
+    );
+    mocks.harborApi.listSessions.mockImplementationOnce(
+      () => new Promise<SessionSummary[]>((res) => { resolveList2 = res; }),
+    );
+    const pSpawn2 = useHubStore.getState().spawnAndActivateSession(spawnPayload);
+    mocks.harborWs.emitControl({ type: "sessions_changed", project_id: "p1" });
+    resolveSpawn2(makeSession("fast-2", "p1", { generation: "g2", seq: 0, process: "running" }));
+    await pSpawn2;
+    resolveList2([
+      makeSession("fast-2", "p1", { generation: "g2", seq: 2, process: "exited", turn: "ended", exit_code: 0 }),
+    ]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(useHubStore.getState().sessions.find((s) => s.id === "fast-2")?.facts.process).toBe("exited");
+
+    // Case 3: refreshSessions applies exited snapshot BEFORE createSession resolves with stale running facts.
+    let resolveSpawn3!: (s: SessionSummary) => void;
+    mocks.harborApi.createSession.mockImplementationOnce(
+      () => new Promise<SessionSummary>((res) => { resolveSpawn3 = res; }),
+    );
+    mocks.harborApi.listSessions.mockResolvedValueOnce([
+      makeSession("fast-3", "p1", { generation: "g3", seq: 2, process: "exited", turn: "ended", exit_code: 0 }),
+    ]);
+    const pSpawn3 = useHubStore.getState().spawnAndActivateSession(spawnPayload);
+    mocks.harborWs.emitControl({ type: "sessions_changed", project_id: "p1" });
+    await new Promise((r) => setTimeout(r, 0));
+    resolveSpawn3(makeSession("fast-3", "p1", { generation: "g3", seq: 0, process: "running" }));
+    await pSpawn3;
+    expect(useHubStore.getState().sessions.find((s) => s.id === "fast-3")?.facts.process).toBe("exited");
+
+    disconnect();
+  });
 });

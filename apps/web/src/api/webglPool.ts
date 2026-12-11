@@ -1,4 +1,4 @@
-import { WebglAddon } from "@xterm/addon-webgl";
+import type { WebglAddon } from "@xterm/addon-webgl";
 import type { Terminal } from "@xterm/xterm";
 import type { TerminalRendererMode } from "../utils/appearance";
 
@@ -11,6 +11,8 @@ interface WebglLease {
 }
 
 const leases = new Map<string, WebglLease>();
+const pendingTokens = new Map<string, number>();
+let nextToken = 1;
 let cachedHardwareSafe: boolean | null = null;
 
 /**
@@ -92,47 +94,60 @@ export function acquireWebgl(
     return;
   }
 
-  while (leases.size >= MAX_WEBGL_CONTEXTS) {
-    let victimId: string | null = null;
-    let victimLease: WebglLease | null = null;
-    for (const [id, lease] of leases.entries()) {
-      if (!lease.visible && (!victimLease || lease.lastUsed < victimLease.lastUsed)) {
-        victimId = id;
-        victimLease = lease;
-      }
-    }
-    if (!victimId || !victimLease) {
-      return;
-    }
-    disposeLease(victimId, victimLease);
-  }
+  const requestToken = nextToken++;
+  pendingTokens.set(sessionId, requestToken);
 
-  try {
-    const addon = new WebglAddon();
-    addon.onContextLoss(() => {
-      const current = leases.get(sessionId);
-      if (current && current.addon === addon) {
-        disposeLease(sessionId, current);
-      } else {
-        try {
-          addon.dispose();
-        } catch {
-          // ignore
+  void import("@xterm/addon-webgl")
+    .then(({ WebglAddon }) => {
+      if (pendingTokens.get(sessionId) !== requestToken) return;
+      pendingTokens.delete(sessionId);
+      if (leases.has(sessionId) || !term.element?.isConnected) return;
+
+      while (leases.size >= MAX_WEBGL_CONTEXTS) {
+        let victimId: string | null = null;
+        let victimLease: WebglLease | null = null;
+        for (const [id, lease] of leases.entries()) {
+          if (!lease.visible && (!victimLease || lease.lastUsed < victimLease.lastUsed)) {
+            victimId = id;
+            victimLease = lease;
+          }
         }
+        if (!victimId || !victimLease) {
+          return;
+        }
+        disposeLease(victimId, victimLease);
       }
+
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        const current = leases.get(sessionId);
+        if (current && current.addon === addon) {
+          disposeLease(sessionId, current);
+        } else {
+          try {
+            addon.dispose();
+          } catch {
+            // ignore
+          }
+        }
+      });
+      term.loadAddon(addon);
+      leases.set(sessionId, {
+        addon,
+        visible: true,
+        lastUsed: Date.now(),
+      });
+    })
+    .catch(() => {
+      if (pendingTokens.get(sessionId) === requestToken) {
+        pendingTokens.delete(sessionId);
+      }
+      // Fallback to default DOM renderer when WebGL is unavailable
     });
-    term.loadAddon(addon);
-    leases.set(sessionId, {
-      addon,
-      visible: true,
-      lastUsed: Date.now(),
-    });
-  } catch {
-    // Fallback to default DOM renderer when WebGL is unavailable
-  }
 }
 
 export function markWebglHidden(sessionId: string): void {
+  pendingTokens.delete(sessionId);
   const lease = leases.get(sessionId);
   if (lease) {
     lease.visible = false;
@@ -141,6 +156,7 @@ export function markWebglHidden(sessionId: string): void {
 }
 
 export function releaseWebgl(sessionId: string): void {
+  pendingTokens.delete(sessionId);
   const lease = leases.get(sessionId);
   if (lease) {
     disposeLease(sessionId, lease);

@@ -1,37 +1,5 @@
+@layer components {
 /* Agent TUI Stage */
-.tab-strip {
-  height: 34px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 0 8px;
-  background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border-hairline);
-}
-
-.tab-strip-tabs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  overflow-x: auto;
-  flex: 1 1 auto;
-  min-width: 90px;
-  scrollbar-width: none;
-}
-
-.tab-strip-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.tab-strip-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
 .tab-btn {
   position: relative;
   display: inline-flex;
@@ -106,26 +74,7 @@
   }
 }
 
-.mini-select {
-  height: 25px;
-  max-width: 96px;
-  padding: 0 6px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-family: var(--font-ui-detail);
-  font-size: var(--ui-text-11-5);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 @container agent-stage (max-width: 480px) {
-  .tab-strip {
-    padding: 0 6px;
-    gap: 4px;
-  }
-
   .tab-btn {
     padding: 0 7px;
     gap: 5px;
@@ -133,20 +82,6 @@
 
   .tab-action-label {
     display: none;
-  }
-
-  .tab-strip-actions {
-    gap: 2px;
-  }
-
-  .tab-strip-actions .icon-btn {
-    padding: 3px 5px;
-  }
-
-  .mini-select {
-    max-width: 68px;
-    padding: 0 4px;
-    font-size: var(--ui-text-11);
   }
 }
 
@@ -622,4 +557,5 @@
 .wb-tab-context-menu .term-ctx-item.danger,
 .wb-tab-context-menu .term-ctx-item.danger:is(:hover, :focus-visible) {
   color: var(--status-err);
+}
 }

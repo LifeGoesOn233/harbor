@@ -22,6 +22,7 @@ desktop:
 
 # Run all Rust checks, tests, typegen, and frontend typecheck + build
 check:
+    node scripts/check-versions.mjs
     cargo test
     cargo clippy --workspace --all-targets -- -D warnings
     just typegen
@@ -29,7 +30,8 @@ check:
     pnpm test:desktop
     pnpm check:e2e
     pnpm --filter @harbor/web build
-    node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs apps/desktop/electron/daemonBootstrap.mjs
+    node scripts/check-web-bundle.mjs
+    node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs apps/desktop/electron/daemonBootstrap.mjs apps/desktop/electron/permissions.mjs
 
 # Alias for full workspace verification
 check-all: check
@@ -58,6 +60,7 @@ capture-ui:
 release-build:
     cargo build --release -p harbor-daemon -p harbor-cli
     pnpm --filter @harbor/web build
+    node scripts/check-web-bundle.mjs
 
 # Install Linux desktop entry (~/.local/share/applications/harbor.desktop)
 install-desktop:

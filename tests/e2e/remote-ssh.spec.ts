@@ -416,11 +416,13 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
       )
       .toBeGreaterThan(0);
 
-    // Give Hub->Node client a brief moment to complete WebSocket hello + cursor resume.
+    // Type immediately once the replacement tunnel spawns (even if Hub->Node WS is still completing
+    // hello + cursor resume); the Hub must preserve every prefix byte without dropping to command not found.
     await typeInActiveTerminal(page, "printf '%s%s\\n' AFTER_TUNNEL_ REBUILD_UNIQUE", sid);
     await waitForTerminalText(page, sid, "AFTER_TUNNEL_REBUILD_UNIQUE", 15000);
 
     const buf = await readTerminalBuffer(page, sid);
+    expect(buf).not.toContain("command not found");
     const beforeMatches = buf.match(/BEFORE_TUNNEL_DROP_UNIQUE/g) ?? [];
     const afterMatches = buf.match(/AFTER_TUNNEL_REBUILD_UNIQUE/g) ?? [];
     expect(beforeMatches).toHaveLength(1);

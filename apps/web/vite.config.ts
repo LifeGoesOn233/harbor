@@ -24,7 +24,15 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes("@xterm/")) return "xterm";
+          if (
+            id.includes("commonjsHelpers") ||
+            /[/\\]node_modules[/\\](?:\.pnpm[/\\])?(?:react|react-dom|scheduler|zustand|lucide-react)(?:[/\\@+]|$)/.test(
+              id,
+            )
+          ) {
+            return "vendor";
+          }
+          if (id.includes("@xterm/") && !id.includes("@xterm/addon-webgl")) return "xterm";
           if (
             (id.includes("@codemirror/") &&
               !id.includes("@codemirror/lang-") &&

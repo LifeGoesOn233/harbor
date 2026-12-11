@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { getActiveDaemonProfile, harborApi, hubScopeKey } from "../api/client";
-import type { PreviewTarget } from "../components/PreviewStage";
+import type { PreviewTarget } from "../components/preview/types";
 import {
   EMPTY_PREVIEW_VIEW,
   loadPersistedPreviewEntries,

@@ -1,4 +1,4 @@
-import type { PreviewTarget } from "../components/PreviewStage";
+import type { PreviewTarget } from "../components/preview/types";
 import { sessionPreviewsKey } from "./storage";
 
 export const DEFAULT_PREVIEW_VISIBLE_LINES = 1000;

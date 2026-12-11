@@ -7,11 +7,11 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use harbor_protocol::{
     AgentHookRequest, ApiError, FRAME_PTY_OUTPUT, NodeCreateSessionRequest, NodeDiscoverResponse,
-    NodeRef, PROTOCOL_VERSION, PasteSessionRequest, SessionCapabilities, SessionSummary,
-    WsClientEvent, WsServerEvent,
+    NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProcessState, SessionCapabilities,
+    SessionSummary, WsClientEvent, WsServerEvent,
 };
 use reqwest::header;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
@@ -114,6 +114,28 @@ impl PtyChannel {
 
 pub(crate) type SharedPtyHub = Arc<StdMutex<HashMap<Uuid, PtyChannel>>>;
 pub(crate) type SharedSessionRoutes = Arc<StdMutex<HashMap<Uuid, String>>>;
+pub(crate) type SharedSessionGenerations = Arc<StdMutex<HashMap<Uuid, String>>>;
+
+pub(crate) struct OutboundItem {
+    pub msg: TungsteniteMsg,
+    pub ack: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+fn update_generations_from_sessions(
+    gens: &StdMutex<HashMap<Uuid, String>>,
+    sessions: &[SessionSummary],
+) {
+    let mut map = gens.lock().expect("session generations lock");
+    for s in sessions {
+        if let Ok(uuid) = Uuid::parse_str(&s.id) {
+            if s.facts.process == ProcessState::Running {
+                map.insert(uuid, s.facts.generation.clone());
+            } else {
+                map.remove(&uuid);
+            }
+        }
+    }
+}
 
 /// Shared helper to read and validate the initial `Hello` frame on a Hub→Node WS connection.
 async fn read_node_hello<S>(stream: &mut S) -> Result<u32, String>
@@ -178,15 +200,19 @@ pub struct RemoteNodeClient {
     auth_token: Option<String>,
     http: reqwest::Client,
     proxy_http: reqwest::Client,
-    out_tx: mpsc::Sender<TungsteniteMsg>,
+    out_tx: mpsc::Sender<OutboundItem>,
     connected: Arc<AtomicBool>,
+    ready_for_input: Arc<AtomicBool>,
+    state_notify: Arc<Notify>,
     last_error: Arc<StdMutex<Option<String>>>,
     control_task: Mutex<Option<JoinHandle<()>>>,
     pub(crate) snapshots: Arc<StdMutex<NodeSnapshots>>,
+    session_generations: SharedSessionGenerations,
     snapshot_requests: Arc<Mutex<()>>,
 }
 
 impl RemoteNodeClient {
+    #[allow(clippy::too_many_arguments)]
     async fn sync_sessions_and_notify(
         control_requests: &Mutex<()>,
         control_http: &reqwest::Client,
@@ -194,6 +220,7 @@ impl RemoteNodeClient {
         ssh_host: Option<&str>,
         auth_token: Option<&str>,
         snapshots_task: &StdMutex<NodeSnapshots>,
+        generations_task: &StdMutex<HashMap<Uuid, String>>,
         events_tx: &broadcast::Sender<WsServerEvent>,
     ) -> Result<(), String> {
         let _request = control_requests.lock().await;
@@ -210,6 +237,7 @@ impl RemoteNodeClient {
             ssh_host,
             auth_token,
             snapshots_task,
+            generations_task,
         )
         .await?;
         let mut projects = old_projects;
@@ -220,6 +248,7 @@ impl RemoteNodeClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_shared(
         endpoint: String,
         auth_token: Option<String>,
@@ -227,6 +256,8 @@ impl RemoteNodeClient {
         events_tx: broadcast::Sender<WsServerEvent>,
         pty_hub: SharedPtyHub,
         session_routes: SharedSessionRoutes,
+        session_generations: SharedSessionGenerations,
+        state_notify: Arc<Notify>,
         outbound_capacity: usize,
     ) -> Self {
         let http = reqwest::Client::builder()
@@ -241,9 +272,10 @@ impl RemoteNodeClient {
             .build()
             .expect("reqwest proxy client builder");
 
-        let (out_tx, mut out_rx) = mpsc::channel::<TungsteniteMsg>(outbound_capacity.max(1));
+        let (out_tx, mut out_rx) = mpsc::channel::<OutboundItem>(outbound_capacity.max(1));
         let ws_url = http_to_ws_url(&endpoint, "/node/ws");
         let connected = Arc::new(AtomicBool::new(false));
+        let ready_for_input = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(StdMutex::new(None::<String>));
         let snapshots = Arc::new(StdMutex::new(NodeSnapshots::default()));
         let snapshot_requests = Arc::new(Mutex::new(()));
@@ -254,7 +286,10 @@ impl RemoteNodeClient {
         let control_auth = auth_token.clone();
         let control_ssh = ssh_host.clone();
         let snapshots_task = snapshots.clone();
+        let generations_task = Arc::clone(&session_generations);
         let connected_task = Arc::clone(&connected);
+        let ready_task = Arc::clone(&ready_for_input);
+        let notify_task = Arc::clone(&state_notify);
         let last_error_task = Arc::clone(&last_error);
 
         let task = tokio::spawn(async move {
@@ -271,7 +306,8 @@ impl RemoteNodeClient {
                 let ws_stream = match connect_async(ws_req).await {
                     Ok((ws_stream, _)) => ws_stream,
                     Err(err) => {
-                        let was_connected = connected_task.swap(false, Ordering::Relaxed);
+                        ready_task.store(false, Ordering::Release);
+                        let was_connected = connected_task.swap(false, Ordering::Release);
                         let msg = err.to_string();
                         let changed = {
                             let mut slot = last_error_task.lock().expect("node error lock");
@@ -282,7 +318,12 @@ impl RemoteNodeClient {
                         if was_connected || changed {
                             let _ = events_tx.send(WsServerEvent::NodesChanged);
                         }
-                        while out_rx.try_recv().is_ok() {}
+                        notify_task.notify_waiters();
+                        while let Ok(item) = out_rx.try_recv() {
+                            if let Some(ack) = item.ack {
+                                let _ = ack.send(Err("Node WebSocket disconnected".to_string()));
+                            }
+                        }
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
                         continue;
@@ -293,7 +334,8 @@ impl RemoteNodeClient {
                 let hello_proto = match read_node_hello(&mut stream).await {
                     Ok(v) => v,
                     Err(msg) => {
-                        let was_connected = connected_task.swap(false, Ordering::Relaxed);
+                        ready_task.store(false, Ordering::Release);
+                        let was_connected = connected_task.swap(false, Ordering::Release);
                         let changed = {
                             let mut slot = last_error_task.lock().expect("node error lock");
                             let diff = slot.as_deref() != Some(msg.as_str());
@@ -303,7 +345,12 @@ impl RemoteNodeClient {
                         if was_connected || changed {
                             let _ = events_tx.send(WsServerEvent::NodesChanged);
                         }
-                        while out_rx.try_recv().is_ok() {}
+                        notify_task.notify_waiters();
+                        while let Ok(item) = out_rx.try_recv() {
+                            if let Some(ack) = item.ack {
+                                let _ = ack.send(Err("Node WebSocket disconnected".to_string()));
+                            }
+                        }
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
                         continue;
@@ -313,7 +360,8 @@ impl RemoteNodeClient {
                     let msg = format!(
                         "Incompatible Node protocol v{hello_proto}; Hub requires v{PROTOCOL_VERSION}"
                     );
-                    let was_connected = connected_task.swap(false, Ordering::Relaxed);
+                    ready_task.store(false, Ordering::Release);
+                    let was_connected = connected_task.swap(false, Ordering::Release);
                     let changed = {
                         let mut slot = last_error_task.lock().expect("node error lock");
                         let diff = slot.as_deref() != Some(msg.as_str());
@@ -323,19 +371,23 @@ impl RemoteNodeClient {
                     if was_connected || changed {
                         let _ = events_tx.send(WsServerEvent::NodesChanged);
                     }
-                    while out_rx.try_recv().is_ok() {}
+                    notify_task.notify_waiters();
+                    while let Ok(item) = out_rx.try_recv() {
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(Err("Node WebSocket disconnected".to_string()));
+                        }
+                    }
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
                     continue;
                 }
 
-                backoff_ms = BACKOFF_INITIAL_MS;
-                connected_task.store(true, Ordering::Relaxed);
-                {
-                    let mut slot = last_error_task.lock().expect("node error lock");
-                    *slot = None;
+                // Clear stale queued frames left over from any prior disconnected generation before opening input.
+                while let Ok(item) = out_rx.try_recv() {
+                    if let Some(ack) = item.ack {
+                        let _ = ack.send(Err("Node WebSocket reconnected".to_string()));
+                    }
                 }
-                let _ = events_tx.send(WsServerEvent::NodesChanged);
 
                 // Resume active subscriptions routed to this endpoint using each session's cursor offset
                 // so reconnects/tunnel rebuilds stream ONLY new bytes and never duplicate history.
@@ -370,7 +422,8 @@ impl RemoteNodeClient {
                     }
                 }
                 if resub_failed {
-                    connected_task.store(false, Ordering::Relaxed);
+                    ready_task.store(false, Ordering::Release);
+                    connected_task.store(false, Ordering::Release);
                     {
                         let mut hub = pty_hub.lock().expect("pty hub lock");
                         for ch in hub.values_mut() {
@@ -384,6 +437,7 @@ impl RemoteNodeClient {
                         *slot = Some("Failed to re-subscribe PTY streams on reconnect".to_string());
                     }
                     let _ = events_tx.send(WsServerEvent::NodesChanged);
+                    notify_task.notify_waiters();
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
                     continue;
@@ -393,26 +447,43 @@ impl RemoteNodeClient {
                 let retry_sleep = tokio::time::sleep(NODE_RESYNC_RETRY_DELAY);
                 tokio::pin!(retry_sleep);
 
-                if let Err(err) = Self::sync_sessions_and_notify(
+                match Self::sync_sessions_and_notify(
                     &control_requests,
                     &control_http,
                     &control_endpoint,
                     control_ssh.as_deref(),
                     control_auth.as_deref(),
                     &snapshots_task,
+                    &generations_task,
                     &events_tx,
                 )
                 .await
                 {
-                    tracing::warn!(
-                        endpoint = %control_endpoint,
-                        %err,
-                        "initial node session snapshot failed; scheduling retry"
-                    );
-                    retry_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + NODE_RESYNC_RETRY_DELAY);
-                    resync_pending = true;
+                    Ok(()) => {
+                        backoff_ms = BACKOFF_INITIAL_MS;
+                        {
+                            let mut slot = last_error_task.lock().expect("node error lock");
+                            *slot = None;
+                        }
+                        connected_task.store(true, Ordering::Release);
+                        ready_task.store(true, Ordering::Release);
+                        let _ = events_tx.send(WsServerEvent::NodesChanged);
+                        notify_task.notify_waiters();
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            endpoint = %control_endpoint,
+                            %err,
+                            "initial node session snapshot failed; scheduling retry"
+                        );
+                        connected_task.store(true, Ordering::Release);
+                        ready_task.store(false, Ordering::Release);
+                        let _ = events_tx.send(WsServerEvent::NodesChanged);
+                        retry_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + NODE_RESYNC_RETRY_DELAY);
+                        resync_pending = true;
+                    }
                 }
 
                 let mut ping_interval = tokio::time::interval(NODE_WS_PING_INTERVAL);
@@ -432,12 +503,20 @@ impl RemoteNodeClient {
                                 control_ssh.as_deref(),
                                 control_auth.as_deref(),
                                 &snapshots_task,
+                                &generations_task,
                                 &events_tx,
                             )
                             .await
                             {
                                 Ok(()) => {
                                     resync_pending = false;
+                                    backoff_ms = BACKOFF_INITIAL_MS;
+                                    {
+                                        let mut slot = last_error_task.lock().expect("node error lock");
+                                        *slot = None;
+                                    }
+                                    ready_task.store(true, Ordering::Release);
+                                    notify_task.notify_waiters();
                                 }
                                 Err(err) => {
                                     tracing::warn!(
@@ -467,15 +546,25 @@ impl RemoteNodeClient {
                             *slot = Some("Node WebSocket heartbeat pong timed out".to_string());
                             break;
                         }
-                        Some(msg) = out_rx.recv() => {
-                            if sink.send(msg).await.is_err() {
-                                let mut slot = last_error_task.lock().expect("node error lock");
-                                *slot = Some("Failed to send WebSocket frame to node".to_string());
-                                break;
+                        Some(item) = out_rx.recv() => {
+                            match sink.send(item.msg).await {
+                                Ok(()) => {
+                                    if let Some(ack) = item.ack {
+                                        let _ = ack.send(Ok(()));
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = format!("Failed to send WebSocket frame to node: {err}");
+                                    if let Some(ack) = item.ack {
+                                        let _ = ack.send(Err(msg));
+                                    }
+                                    let mut slot = last_error_task.lock().expect("node error lock");
+                                    *slot = Some("Failed to send WebSocket frame to node".to_string());
+                                    break;
+                                }
                             }
                         }
                         incoming = stream.next() => {
-                            waiting_pong = false;
                             match incoming {
                                 Some(Ok(TungsteniteMsg::Binary(bin))) => {
                                     if bin.first() == Some(&FRAME_PTY_OUTPUT) && bin.len() >= 17
@@ -522,12 +611,16 @@ impl RemoteNodeClient {
                                                 control_ssh.as_deref(),
                                                 control_auth.as_deref(),
                                                 &snapshots_task,
+                                                &generations_task,
                                                 &events_tx,
                                             )
                                             .await
                                             {
                                                 Ok(()) => {
                                                     resync_pending = false;
+                                                    if !ready_task.swap(true, Ordering::Release) {
+                                                        notify_task.notify_waiters();
+                                                    }
                                                 }
                                                 Err(err) => {
                                                     tracing::warn!(
@@ -543,10 +636,18 @@ impl RemoteNodeClient {
                                             }
                                             continue;
                                         }
-                                        if let WsServerEvent::SessionStateChanged { session_id, facts } = &evt
-                                            && !snapshots_task.lock().expect("node snapshots").observe(session_id, facts)
-                                        {
-                                            continue;
+                                        if let WsServerEvent::SessionStateChanged { session_id, facts } = &evt {
+                                            if !snapshots_task.lock().expect("node snapshots").observe(session_id, facts) {
+                                                continue;
+                                            }
+                                            if let Ok(uuid) = Uuid::parse_str(session_id) {
+                                                let mut gens = generations_task.lock().expect("session generations lock");
+                                                if facts.process == ProcessState::Running {
+                                                    gens.insert(uuid, facts.generation.clone());
+                                                } else {
+                                                    gens.remove(&uuid);
+                                                }
+                                            }
                                         }
                                         match evt {
                                             WsServerEvent::SessionStateChanged { .. }
@@ -558,7 +659,9 @@ impl RemoteNodeClient {
                                         }
                                     }
                                 }
-                                Some(Ok(TungsteniteMsg::Pong(_))) => {}
+                                Some(Ok(TungsteniteMsg::Pong(_))) => {
+                                    waiting_pong = false;
+                                }
                                 Some(Ok(TungsteniteMsg::Ping(payload))) => {
                                     let _ = sink.send(TungsteniteMsg::Pong(payload)).await;
                                 }
@@ -580,7 +683,8 @@ impl RemoteNodeClient {
                         }
                     }
                 }
-                connected_task.store(false, Ordering::Relaxed);
+                ready_task.store(false, Ordering::Release);
+                connected_task.store(false, Ordering::Release);
                 {
                     let mut hub = pty_hub.lock().expect("pty hub lock");
                     for ch in hub.values_mut() {
@@ -590,6 +694,12 @@ impl RemoteNodeClient {
                     }
                 }
                 let _ = events_tx.send(WsServerEvent::NodesChanged);
+                notify_task.notify_waiters();
+                while let Ok(item) = out_rx.try_recv() {
+                    if let Some(ack) = item.ack {
+                        let _ = ack.send(Err("Node WebSocket disconnected".to_string()));
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 backoff_ms = (backoff_ms * 2).min(BACKOFF_MAX_MS);
             }
@@ -603,8 +713,11 @@ impl RemoteNodeClient {
             proxy_http,
             out_tx,
             connected,
+            ready_for_input,
+            state_notify,
             last_error,
             snapshots,
+            session_generations,
             snapshot_requests,
             control_task: Mutex::new(Some(task)),
         }
@@ -619,7 +732,27 @@ impl RemoteNodeClient {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+        self.connected.load(Ordering::Acquire)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready_for_input.load(Ordering::Acquire)
+    }
+
+    pub fn mark_disconnected(&self) {
+        self.ready_for_input.store(false, Ordering::Release);
+        self.connected.store(false, Ordering::Release);
+        self.state_notify.notify_waiters();
+    }
+
+    pub fn live_session_generation(&self, session_id: Uuid) -> Option<String> {
+        let sid = session_id.to_string();
+        let cache = self.snapshots.lock().expect("node snapshots");
+        cache
+            .sessions
+            .get(&sid)
+            .filter(|s| s.facts.process == ProcessState::Running)
+            .map(|s| s.facts.generation.clone())
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -637,6 +770,7 @@ impl RemoteNodeClient {
     }
 
     pub async fn shutdown(&self) {
+        self.mark_disconnected();
         if let Some(handle) = self.control_task.lock().await.take() {
             handle.abort();
         }
@@ -686,6 +820,7 @@ impl RemoteNodeClient {
             self.ssh_host.as_deref(),
             self.auth_token.as_deref(),
             &self.snapshots,
+            &self.session_generations,
         )
         .await
     }
@@ -707,6 +842,7 @@ impl RemoteNodeClient {
         ssh_host: Option<&str>,
         auth_token: Option<&str>,
         snapshots: &StdMutex<NodeSnapshots>,
+        session_generations: &StdMutex<HashMap<Uuid, String>>,
     ) -> Result<Vec<SessionSummary>, String> {
         let mut req = http
             .get(format!("{endpoint}/node/sessions"))
@@ -731,16 +867,19 @@ impl RemoteNodeClient {
             s.capabilities =
                 SessionCapabilities::for_target(&s.node, s.forward_ssh_host.as_deref());
         }
-        let mut cache = snapshots.lock().expect("node snapshots");
-        for s in &mut sessions {
-            cache.reconcile(s);
+        {
+            let mut cache = snapshots.lock().expect("node snapshots");
+            for s in &mut sessions {
+                cache.reconcile(s);
+            }
+            cache.sessions = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
+            let NodeSnapshots {
+                sessions: known,
+                pending,
+            } = &mut *cache;
+            pending.retain(|p| known.contains_key(&p.id));
         }
-        cache.sessions = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
-        let NodeSnapshots {
-            sessions: known,
-            pending,
-        } = &mut *cache;
-        pending.retain(|p| known.contains_key(&p.id));
+        update_generations_from_sessions(session_generations, &sessions);
         Ok(sessions)
     }
 
@@ -768,9 +907,12 @@ impl RemoteNodeClient {
         summary.node = Self::resolved_node_ref(&self.endpoint, self.ssh_host.as_deref());
         summary.capabilities =
             SessionCapabilities::for_target(&summary.node, summary.forward_ssh_host.as_deref());
-        let mut cache = self.snapshots.lock().expect("node snapshots");
-        cache.reconcile(&mut summary);
-        cache.sessions.insert(summary.id.clone(), summary.clone());
+        {
+            let mut cache = self.snapshots.lock().expect("node snapshots");
+            cache.reconcile(&mut summary);
+            cache.sessions.insert(summary.id.clone(), summary.clone());
+        }
+        update_generations_from_sessions(&self.session_generations, std::slice::from_ref(&summary));
         Ok(summary)
     }
 
@@ -843,21 +985,35 @@ impl RemoteNodeClient {
             .map_err(|e| format!("Serialize control event failed: {e}"))?;
         tokio::time::timeout(
             OUTBOUND_SEND_TIMEOUT,
-            self.out_tx.send(TungsteniteMsg::Text(txt.into())),
+            self.out_tx.send(OutboundItem {
+                msg: TungsteniteMsg::Text(txt.into()),
+                ack: None,
+            }),
         )
         .await
         .map_err(|_| format!("Timed out waiting for node '{}' send queue", self.endpoint))?
         .map_err(|_| format!("Node '{}' outbound channel closed", self.endpoint))
     }
 
-    /// Sends a raw Harbor Binary WS frame (`0x02` input or `0x03` resize) using async backpressure.
+    /// Sends a raw Harbor Binary WS frame (`0x02` input or `0x03` resize) and awaits sink commit.
     pub async fn send_binary_frame(&self, frame: Bytes) -> Result<(), String> {
+        if !self.is_ready() {
+            return Err(format!("Node '{}' is not ready for PTY input", self.endpoint));
+        }
+        let (ack_tx, ack_rx) = oneshot::channel();
         tokio::time::timeout(
             OUTBOUND_SEND_TIMEOUT,
-            self.out_tx.send(TungsteniteMsg::Binary(frame)),
+            self.out_tx.send(OutboundItem {
+                msg: TungsteniteMsg::Binary(frame),
+                ack: Some(ack_tx),
+            }),
         )
         .await
         .map_err(|_| format!("Timed out delivering PTY input to node '{}'", self.endpoint))?
-        .map_err(|_| format!("Node '{}' outbound channel closed", self.endpoint))
+        .map_err(|_| format!("Node '{}' outbound channel closed", self.endpoint))?;
+        tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, ack_rx)
+            .await
+            .map_err(|_| format!("Timed out confirming PTY frame on node '{}'", self.endpoint))?
+            .map_err(|_| format!("Node '{}' disconnected before confirming frame", self.endpoint))?
     }
 }

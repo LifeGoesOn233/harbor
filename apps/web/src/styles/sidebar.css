@@ -1,3 +1,4 @@
+@layer components {
 /* Left Sidebar: Flat Tree Rows + Hover Actions */
 .section-label {
   display: flex;
@@ -297,21 +298,6 @@
 }
 
 /* Right Sidebar: Context Explorer */
-.env-switcher {
-  padding: 7px 8px;
-  border-bottom: 1px solid var(--border-hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.session-context-pill {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 2px;
-}
-
 .seg-tabs {
   display: flex;
   gap: 4px;
@@ -531,24 +517,6 @@ button.repo-card:not(:disabled):active {
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-
-.git-summary-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 2px 4px 6px;
-  border-bottom: 1px solid var(--border-hairline);
-}
-
-.git-summary-text {
-  font-family: var(--font-ui-detail);
-  font-size: var(--ui-text-11);
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .repo-card-open {
@@ -1110,4 +1078,5 @@ button.repo-card:not(:disabled):active {
     opacity: 1;
     color: var(--accent);
   }
+}
 }

@@ -1,18 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
+use axum::extract::ws::Message as WsMessage;
 use bytes::Bytes;
 use futures_util::future::join_all;
-use harbor_protocol::{SessionSummary, WsClientEvent};
-use tokio::sync::broadcast;
+use harbor_protocol::{FRAME_PTY_INPUT, SessionSummary, WsClientEvent, WsServerEvent};
+use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
 
 use super::client::{
-    PtyChannel, RemoteNodeClient, RemotePtyEvent, SharedPtyHub, SharedSessionRoutes,
-    normalize_endpoint,
+    PtyChannel, RemoteNodeClient, RemotePtyEvent, SharedPtyHub, SharedSessionGenerations,
+    SharedSessionRoutes, normalize_endpoint,
 };
 
 const DEFAULT_OUTBOUND_QUEUE_CAP: usize = 512;
+const REMOTE_SESSION_INPUT_QUEUE_CAP: usize = 256;
+const REMOTE_RECONNECT_INPUT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct QueuedRemoteFrame {
+    frame: Bytes,
+    expected_generation: Option<String>,
+    err_tx: Option<mpsc::Sender<WsMessage>>,
+}
 
 /// Drop guard releasing the subscriber refcount on `NodeManager`'s shared `pty_hub`.
 pub struct PtyUnsubGuard {
@@ -73,7 +83,10 @@ pub struct RemotePtySubscription {
 pub struct NodeManager {
     clients: Arc<StdMutex<HashMap<String, Arc<RemoteNodeClient>>>>,
     session_routes: SharedSessionRoutes,
+    session_generations: SharedSessionGenerations,
     pty_hub: SharedPtyHub,
+    remote_senders: Arc<StdMutex<HashMap<Uuid, mpsc::Sender<QueuedRemoteFrame>>>>,
+    state_notify: Arc<Notify>,
     events_tx: broadcast::Sender<harbor_protocol::WsServerEvent>,
     endpoint_tokens: Arc<StdMutex<HashMap<String, String>>>,
     fallback_auth_token: Option<String>,
@@ -102,7 +115,10 @@ impl NodeManager {
         Self {
             clients: Arc::new(StdMutex::new(HashMap::new())),
             session_routes: Arc::new(StdMutex::new(HashMap::new())),
+            session_generations: Arc::new(StdMutex::new(HashMap::new())),
             pty_hub: Arc::new(StdMutex::new(HashMap::new())),
+            remote_senders: Arc::new(StdMutex::new(HashMap::new())),
+            state_notify: Arc::new(Notify::new()),
             events_tx,
             endpoint_tokens: Arc::new(StdMutex::new(normalized)),
             fallback_auth_token: fallback_auth_token
@@ -145,6 +161,8 @@ impl NodeManager {
                     self.events_tx.clone(),
                     Arc::clone(&self.pty_hub),
                     Arc::clone(&self.session_routes),
+                    Arc::clone(&self.session_generations),
+                    Arc::clone(&self.state_notify),
                     self.outbound_capacity,
                 ))
             })
@@ -174,6 +192,8 @@ impl NodeManager {
                 self.events_tx.clone(),
                 Arc::clone(&self.pty_hub),
                 Arc::clone(&self.session_routes),
+                Arc::clone(&self.session_generations),
+                Arc::clone(&self.state_notify),
                 self.outbound_capacity,
             ));
             let old = map.insert(norm, client.clone());
@@ -209,6 +229,16 @@ impl NodeManager {
                     && !stale_endpoints.contains(ep)
                 {
                     stale_endpoints.push(ep.clone());
+                }
+            }
+        }
+
+        // 0. Mark stale clients disconnected at once so new input holds in per-session order.
+        {
+            let map = self.clients.lock().expect("node clients lock");
+            for old_ep in &stale_endpoints {
+                if let Some(c) = map.get(old_ep) {
+                    c.mark_disconnected();
                 }
             }
         }
@@ -249,6 +279,7 @@ impl NodeManager {
 
         // 3. Register new client (spawns WS loop which sends SubscribeSession with from_offset on connect).
         let client = self.register_client(&new_norm, auth_token, Some(ssh_host.to_string()));
+        self.state_notify.notify_waiters();
 
         // 4. Tear down all old endpoint clients for this SSH host that differ from `new_norm`.
         let mut removed = Vec::new();
@@ -296,8 +327,59 @@ impl NodeManager {
             .lock()
             .expect("session routes lock")
             .remove(&session_id);
+        self.session_generations
+            .lock()
+            .expect("session generations lock")
+            .remove(&session_id);
+        self.remote_senders
+            .lock()
+            .expect("remote senders lock")
+            .remove(&session_id);
         let mut hub = self.pty_hub.lock().expect("pty hub lock");
         hub.remove(&session_id);
+        self.state_notify.notify_waiters();
+    }
+
+    pub fn record_session_generation(&self, session_id: Uuid, generation: &str) {
+        self.session_generations
+            .lock()
+            .expect("session generations lock")
+            .insert(session_id, generation.to_string());
+    }
+
+    pub fn session_generation(&self, session_id: Uuid) -> Option<String> {
+        if let Some(client) = self.client_for_session(session_id)
+            && let Some(generation) = client.live_session_generation(session_id)
+        {
+            return Some(generation);
+        }
+        self.session_generations
+            .lock()
+            .expect("session generations lock")
+            .get(&session_id)
+            .cloned()
+    }
+
+    pub fn has_session_route(&self, session_id: Uuid) -> bool {
+        self.session_routes
+            .lock()
+            .expect("session routes lock")
+            .contains_key(&session_id)
+    }
+
+    pub fn mark_endpoint_disconnected(&self, endpoint: &str) {
+        let norm = normalize_endpoint(endpoint);
+        let client = self
+            .clients
+            .lock()
+            .expect("node clients lock")
+            .get(&norm)
+            .cloned();
+        if let Some(c) = client {
+            c.mark_disconnected();
+        } else {
+            self.state_notify.notify_waiters();
+        }
     }
 
     pub fn client_for_session(&self, session_id: Uuid) -> Option<Arc<RemoteNodeClient>> {
@@ -379,6 +461,7 @@ impl NodeManager {
         })
     }
 
+    #[cfg(test)]
     pub async fn forward_binary_if_remote(
         &self,
         session_id: Uuid,
@@ -388,6 +471,46 @@ impl NodeManager {
             return Ok(false);
         };
         client.send_binary_frame(frame).await?;
+        Ok(true)
+    }
+
+    /// Enqueues a raw Harbor Binary WS frame (`0x02` input or `0x03` resize) for ordered per-session delivery.
+    /// Returns `Ok(false)` when `session_id` has no remote route.
+    pub fn enqueue_remote_binary(
+        &self,
+        session_id: Uuid,
+        frame: Bytes,
+        err_tx: Option<mpsc::Sender<WsMessage>>,
+    ) -> Result<bool, String> {
+        if !self.has_session_route(session_id) {
+            return Ok(false);
+        }
+        let expected_generation = self.session_generation(session_id);
+        let tx = {
+            let mut map = self.remote_senders.lock().expect("remote senders lock");
+            if let Some(existing) = map.get(&session_id)
+                && !existing.is_closed()
+            {
+                existing.clone()
+            } else {
+                let (tx, rx) = mpsc::channel(REMOTE_SESSION_INPUT_QUEUE_CAP);
+                map.insert(session_id, tx.clone());
+                let mgr = self.clone();
+                tokio::spawn(run_session_binary_sender(mgr, session_id, rx));
+                tx
+            }
+        };
+        tx.try_send(QueuedRemoteFrame {
+            frame,
+            expected_generation,
+            err_tx,
+        })
+        .map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                "Remote terminal input queue saturated".to_string()
+            }
+            mpsc::error::TrySendError::Closed(_) => "Remote terminal session closed".to_string(),
+        })?;
         Ok(true)
     }
 
@@ -469,10 +592,156 @@ impl NodeManager {
             .lock()
             .expect("session routes lock")
             .clear();
+        self.session_generations
+            .lock()
+            .expect("session generations lock")
+            .clear();
+        self.remote_senders
+            .lock()
+            .expect("remote senders lock")
+            .clear();
         self.pty_hub.lock().expect("pty hub lock").clear();
+        self.state_notify.notify_waiters();
         for client in all_clients {
             client.shutdown().await;
         }
+    }
+}
+
+fn emit_remote_input_error(
+    err_tx: Option<&mpsc::Sender<WsMessage>>,
+    session_id: Uuid,
+    code: &str,
+    message: String,
+) {
+    let Some(tx) = err_tx else {
+        return;
+    };
+    let evt = WsServerEvent::PtyInputError {
+        session_id: session_id.to_string(),
+        code: code.to_string(),
+        message,
+    };
+    if let Ok(txt) = serde_json::to_string(&evt) {
+        let _ = tx.try_send(WsMessage::Text(txt.into()));
+    }
+}
+
+fn drain_queued_inputs(rx: &mut mpsc::Receiver<QueuedRemoteFrame>) {
+    while rx.try_recv().is_ok() {}
+}
+
+async fn wait_for_ready_client(
+    mgr: &NodeManager,
+    session_id: Uuid,
+) -> Result<Arc<RemoteNodeClient>, (&'static str, String)> {
+    let deadline = tokio::time::Instant::now() + REMOTE_RECONNECT_INPUT_TIMEOUT;
+    loop {
+        let notified = mgr.state_notify.notified();
+        if !mgr.has_session_route(session_id) {
+            return Err((
+                "remote_disconnected",
+                "Remote terminal session is no longer registered".to_string(),
+            ));
+        }
+        if let Some(client) = mgr.client_for_session(session_id)
+            && client.is_ready()
+        {
+            return Ok(client);
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return Err((
+                "remote_timeout",
+                "Timed out waiting for remote terminal link to recover".to_string(),
+            ));
+        }
+    }
+}
+
+async fn run_session_binary_sender(
+    mgr: NodeManager,
+    session_id: Uuid,
+    mut rx: mpsc::Receiver<QueuedRemoteFrame>,
+) {
+    while let Some(item) = rx.recv().await {
+        let is_input = item.frame.first() == Some(&FRAME_PTY_INPUT);
+
+        if let Some(client) = mgr.client_for_session(session_id)
+            && client.is_ready()
+        {
+            let gen_ok = !is_input
+                || (item.expected_generation.is_some()
+                    && client.live_session_generation(session_id) == item.expected_generation);
+            if !gen_ok {
+                drain_queued_inputs(&mut rx);
+                emit_remote_input_error(
+                    item.err_tx.as_ref(),
+                    session_id,
+                    "generation_changed",
+                    "Discarded pending terminal input: remote terminal process restarted or stopped"
+                        .to_string(),
+                );
+                continue;
+            }
+            if client.send_binary_frame(item.frame.clone()).await.is_ok() {
+                continue;
+            }
+            client.mark_disconnected();
+        }
+
+        if is_input && item.expected_generation.is_none() {
+            drain_queued_inputs(&mut rx);
+            emit_remote_input_error(
+                item.err_tx.as_ref(),
+                session_id,
+                "remote_disconnected",
+                "Discarded terminal input: remote process generation unavailable".to_string(),
+            );
+            continue;
+        }
+
+        match wait_for_ready_client(&mgr, session_id).await {
+            Ok(next_client) => {
+                if is_input {
+                    let live_gen = next_client.live_session_generation(session_id);
+                    if live_gen != item.expected_generation {
+                        drain_queued_inputs(&mut rx);
+                        emit_remote_input_error(
+                            item.err_tx.as_ref(),
+                            session_id,
+                            "generation_changed",
+                            "Discarded pending terminal input: remote terminal process restarted or stopped"
+                                .to_string(),
+                        );
+                        continue;
+                    }
+                }
+                if let Err(err) = next_client.send_binary_frame(item.frame).await
+                    && is_input
+                {
+                    drain_queued_inputs(&mut rx);
+                    emit_remote_input_error(
+                        item.err_tx.as_ref(),
+                        session_id,
+                        "remote_error",
+                        err,
+                    );
+                }
+            }
+            Err((code, msg)) => {
+                if is_input {
+                    drain_queued_inputs(&mut rx);
+                    emit_remote_input_error(item.err_tx.as_ref(), session_id, code, msg);
+                }
+            }
+        }
+    }
+
+    let mut map = mgr.remote_senders.lock().expect("remote senders lock");
+    if let Some(current) = map.get(&session_id)
+        && current.is_closed()
+    {
+        map.remove(&session_id);
     }
 }
 
@@ -1169,5 +1438,208 @@ mod tests {
 
         mgr.shutdown_all().await;
         server.abort();
+    }
+
+    async fn start_input_capture_node(
+        sid: Uuid,
+        generation: &str,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<StdMutex<Vec<u8>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://{}", listener.local_addr().unwrap());
+        let received = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        let gen_str = generation.to_string();
+        let summary: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": sid.to_string(),
+            "project_id": "proj-rebind-input",
+            "title": "SSH Input",
+            "workload": "shell",
+            "capabilities": SessionCapabilities::for_node(&NodeRef::Local),
+            "node": {"kind": "local"},
+            "root_path": "/tmp",
+            "command": "sh",
+            "args": [],
+            "cwd": "/tmp",
+            "created_at": "2026-01-01T00:00:00Z",
+            "facts": crate::turn::TurnTracker::new(gen_str).facts,
+            "repos": [],
+            "commands": [],
+            "forwards": [],
+            "archived": false
+        }))
+        .unwrap();
+
+        let recv_ws = Arc::clone(&received);
+        let app = Router::new()
+            .route(
+                "/node/sessions",
+                get(move || {
+                    let s = summary.clone();
+                    async move { Json(vec![s]) }
+                }),
+            )
+            .route(
+                "/node/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let recv_ws = Arc::clone(&recv_ws);
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let hello = serde_json::to_string(&WsServerEvent::Hello {
+                                version: "test".into(),
+                                protocol_version: PROTOCOL_VERSION,
+                            })
+                            .unwrap();
+                            let _ = socket
+                                .send(axum::extract::ws::Message::Text(hello.into()))
+                                .await;
+                            while let Some(Ok(msg)) = socket.next().await {
+                                if let axum::extract::ws::Message::Binary(bin) = msg
+                                    && bin.first() == Some(&FRAME_PTY_INPUT)
+                                    && bin.len() >= 17
+                                {
+                                    recv_ws.lock().unwrap().extend_from_slice(&bin[17..]);
+                                }
+                            }
+                        })
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (ep, server, received)
+    }
+
+    #[tokio::test]
+    async fn holds_and_delivers_all_input_bytes_across_ssh_rebind_for_same_generation() {
+        let sid = Uuid::new_v4();
+        let (ep1, srv1, recv1) = start_input_capture_node(sid, "gen-same").await;
+        let (ep2, srv2, recv2) = start_input_capture_node(sid, "gen-same").await;
+
+        let (tx, _) = broadcast::channel(16);
+        let mgr = NodeManager::new(tx);
+        let c1 = mgr.register_client(&ep1, None, Some("fake-gpu".into()));
+        mgr.register_session(sid, &ep1);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !c1.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        mgr.mark_endpoint_disconnected(&ep1);
+
+        let payload = b"printf '%s' EXACT_ALL_BYTES\n";
+        assert_eq!(payload.len(), 28);
+        for &byte in payload {
+            let mut buf = Vec::with_capacity(18);
+            buf.push(FRAME_PTY_INPUT);
+            buf.extend_from_slice(sid.as_bytes());
+            buf.push(byte);
+            assert!(
+                mgr.enqueue_remote_binary(sid, Bytes::from(buf), None)
+                    .unwrap()
+            );
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(recv1.lock().unwrap().is_empty());
+
+        let c2 = mgr.rebind_ssh_host_endpoint("fake-gpu", Some(&ep1), &ep2, None);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !c2.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while recv2.lock().unwrap().len() < payload.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(recv2.lock().unwrap().as_slice(), payload);
+        assert!(recv1.lock().unwrap().is_empty());
+
+        mgr.shutdown_all().await;
+        srv1.abort();
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_queued_input_when_generation_changes_across_rebind() {
+        let sid = Uuid::new_v4();
+        let (ep1, srv1, recv1) = start_input_capture_node(sid, "gen-old").await;
+        let (ep2, srv2, recv2) = start_input_capture_node(sid, "gen-new").await;
+
+        let (tx, _) = broadcast::channel(16);
+        let mgr = NodeManager::new(tx);
+        let c1 = mgr.register_client(&ep1, None, Some("fake-gpu".into()));
+        mgr.register_session(sid, &ep1);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !c1.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        mgr.mark_endpoint_disconnected(&ep1);
+
+        let (err_tx, mut err_rx) = mpsc::channel(16);
+        let payload = b"rm -rf /should_never_run\n";
+        for &byte in payload {
+            let mut buf = Vec::with_capacity(18);
+            buf.push(FRAME_PTY_INPUT);
+            buf.extend_from_slice(sid.as_bytes());
+            buf.push(byte);
+            assert!(
+                mgr.enqueue_remote_binary(sid, Bytes::from(buf), Some(err_tx.clone()))
+                    .unwrap()
+            );
+        }
+
+        let c2 = mgr.rebind_ssh_host_endpoint("fake-gpu", Some(&ep1), &ep2, None);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !c2.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let msg = tokio::time::timeout(Duration::from_secs(3), err_rx.recv())
+            .await
+            .expect("timed out waiting for PtyInputError")
+            .expect("channel closed");
+        let WsMessage::Text(txt) = msg else {
+            panic!("expected text frame");
+        };
+        let evt: WsServerEvent = serde_json::from_str(&txt).unwrap();
+        match evt {
+            WsServerEvent::PtyInputError {
+                session_id, code, ..
+            } => {
+                assert_eq!(session_id, sid.to_string());
+                assert_eq!(code, "generation_changed");
+            }
+            other => panic!("unexpected ws event: {other:?}"),
+        }
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(recv1.lock().unwrap().is_empty());
+        assert!(recv2.lock().unwrap().is_empty());
+
+        mgr.shutdown_all().await;
+        srv1.abort();
+        srv2.abort();
     }
 }

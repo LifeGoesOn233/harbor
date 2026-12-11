@@ -159,11 +159,11 @@
 - [x] **静态 HTML 画廊预览**：打开 `index.html` 默认隔离渲染，可切源码，相对样式与截图可加载；不执行任意项目脚本，不做 Dev Server 浏览器。用真实画廊在本地与 Remote Node 验收。
 - [x] **独立视频文件预览**：本地 Quick Open 和 Docker Remote Node 文件树均已用真实 MP4 验证播放、暂停和跳转。远端回归还检查播放前解码的首帧、Hub 转发的 Range 字节和不支持编码时的提示。
 
-#### 4. 最后一关：全项目架构评估、精简重构与 Phase 2 准入
-- [ ] **启动条件**：先完成并验收本轮约定的修复和功能（步骤 1–3），记录 Web、Electron、SSH、Remote Node 基线及 Linux 真机 IME 结果，再开展整体重构。
-- [ ] **评估整个项目，而非只拆前端状态**：检查工作台与桌面壳、终端/编辑器集成、Hub/Node、协议与持久化，以及构建测试和模块依赖。列出可删除的复杂性、影响可靠性的耦合、会阻碍 Phase 2 的结构问题。
-- [ ] **选方案并实施**：比较保留并优化、重划边界、替换技术栈或整体重写，不预设保留 React，也不为重写而重写。根据行为证据、迁移成本与长期维护成本记录决策；完成选定方案、数据/协议迁移与必要的回退验证，删除被替代的旧路径。
-- [ ] **退出条件**：用同一套本地/远端/桌面基线对照前后行为，复核真实日常使用，同步架构文档与交接说明；不得把本轮已认定必须解决的架构问题或半套迁移交给 Phase 2。
+#### 4. 最后一关：全项目架构评估、精简重构与 Phase 2 准入（[ADR 0005](docs/adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)）
+- [x] **启动条件**：先完成并验收本轮约定的修复和功能（步骤 1–3），记录 Web、Electron、SSH、Remote Node 基线及 Linux 真机 IME 结果，再开展整体重构。
+- [x] **评估整个项目，而非只拆前端状态**：已完成工作台与桌面壳、终端/编辑器集成、Hub/`NodeCore`、v4 协议与 Dedicated SQLite Worker、以及构建/测试/CI/静态 `musl` 发布链路全面评估（[phase2-architecture-refactor-plan.md](docs/phase2-architecture-refactor-plan.md)）。
+- [x] **选方案并实施**：已在 Waves 0–5 落地 `PROTOCOL_VERSION = 4`、`NodeCore` + SSH 自动引导 `harbor-node`、`SafePath` 边界、6 个 Zustand Store 与按需加载（首屏 JS `< 1.1 MB`）、组件与 CSS `@layer` 拆分，以及无状态污染的隔离 E2E 与全量 CI。
+- [ ] **退出条件**：已完成 Web（拆分 `*-workbench.spec.ts`）、`ime-right-edge`、`electron`、`node`、`remote` 全套自动化基线、UI 画廊与文档同步（[protocol.md](docs/protocol.md)、[HANDOFF.md](docs/HANDOFF.md)）；**待签收确认**：本次终端 hook 拆分后的 Linux 物理桌面真机 IME 复核，以及 GitHub Actions `ubuntu-latest` 上真实 `x86_64-unknown-linux-musl` 构建与 SSH 部署冒烟。
 - [x] **`agy` CLI（及全屏 TUI）resize 渲染错乱与切 Tab 闪烁**（归入 Wave 3 同步解决）：
   - **现象**：`agy` CLI 在拖拽分屏或侧边栏调整宽度时出现错行、边框撕裂与残影，切换工作区 Tab 回到 `agy` 时伴随整屏闪烁。
   - **根因**：
@@ -177,9 +177,9 @@
 
 依据 [ADR 0004](docs/adr/0004-daemon-frontend-responsibilities.md)。Project 可为空，文件与 Git 操作继续使用 Session 绑定的节点与工作目录。
 
-- [ ] **1. 字体完全归前端。** 由渲染设备提供字体候选与手填回退，前端保存偏好；移除前端对 `/api/fonts` 的依赖及 daemon 字体扫描。验收：同一客户端切换本地与远端 Hub，候选字体和已选字体保持一致。
-- [ ] **2. 按资源刷新。** 初连、重连完整同步；收到 `projects_changed` 只刷新 Project，Session 变更更新会话及相关计数。验收：一个窗口换图标，另一窗口同步显示，请求记录中没有无关的 SSH 主机、预设或 Session 列表查询；断线期间漏掉的变化在重连后可见。
-- [ ] **3. 由 daemon 表达 Session 能力。** 协议提供文件读写、搜索和 Git 等操作的可用性，daemon 执行时校验，前端据此显示操作入口。验收：SSH 不支持 Git 查询与受支持目录中有零个仓库呈现不同状态；可用的 SFTP 文件浏览仍正常。
+- [x] **1. 字体完全归前端。** 由渲染设备提供字体候选与手填回退，前端保存偏好；已移除前端对 `/api/fonts` 的依赖及 daemon 字体扫描，并按已安装字体/建议字体分开展示。
+- [x] **2. 按资源刷新。** 初连、重连在 `Hello` 握手确认后完整同步并串行 coalescing；收到 `projects_changed` / `sessions_changed` / `nodes_changed` 按资源精准刷新。
+- [x] **3. 由 daemon 表达 Session 能力。** `PROTOCOL_VERSION = 4` 在 `SessionSummary` 中强制返回 `capabilities`（`fs_list`/`fs_read`/`fs_write`/`fs_raw`/`fs_search`/`paste_image`/`git`/`forwards`）与解耦的 `forward_ssh_host`，前后端统一校验并展示。
 
 ### 非阻塞需求（不自动追加为 Phase 2 门槛）
 

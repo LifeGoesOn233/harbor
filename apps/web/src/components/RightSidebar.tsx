@@ -1,55 +1,42 @@
-import { FileContextActions } from "./FileContextActions";
-import { ViewportContextMenu } from "./ViewportContextMenu";
-import {
-  ArrowDown,
-  ArrowUp,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  FolderOpen,
-  GitBranch,
-  GitCommitHorizontal,
-  GitCompareArrows,
-  Minus,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Send,
-} from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { FolderOpen, Plus, RefreshCw } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { harborApi } from "../api/client";
 import { canOpenOwnedPath, openOwnedPath } from "../api/desktopPaths";
+import type { FsEntry, GitSyncAction, RepoGitStatus, SessionSummary } from "../generated";
+import { useHubStore } from "../stores/hubStore";
 import { isSessionStopped } from "../utils/sessionStatus";
-import type {
-  FsEntry,
-  GitBranchesResponse,
-  GitCommitEntry,
-  GitFileStatusKind,
-  GitSyncAction,
-  RepoGitStatus,
-  SessionSummary,
-} from "../generated";
-import { FileTypeIcon, FolderTypeIcon } from "./icons/FileTypeIcon";
+import { FileContextActions } from "./FileContextActions";
 import { TodoPanel } from "./TodoPanel";
+import { ViewportContextMenu } from "./ViewportContextMenu";
+import { FileTreePanel } from "./sidebar/FileTreePanel";
+import {
+  GitPanel,
+  type RepoBranchCache,
+  type RepoFeedback,
+  type RepoLogCache,
+} from "./sidebar/GitPanel";
 
 type RightTab = "files" | "git" | "todo";
 
-interface RepoLogCache {
-  commits: GitCommitEntry[];
-  loading: boolean;
-  loaded: boolean;
-  error: string | null;
+const MAX_EXPLORER_CACHE = 16;
+
+function repoStateKey(contextKey: string, repoRelPath: string): string {
+  return `${contextKey}::${repoRelPath}`;
 }
 
-interface RepoBranchCache {
-  data: GitBranchesResponse | null;
-  loading: boolean;
-  error: string | null;
-}
-
-interface RepoFeedback {
-  kind: "ok" | "err";
-  text: string;
+function projectRepoMap<T>(
+  map: Record<string, T>,
+  contextKey: string | null,
+): Record<string, T> {
+  if (!contextKey) return {};
+  const prefix = `${contextKey}::`;
+  const out: Record<string, T> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (k.startsWith(prefix)) {
+      out[k.slice(prefix.length)] = v;
+    }
+  }
+  return out;
 }
 
 interface ExplorerCacheEntry {
@@ -103,23 +90,6 @@ function formatGitErr(err: unknown): string {
   return msg;
 }
 
-function statusLetter(kind: GitFileStatusKind): { char: string; cls: string } {
-  switch (kind) {
-    case "added":
-      return { char: "A", cls: "git-badge-add" };
-    case "deleted":
-      return { char: "D", cls: "git-badge-del" };
-    case "renamed":
-      return { char: "R", cls: "git-badge-mod" };
-    case "untracked":
-      return { char: "?", cls: "git-badge-new" };
-    case "conflicted":
-      return { char: "U", cls: "git-badge-del" };
-    default:
-      return { char: "M", cls: "git-badge-mod" };
-  }
-}
-
 export const RightSidebar = memo(function RightSidebar({
   session,
   activeFilePath,
@@ -139,7 +109,13 @@ export const RightSidebar = memo(function RightSidebar({
   const [dirMap, setDirMap] = useState<Record<string, FsEntry[]>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [fsError, setFsError] = useState<string | null>(null);
-  const [fileMenu, setFileMenu] = useState<{ x: number; y: number; sessionId: string; relPath: string; isDirectory: boolean } | null>(null);
+  const [fileMenu, setFileMenu] = useState<{
+    x: number;
+    y: number;
+    sessionId: string;
+    relPath: string;
+    isDirectory: boolean;
+  } | null>(null);
   useEffect(() => setFileMenu(null), [session?.id, tab]);
   const [loadingRoot, setLoadingRoot] = useState(false);
 
@@ -156,33 +132,50 @@ export const RightSidebar = memo(function RightSidebar({
   const [repoFeedback, setRepoFeedback] = useState<Record<string, RepoFeedback>>({});
   const [confirmDiscardKey, setConfirmDiscardKey] = useState<string | null>(null);
 
-  const cacheRef = useRef<Record<string, ExplorerCacheEntry>>({});
+  const hubScope = useHubStore((s) => s.scope);
+  const cacheRef = useRef<Map<string, ExplorerCacheEntry>>(new Map());
   const sessionId = session?.id ?? null;
+  const contextKey = sessionId ? `${hubScope}::${sessionId}` : null;
   const supportsFsList = Boolean(session?.capabilities.fs_list);
   const supportsGit = Boolean(session?.capabilities.git);
   const isStopped = Boolean(session && isSessionStopped(session));
 
-  const activeContextRef = useRef<string | null>(sessionId);
-  activeContextRef.current = sessionId;
+  const activeContextRef = useRef<string | null>(contextKey);
+  activeContextRef.current = contextKey;
   const lastRequestedTabSeqRef = useRef(0);
+  const feedbackTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    const timers = feedbackTimersRef.current;
+    return () => {
+      for (const timerId of Object.values(timers)) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, []);
 
   const updateCache = useCallback((key: string, patch: Partial<ExplorerCacheEntry>) => {
-    const prev = cacheRef.current[key] ?? {
+    const map = cacheRef.current;
+    const prev = map.get(key) ?? {
       dirMap: {},
       expanded: {},
       gitRepos: [],
       hasLoadedGit: false,
     };
-    cacheRef.current[key] = { ...prev, ...patch };
+    if (map.has(key)) map.delete(key);
+    map.set(key, { ...prev, ...patch });
+    while (map.size > MAX_EXPLORER_CACHE) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
   }, []);
 
   const loadDir = useCallback(
     async (relPath: string, opts?: { silent?: boolean }) => {
-      if (!sessionId || !supportsFsList) return;
-      const requestKey = sessionId;
-      if (relPath === "" && !opts?.silent) {
-        setLoadingRoot(true);
-      }
+      if (!sessionId || !contextKey || !supportsFsList) return;
+      const requestKey = contextKey;
+      if (relPath === "" && !opts?.silent) setLoadingRoot(true);
       setFsError(null);
       try {
         const res = await harborApi.listSessionFiles(sessionId, relPath);
@@ -196,24 +189,20 @@ export const RightSidebar = memo(function RightSidebar({
         if (activeContextRef.current !== requestKey) return;
         setFsError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (relPath === "" && activeContextRef.current === requestKey) {
-          setLoadingRoot(false);
-        }
+        if (relPath === "" && activeContextRef.current === requestKey) setLoadingRoot(false);
       }
     },
-    [sessionId, supportsFsList, updateCache],
+    [sessionId, contextKey, supportsFsList, updateCache],
   );
 
   const loadGitStatus = useCallback(
     async (opts?: { silent?: boolean }) => {
-      if (!sessionId || !supportsGit) {
+      if (!sessionId || !contextKey || !supportsGit) {
         setGitRepos([]);
         return;
       }
-      const requestKey = sessionId;
-      if (!opts?.silent) {
-        setGitLoading(true);
-      }
+      const requestKey = contextKey;
+      if (!opts?.silent) setGitLoading(true);
       setGitError(null);
       try {
         const res = await harborApi.getSessionGitStatus(sessionId);
@@ -224,18 +213,16 @@ export const RightSidebar = memo(function RightSidebar({
         if (activeContextRef.current !== requestKey) return;
         setGitError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (activeContextRef.current === requestKey) {
-          setGitLoading(false);
-        }
+        if (activeContextRef.current === requestKey) setGitLoading(false);
       }
     },
-    [sessionId, supportsGit, updateCache],
+    [sessionId, contextKey, supportsGit, updateCache],
   );
 
   const loadRepoLog = useCallback(
     async (repoRelPath: string, opts?: { force?: boolean }) => {
-      if (!sessionId || !supportsGit) return;
-      const requestKey = sessionId;
+      if (!sessionId || !contextKey || !supportsGit) return;
+      const requestKey = contextKey;
       if (!opts?.force && repoLogs[repoRelPath]?.loading) return;
       setRepoLogs((prev) => ({
         ...prev,
@@ -251,12 +238,7 @@ export const RightSidebar = memo(function RightSidebar({
         if (activeContextRef.current !== requestKey) return;
         setRepoLogs((prev) => ({
           ...prev,
-          [repoRelPath]: {
-            commits: res.commits,
-            loading: false,
-            loaded: true,
-            error: null,
-          },
+          [repoRelPath]: { commits: res.commits, loading: false, loaded: true, error: null },
         }));
       } catch (err) {
         if (activeContextRef.current !== requestKey) return;
@@ -271,13 +253,13 @@ export const RightSidebar = memo(function RightSidebar({
         }));
       }
     },
-    [sessionId, supportsGit],
+    [sessionId, contextKey, supportsGit],
   );
 
   const loadRepoBranches = useCallback(
     async (repoRelPath: string) => {
-      if (!sessionId || !supportsGit) return;
-      const requestKey = sessionId;
+      if (!sessionId || !contextKey || !supportsGit) return;
+      const requestKey = contextKey;
       setRepoBranches((prev) => ({
         ...prev,
         [repoRelPath]: {
@@ -305,7 +287,7 @@ export const RightSidebar = memo(function RightSidebar({
         }));
       }
     },
-    [sessionId, supportsGit],
+    [sessionId, contextKey, supportsGit],
   );
 
   useEffect(() => {
@@ -315,10 +297,8 @@ export const RightSidebar = memo(function RightSidebar({
     setRepoLogs({});
     setRepoBranches({});
     setBranchPickerRepo(null);
-    setRepoBusy({});
-    setRepoFeedback({});
     setConfirmDiscardKey(null);
-    if (!sessionId) {
+    if (!contextKey) {
       setDirMap({});
       setExpanded({});
       setGitRepos([]);
@@ -327,8 +307,10 @@ export const RightSidebar = memo(function RightSidebar({
       return;
     }
 
-    const cached = cacheRef.current[sessionId];
+    const cached = cacheRef.current.get(contextKey);
     if (cached) {
+      cacheRef.current.delete(contextKey);
+      cacheRef.current.set(contextKey, cached);
       setDirMap(cached.dirMap);
       setExpanded(cached.expanded);
       setGitRepos(cached.gitRepos);
@@ -349,7 +331,7 @@ export const RightSidebar = memo(function RightSidebar({
         void loadGitStatus();
       }
     }
-  }, [sessionId, supportsGit, loadDir, loadGitStatus]);
+  }, [contextKey, supportsGit, loadDir, loadGitStatus]);
 
   useEffect(() => {
     if (!requestedTab || requestedTab.seq === lastRequestedTabSeqRef.current) return;
@@ -362,9 +344,7 @@ export const RightSidebar = memo(function RightSidebar({
 
   useEffect(() => {
     if (tab !== "git" || !supportsGit) return;
-    const onFocus = () => {
-      void loadGitStatus({ silent: true });
-    };
+    const onFocus = () => void loadGitStatus({ silent: true });
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [tab, supportsGit, loadGitStatus]);
@@ -375,22 +355,26 @@ export const RightSidebar = memo(function RightSidebar({
       const isOpen = repoExpanded[repo.rel_path] ?? (repo.changes.length > 0 || gitRepos.length === 1);
       if (isOpen) {
         const cache = repoLogs[repo.rel_path];
-        if (!cache?.loaded && !cache?.loading) {
-          void loadRepoLog(repo.rel_path);
-        }
+        if (!cache?.loaded && !cache?.loading) void loadRepoLog(repo.rel_path);
       }
     }
   }, [tab, supportsGit, sessionId, gitRepos, repoExpanded, repoLogs, loadRepoLog]);
 
   const setTransientRepoFeedback = useCallback(
-    (repoRelPath: string, feedback: RepoFeedback) => {
-      setRepoFeedback((prev) => ({ ...prev, [repoRelPath]: feedback }));
+    (fullKey: string, feedback: RepoFeedback) => {
+      const prevTimer = feedbackTimersRef.current[fullKey];
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+        delete feedbackTimersRef.current[fullKey];
+      }
+      setRepoFeedback((prev) => ({ ...prev, [fullKey]: feedback }));
       if (feedback.kind === "ok") {
-        window.setTimeout(() => {
+        feedbackTimersRef.current[fullKey] = window.setTimeout(() => {
+          delete feedbackTimersRef.current[fullKey];
           setRepoFeedback((prev) => {
-            if (prev[repoRelPath]?.text !== feedback.text) return prev;
+            if (prev[fullKey]?.text !== feedback.text) return prev;
             const next = { ...prev };
-            delete next[repoRelPath];
+            delete next[fullKey];
             return next;
           });
         }, 2800);
@@ -405,17 +389,13 @@ export const RightSidebar = memo(function RightSidebar({
   const toggleRepoCard = (repo: RepoGitStatus) => {
     const nextOpen = !isRepoExpanded(repo);
     setRepoExpanded((prev) => ({ ...prev, [repo.rel_path]: nextOpen }));
-    if (nextOpen && !repoLogs[repo.rel_path]?.loaded) {
-      void loadRepoLog(repo.rel_path);
-    }
+    if (nextOpen && !repoLogs[repo.rel_path]?.loaded) void loadRepoLog(repo.rel_path);
   };
 
   const toggleBranchPicker = (repoRelPath: string) => {
     const next = branchPickerRepo === repoRelPath ? null : repoRelPath;
     setBranchPickerRepo(next);
-    if (next) {
-      void loadRepoBranches(repoRelPath);
-    }
+    if (next) void loadRepoBranches(repoRelPath);
   };
 
   const refreshGitAndExpandedLogs = useCallback(
@@ -423,9 +403,7 @@ export const RightSidebar = memo(function RightSidebar({
       await loadGitStatus({ silent: gitRepos.length > 0 });
       if (opts?.forceRepo) {
         await loadRepoLog(opts.forceRepo, { force: true });
-        if (branchPickerRepo === opts.forceRepo) {
-          await loadRepoBranches(opts.forceRepo);
-        }
+        if (branchPickerRepo === opts.forceRepo) await loadRepoBranches(opts.forceRepo);
         return;
       }
       for (const repo of gitRepos) {
@@ -434,14 +412,7 @@ export const RightSidebar = memo(function RightSidebar({
         }
       }
     },
-    [
-      loadGitStatus,
-      loadRepoLog,
-      loadRepoBranches,
-      gitRepos,
-      repoExpanded,
-      branchPickerRepo,
-    ],
+    [loadGitStatus, loadRepoLog, loadRepoBranches, gitRepos, repoExpanded, branchPickerRepo],
   );
 
   const runRepoAction = async (
@@ -449,36 +420,46 @@ export const RightSidebar = memo(function RightSidebar({
     fn: () => Promise<{ summary: string }>,
     opts?: { refreshLog?: boolean; refreshBranches?: boolean; clearCommitMsg?: boolean },
   ): Promise<boolean> => {
-    if (!sessionId || repoBusy[repoRelPath]) return false;
+    const actionCtx = contextKey;
+    if (!sessionId || !actionCtx) return false;
+    const fullKey = repoStateKey(actionCtx, repoRelPath);
+    if (repoBusy[fullKey]) return false;
     setRepoExpanded((prev) => ({ ...prev, [repoRelPath]: true }));
-    setRepoBusy((prev) => ({ ...prev, [repoRelPath]: true }));
+    setRepoBusy((prev) => ({ ...prev, [fullKey]: true }));
     setConfirmDiscardKey(null);
+    const prevTimer = feedbackTimersRef.current[fullKey];
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+      delete feedbackTimersRef.current[fullKey];
+    }
     setRepoFeedback((prev) => {
       const next = { ...prev };
-      delete next[repoRelPath];
+      delete next[fullKey];
       return next;
     });
     try {
       const res = await fn();
       if (opts?.clearCommitMsg) {
-        setCommitInputs((prev) => ({ ...prev, [repoRelPath]: "" }));
+        setCommitInputs((prev) => ({ ...prev, [fullKey]: "" }));
       }
       if (res.summary) {
-        setTransientRepoFeedback(repoRelPath, { kind: "ok", text: res.summary });
+        setTransientRepoFeedback(fullKey, { kind: "ok", text: res.summary });
       }
-      await loadGitStatus({ silent: true });
-      if (opts?.refreshLog) {
-        await loadRepoLog(repoRelPath, { force: true });
-      }
-      if (opts?.refreshBranches) {
-        await loadRepoBranches(repoRelPath);
+      if (activeContextRef.current === actionCtx) {
+        await loadGitStatus({ silent: true });
+        if (activeContextRef.current === actionCtx && opts?.refreshLog) {
+          await loadRepoLog(repoRelPath, { force: true });
+        }
+        if (activeContextRef.current === actionCtx && opts?.refreshBranches) {
+          await loadRepoBranches(repoRelPath);
+        }
       }
       return true;
     } catch (err) {
-      setTransientRepoFeedback(repoRelPath, { kind: "err", text: formatGitErr(err) });
+      setTransientRepoFeedback(fullKey, { kind: "err", text: formatGitErr(err) });
       return false;
     } finally {
-      setRepoBusy((prev) => ({ ...prev, [repoRelPath]: false }));
+      setRepoBusy((prev) => ({ ...prev, [fullKey]: false }));
     }
   };
 
@@ -505,22 +486,16 @@ export const RightSidebar = memo(function RightSidebar({
     }
     setConfirmDiscardKey(null);
     void runRepoAction(repoRelPath, () =>
-      harborApi.discardSessionGit(sessionId, {
-        repo_rel_path: repoRelPath,
-        path: filePath,
-        untracked,
-      }),
+      harborApi.discardSessionGit(sessionId, { repo_rel_path: repoRelPath, path: filePath, untracked }),
     );
   };
 
   const handleCommit = (repo: RepoGitStatus, hasStaged: boolean) => {
-    if (!sessionId) return;
-    const msg = (commitInputs[repo.rel_path] ?? "").trim();
+    if (!sessionId || !contextKey) return;
+    const fullKey = repoStateKey(contextKey, repo.rel_path);
+    const msg = (commitInputs[fullKey] ?? "").trim();
     if (!msg) {
-      setTransientRepoFeedback(repo.rel_path, {
-        kind: "err",
-        text: "Enter a commit message first",
-      });
+      setTransientRepoFeedback(fullKey, { kind: "err", text: "Enter a commit message first" });
       return;
     }
     void runRepoAction(
@@ -536,24 +511,22 @@ export const RightSidebar = memo(function RightSidebar({
   };
 
   const handleCheckout = (repoRelPath: string, branch: string, create = false) => {
-    if (!sessionId) return;
+    if (!sessionId || !contextKey) return;
     const trimmed = branch.trim();
     if (!trimmed) return;
+    const actionCtx = contextKey;
+    const fullKey = repoStateKey(actionCtx, repoRelPath);
     void runRepoAction(
       repoRelPath,
       () =>
-        harborApi.checkoutSessionGit(sessionId, {
-          repo_rel_path: repoRelPath,
-          branch: trimmed,
-          create,
-        }),
+        harborApi.checkoutSessionGit(sessionId, { repo_rel_path: repoRelPath, branch: trimmed, create }),
       { refreshLog: true, refreshBranches: true },
     ).then((ok) => {
       if (!ok) return;
-      if (create) {
-        setNewBranchInputs((prev) => ({ ...prev, [repoRelPath]: "" }));
+      if (create) setNewBranchInputs((prev) => ({ ...prev, [fullKey]: "" }));
+      if (activeContextRef.current === actionCtx) {
+        setBranchPickerRepo(null);
       }
-      setBranchPickerRepo(null);
     });
   };
 
@@ -561,107 +534,45 @@ export const RightSidebar = memo(function RightSidebar({
     if (!sessionId) return;
     void runRepoAction(
       repoRelPath,
-      () =>
-        harborApi.syncSessionGit(sessionId, {
-          repo_rel_path: repoRelPath,
-          action,
-        }),
+      () => harborApi.syncSessionGit(sessionId, { repo_rel_path: repoRelPath, action }),
       { refreshLog: action !== "push" },
     );
   };
 
   const toggleDir = (relPath: string) => {
-    if (!sessionId) return;
+    if (!contextKey) return;
     const isOpen = Boolean(expanded[relPath]);
     const nextExpanded = { ...expanded, [relPath]: !isOpen };
     setExpanded(nextExpanded);
-    updateCache(sessionId, { expanded: nextExpanded });
-    if (!isOpen && !dirMap[relPath]) {
-      void loadDir(relPath);
-    }
+    updateCache(contextKey, { expanded: nextExpanded });
+    if (!isOpen && !dirMap[relPath]) void loadDir(relPath);
   };
+
+  const currentNewBranchInputs = useMemo(
+    () => projectRepoMap(newBranchInputs, contextKey),
+    [newBranchInputs, contextKey],
+  );
+  const currentCommitInputs = useMemo(
+    () => projectRepoMap(commitInputs, contextKey),
+    [commitInputs, contextKey],
+  );
+  const currentRepoBusy = useMemo(
+    () => projectRepoMap(repoBusy, contextKey),
+    [repoBusy, contextKey],
+  );
+  const currentRepoFeedback = useMemo(
+    () => projectRepoMap(repoFeedback, contextKey),
+    [repoFeedback, contextKey],
+  );
 
   const refreshFiles = () => {
     void loadDir("", { silent: Boolean(dirMap[""]) });
     for (const [path, isOpen] of Object.entries(expanded)) {
-      if (isOpen && path !== "") {
-        void loadDir(path, { silent: true });
-      }
+      if (isOpen && path !== "") void loadDir(path, { silent: true });
     }
   };
 
-  const renderTree = (parentRel: string, depth: number) => {
-    const entries = dirMap[parentRel] ?? [];
-    return entries.map((entry) => {
-      const isOpen = Boolean(expanded[entry.rel_path]);
-      const isActive = activeFilePath === entry.rel_path;
-      return (
-        <div key={entry.rel_path}>
-          <div className="tree-row-wrap">
-            <button
-              className={`tree-row ${isActive ? "active" : ""}`}
-              style={{ paddingLeft: 6 + depth * 14, flex: 1 }}
-              onContextMenu={e => {
-                if (!session) return;
-                e.preventDefault();
-                setFileMenu({ x: e.clientX, y: e.clientY, sessionId: session.id, relPath: entry.rel_path, isDirectory: entry.is_dir });
-              }}
-              draggable={!entry.is_dir && Boolean(sessionId)}
-              onDragStart={(e) => {
-                if (entry.is_dir || !sessionId) return;
-                e.dataTransfer.effectAllowed = "copyMove";
-                e.dataTransfer.setData("text/plain", `file:${sessionId}:${entry.rel_path}`);
-                onDragStartFile?.(sessionId, entry.rel_path);
-              }}
-              onDragEnd={() => onDragEndWorkbench?.()}
-              onClick={() => {
-                if (entry.is_dir) {
-                  toggleDir(entry.rel_path);
-                } else {
-                  onSelectFile(entry.rel_path);
-                }
-              }}
-              onDoubleClick={() => {
-                if (!entry.is_dir) {
-                  onSelectFile(entry.rel_path, { pin: true });
-                }
-              }}
-              title={entry.rel_path}
-            >
-              {entry.is_dir ? (
-                <>
-                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  <FolderTypeIcon name={entry.name} open={isOpen} size={13} />
-                </>
-              ) : (
-                <>
-                  <span style={{ width: 12, display: "inline-block" }} />
-                  <FileTypeIcon path={entry.rel_path} size={13} />
-                </>
-              )}
-              <span className="tree-name">{entry.name}</span>
-            </button>
-            {!isStopped && (
-              <button
-                className="tree-quick-send"
-                onClick={() => onQuickPasteRef(entry.rel_path)}
-                aria-label={`Paste @${entry.rel_path} to active TUI`}
-                title={`Paste @${entry.rel_path} to active TUI`}
-              >
-                <Send size={10} />
-              </button>
-            )}
-          </div>
-          {entry.is_dir && isOpen && renderTree(entry.rel_path, depth + 1)}
-        </div>
-      );
-    });
-  };
-
   const totalGitChanges = gitRepos.reduce((acc, r) => acc + r.changes.length, 0);
-  const visibleGitRepos = [...gitRepos].sort(
-    (a, b) => (b.changes.length > 0 ? 1 : 0) - (a.changes.length > 0 ? 1 : 0),
-  );
 
   return (
     <aside className="pane" aria-label="Context Explorer">
@@ -677,27 +588,19 @@ export const RightSidebar = memo(function RightSidebar({
         <>
           <div className="right-top-bar">
             <div className="seg-tabs" style={{ flex: 1, borderBottom: "none" }}>
-              <button
-                className={`seg-tab ${tab === "files" ? "active" : ""}`}
-                onClick={() => setTab("files")}
-              >
+              <button className={`seg-tab ${tab === "files" ? "active" : ""}`} onClick={() => setTab("files")}>
                 Files
               </button>
               <button
                 className={`seg-tab ${tab === "git" ? "active" : ""}`}
                 onClick={() => {
                   setTab("git");
-                  if (supportsGit) {
-                    void loadGitStatus({ silent: gitRepos.length > 0 });
-                  }
+                  if (supportsGit) void loadGitStatus({ silent: gitRepos.length > 0 });
                 }}
               >
                 {totalGitChanges > 0 ? `Git (${totalGitChanges})` : "Git"}
               </button>
-              <button
-                className={`seg-tab ${tab === "todo" ? "active" : ""}`}
-                onClick={() => setTab("todo")}
-              >
+              <button className={`seg-tab ${tab === "todo" ? "active" : ""}`} onClick={() => setTab("todo")}>
                 TODO
               </button>
             </div>
@@ -715,13 +618,9 @@ export const RightSidebar = memo(function RightSidebar({
               <button
                 className="icon-btn"
                 onClick={() => {
-                  if (tab === "git" && supportsGit) {
-                    void refreshGitAndExpandedLogs();
-                  } else if (tab === "todo") {
-                    setTodoRefreshSeq((n) => n + 1);
-                  } else {
-                    refreshFiles();
-                  }
+                  if (tab === "git" && supportsGit) void refreshGitAndExpandedLogs();
+                  else if (tab === "todo") setTodoRefreshSeq((n) => n + 1);
+                  else refreshFiles();
                 }}
                 aria-label="Refresh Explorer"
                 title="Refresh"
@@ -733,519 +632,65 @@ export const RightSidebar = memo(function RightSidebar({
 
           <div className="pane-body">
             {tab === "files" && (
-              <>
-                {!supportsFsList ? (
-                  <div
-                    data-testid="fs-unsupported-state"
-                    style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}
-                  >
-                    File browsing is not supported for this session.
-                  </div>
-                ) : fsError ? (
-                  <div className="error-banner">{fsError}</div>
-                ) : loadingRoot && !dirMap[""] ? (
-                  <div style={{ padding: 10, color: "var(--text-muted)" }}>
-                    {session.node.kind === "ssh"
-                      ? `Connecting SFTP (${session.node.ssh_host})…`
-                      : session.node.kind === "remote_daemon"
-                        ? "Connecting Harbor Node…"
-                        : "Scanning directory…"}
-                  </div>
-                ) : (
-                  renderTree("", 0)
-                )}
-              </>
+              <FileTreePanel
+                session={session}
+                supportsFsList={supportsFsList}
+                isStopped={isStopped}
+                fsError={fsError}
+                loadingRoot={loadingRoot}
+                dirMap={dirMap}
+                expanded={expanded}
+                activeFilePath={activeFilePath}
+                onToggleDir={toggleDir}
+                onSelectFile={onSelectFile}
+                onQuickPasteRef={onQuickPasteRef}
+                onOpenFileMenu={(x, y, relPath, isDirectory) =>
+                  setFileMenu({ x, y, sessionId: session.id, relPath, isDirectory })
+                }
+                onDragStartFile={onDragStartFile}
+                onDragEndWorkbench={onDragEndWorkbench}
+              />
             )}
 
-            {tab === "git" && (
-              <>
-                {!supportsGit ? (
-                  <div
-                    data-testid="git-unsupported-state"
-                    style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}
-                  >
-                    Git is not supported for this session.
-                  </div>
-                ) : gitError ? (
-                  <div className="error-banner">{gitError}</div>
-                ) : gitLoading && gitRepos.length === 0 ? (
-                  <div style={{ padding: 10, color: "var(--text-muted)" }}>
-                    Inspecting Git repositories…
-                  </div>
-                ) : gitRepos.length === 0 ? (
-                  <div
-                    data-testid="git-empty-state"
-                    style={{ padding: 10, color: "var(--text-muted)", fontSize: "var(--ui-text-12)" }}
-                  >
-                    No Git repositories detected in this directory.
-                  </div>
-                ) : (
-                  <div className="git-panel">
-                    {visibleGitRepos.map((repo) => {
-                        const expandedNow = isRepoExpanded(repo);
-                        const busy = Boolean(repoBusy[repo.rel_path]);
-                        const feedback = repoFeedback[repo.rel_path];
-                        const stagedFiles = repo.changes.filter((c) => c.staged);
-                        const unstagedFiles = repo.changes.filter((c) => c.unstaged);
-                        const branchPickerOpen = branchPickerRepo === repo.rel_path;
-                        const branchCache = repoBranches[repo.rel_path];
-                        const logCache = repoLogs[repo.rel_path];
-                        const commitMsg = commitInputs[repo.rel_path] ?? "";
-                        const newBranchName = newBranchInputs[repo.rel_path] ?? "";
-
-                        return (
-                          <div
-                            key={repo.rel_path}
-                            className={`repo-card ${expandedNow ? "repo-card-open" : ""}`}
-                            data-repo-path={repo.rel_path}
-                          >
-                            <div
-                              className="repo-header-row"
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => toggleRepoCard(repo)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault();
-                                  toggleRepoCard(repo);
-                                }
-                              }}
-                              aria-expanded={expandedNow}
-                              title={`Expand/collapse ${repo.name} (${repo.rel_path})`}
-                            >
-                              <div className="repo-title-wrap">
-                                {expandedNow ? (
-                                  <ChevronDown size={13} className="repo-chevron" />
-                                ) : (
-                                  <ChevronRight size={13} className="repo-chevron" />
-                                )}
-                                <GitBranch size={13} color="var(--text-secondary)" style={{ flexShrink: 0 }} />
-                                <span className="repo-name">{repo.name}</span>
-                              </div>
-
-                              <div
-                                className="repo-header-actions"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                {repo.changes.length > 0 && (
-                                  <span className="tag tag-warn" title={`${repo.changes.length} changed file(s)`}>
-                                    {repo.changes.length}
-                                  </span>
-                                )}
-                                <button
-                                  type="button"
-                                  className="icon-btn repo-act-btn"
-                                  disabled={busy}
-                                  onClick={() => handleSync(repo.rel_path, "fetch")}
-                                  title="git fetch --prune"
-                                  aria-label={`Fetch ${repo.name}`}
-                                >
-                                  <RefreshCw size={11} className={busy ? "spin-icon" : ""} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-btn repo-act-btn"
-                                  disabled={busy}
-                                  onClick={() => handleSync(repo.rel_path, "pull")}
-                                  title="git pull --ff-only"
-                                  aria-label={`Pull ${repo.name}`}
-                                >
-                                  <ArrowDown size={11} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="icon-btn repo-act-btn"
-                                  disabled={busy}
-                                  onClick={() => handleSync(repo.rel_path, "push")}
-                                  title="git push"
-                                  aria-label={`Push ${repo.name}`}
-                                >
-                                  <ArrowUp size={11} />
-                                </button>
-                              </div>
-                            </div>
-
-                            <div className="repo-meta-row">
-                              <button
-                                type="button"
-                                className={`repo-branch-pill ${branchPickerOpen ? "active" : ""}`}
-                                onClick={() => toggleBranchPicker(repo.rel_path)}
-                                title={`${repo.branch ?? "detached"} — Click to switch or create branch`}
-                              >
-                                <span className="repo-branch-text">{repo.branch ?? "detached"}</span>
-                                <ChevronDown size={11} style={{ flexShrink: 0 }} />
-                              </button>
-
-                              {(repo.ahead > 0 || repo.behind > 0) && (
-                                <span className="tag repo-ab-tag" title="Ahead / Behind upstream">
-                                  ↑{repo.ahead} ↓{repo.behind}
-                                </span>
-                              )}
-
-                              {repo.is_worktree && (
-                                <span
-                                  className="tag repo-wt-tag"
-                                  title={repo.common_git_dir ? `worktree → ${repo.common_git_dir}` : "Linked git worktree"}
-                                >
-                                  wt
-                                </span>
-                              )}
-                            </div>
-
-                            {branchPickerOpen && (
-                              <div className="git-branch-popover">
-                                <div className="git-branch-create">
-                                  <input
-                                    type="text"
-                                    className="git-inline-input"
-                                    value={newBranchName}
-                                    onChange={(e) =>
-                                      setNewBranchInputs((prev) => ({
-                                        ...prev,
-                                        [repo.rel_path]: e.target.value,
-                                      }))
-                                    }
-                                    onKeyDown={(e) => {
-                                      if (e.key === "Enter") {
-                                        e.preventDefault();
-                                        handleCheckout(repo.rel_path, newBranchName, true);
-                                      }
-                                    }}
-                                    placeholder="New branch name…"
-                                    disabled={busy}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="mini-action-btn accent"
-                                    disabled={busy || !newBranchName.trim()}
-                                    onClick={() => handleCheckout(repo.rel_path, newBranchName, true)}
-                                  >
-                                    Create
-                                  </button>
-                                </div>
-
-                                {branchCache?.loading ? (
-                                  <div className="git-muted-note">Loading branches…</div>
-                                ) : branchCache?.error ? (
-                                  <div className="git-inline-err">{branchCache.error}</div>
-                                ) : (branchCache?.data?.branches.length ?? 0) === 0 ? (
-                                  <div className="git-muted-note">No local branches</div>
-                                ) : (
-                                  <div className="git-branch-list">
-                                    {branchCache?.data?.branches.map((b) => (
-                                      <button
-                                        key={b.name}
-                                        type="button"
-                                        className={`tree-row git-branch-item ${b.current ? "active" : ""}`}
-                                        disabled={busy || b.current}
-                                        onClick={() => handleCheckout(repo.rel_path, b.name, false)}
-                                        title={b.subject ? `${b.name}: ${b.subject}` : b.name}
-                                      >
-                                        <span className="tree-name">{b.name}</span>
-                                        {b.current ? (
-                                          <Check size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
-                                        ) : (
-                                          b.commit_short && (
-                                            <span className="commit-hash">{b.commit_short}</span>
-                                          )
-                                        )}
-                                      </button>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {feedback && (
-                              <div
-                                className={
-                                  feedback.kind === "err" ? "git-inline-err" : "git-inline-ok"
-                                }
-                              >
-                                <span>{feedback.text}</span>
-                              </div>
-                            )}
-
-                            {expandedNow && (
-                              <div className="repo-body">
-                                {repo.changes.length > 0 ? (
-                                  <>
-                                    <div className="git-commit-box">
-                                      <input
-                                        type="text"
-                                        className="git-inline-input"
-                                        value={commitMsg}
-                                        onChange={(e) =>
-                                          setCommitInputs((prev) => ({
-                                            ...prev,
-                                            [repo.rel_path]: e.target.value,
-                                          }))
-                                        }
-                                        onKeyDown={(e) => {
-                                          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                                            e.preventDefault();
-                                            handleCommit(repo, stagedFiles.length > 0);
-                                          }
-                                        }}
-                                        placeholder="Commit message…"
-                                        aria-label={`Commit message for ${repo.name}`}
-                                        disabled={busy}
-                                      />
-                                      <button
-                                        type="button"
-                                        className="mini-action-btn accent"
-                                        disabled={busy || !commitMsg.trim()}
-                                        onClick={() => handleCommit(repo, stagedFiles.length > 0)}
-                                        title={
-                                          stagedFiles.length > 0
-                                            ? "Commit staged changes (Ctrl/Cmd+Enter)"
-                                            : "Stage all & commit changes (Ctrl/Cmd+Enter)"
-                                        }
-                                      >
-                                        {stagedFiles.length > 0 ? "Commit" : "Stage & Commit"}
-                                      </button>
-                                    </div>
-
-                                    {stagedFiles.length > 0 && (
-                                      <div className="git-subsection" data-git-section="staged">
-                                        <div className="git-subsection-head">
-                                          <span>Staged ({stagedFiles.length})</span>
-                                          <button
-                                            type="button"
-                                            className="mini-link-btn"
-                                            disabled={busy}
-                                            onClick={() => handleUnstage(repo.rel_path, [])}
-                                          >
-                                            Unstage all
-                                          </button>
-                                        </div>
-                                        {stagedFiles.map((chg) => {
-                                          const badge = statusLetter(chg.status);
-                                          return (
-                                            <div key={`staged-${chg.path}`} className="git-file-row">
-                                              <button
-                                                type="button"
-                                                className="tree-row git-file-main"
-                                                draggable={Boolean(sessionId)}
-                                                onDragStart={(e) => {
-                                                  if (!sessionId) return;
-                                                  e.dataTransfer.effectAllowed = "copyMove";
-                                                  e.dataTransfer.setData(
-                                                    "text/plain",
-                                                    `diff:${sessionId}:${repo.rel_path}:${chg.path}`,
-                                                  );
-                                                  onDragStartDiff?.(
-                                                    sessionId,
-                                                    repo.rel_path,
-                                                    chg.path,
-                                                    true,
-                                                  );
-                                                }}
-                                                onDragEnd={() => onDragEndWorkbench?.()}
-                                                onClick={() =>
-                                                  onSelectDiff(repo.rel_path, chg.path, true)
-                                                }
-                                                onDoubleClick={() =>
-                                                  onSelectDiff(repo.rel_path, chg.path, true, {
-                                                    pin: true,
-                                                  })
-                                                }
-                                                title={`Staged: ${chg.path}`}
-                                              >
-                                                <FileTypeIcon path={chg.path} size={12} />
-                                                <span className="tree-name">{chg.path}</span>
-                                                <span className={`git-badge ${badge.cls}`}>
-                                                  {badge.char}
-                                                </span>
-                                              </button>
-                                              <div className="git-file-actions">
-                                                <button
-                                                  type="button"
-                                                  className="icon-btn git-row-act"
-                                                  disabled={busy}
-                                                  onClick={() =>
-                                                    handleUnstage(repo.rel_path, [chg.path])
-                                                  }
-                                                  title={`Unstage ${chg.path}`}
-                                                  aria-label={`Unstage ${chg.path}`}
-                                                >
-                                                  <Minus size={11} />
-                                                </button>
-                                              </div>
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    )}
-
-                                    {unstagedFiles.length > 0 && (
-                                      <div className="git-subsection" data-git-section="changes">
-                                        <div className="git-subsection-head">
-                                          <span>Changes ({unstagedFiles.length})</span>
-                                          <div style={{ display: "inline-flex", gap: 6 }}>
-                                            <button
-                                              type="button"
-                                              className="mini-link-btn"
-                                              onClick={() =>
-                                                onSelectDiff(repo.rel_path, undefined, false)
-                                              }
-                                              title="View full unstaged diff"
-                                            >
-                                              Full Diff
-                                            </button>
-                                            <button
-                                              type="button"
-                                              className="mini-link-btn"
-                                              disabled={busy}
-                                              onClick={() => handleStage(repo.rel_path, [])}
-                                            >
-                                              Stage all
-                                            </button>
-                                          </div>
-                                        </div>
-                                        {unstagedFiles.map((chg) => {
-                                          const badge = statusLetter(chg.status);
-                                          const discardKey = `${repo.rel_path}::${chg.path}`;
-                                          const confirmingDiscard = confirmDiscardKey === discardKey;
-                                          return (
-                                            <div key={`unstaged-${chg.path}`} className="git-file-row">
-                                              <button
-                                                type="button"
-                                                className="tree-row git-file-main"
-                                                draggable={Boolean(sessionId)}
-                                                onDragStart={(e) => {
-                                                  if (!sessionId) return;
-                                                  e.dataTransfer.effectAllowed = "copyMove";
-                                                  e.dataTransfer.setData(
-                                                    "text/plain",
-                                                    `diff:${sessionId}:${repo.rel_path}:${chg.path}`,
-                                                  );
-                                                  onDragStartDiff?.(
-                                                    sessionId,
-                                                    repo.rel_path,
-                                                    chg.path,
-                                                    false,
-                                                  );
-                                                }}
-                                                onDragEnd={() => onDragEndWorkbench?.()}
-                                                onClick={() =>
-                                                  onSelectDiff(repo.rel_path, chg.path, false)
-                                                }
-                                                onDoubleClick={() =>
-                                                  onSelectDiff(repo.rel_path, chg.path, false, {
-                                                    pin: true,
-                                                  })
-                                                }
-                                                title={chg.path}
-                                              >
-                                                <FileTypeIcon path={chg.path} size={12} />
-                                                <span className="tree-name">{chg.path}</span>
-                                                <span className={`git-badge ${badge.cls}`}>
-                                                  {badge.char}
-                                                </span>
-                                              </button>
-                                              <div className="git-file-actions">
-                                                <button
-                                                  type="button"
-                                                  className="icon-btn git-row-act"
-                                                  disabled={busy}
-                                                  onClick={() =>
-                                                    handleStage(repo.rel_path, [chg.path])
-                                                  }
-                                                  title={`Stage ${chg.path}`}
-                                                  aria-label={`Stage ${chg.path}`}
-                                                >
-                                                  <Plus size={11} />
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  className={`icon-btn git-row-act ${confirmingDiscard ? "danger-confirm" : ""}`}
-                                                  disabled={busy}
-                                                  onClick={() =>
-                                                    handleDiscard(
-                                                      repo.rel_path,
-                                                      chg.path,
-                                                      chg.status === "untracked",
-                                                    )
-                                                  }
-                                                  title={
-                                                    confirmingDiscard
-                                                      ? "Click again to confirm discard!"
-                                                      : `Discard changes to ${chg.path}`
-                                                  }
-                                                  aria-label={`Discard ${chg.path}`}
-                                                >
-                                                  {confirmingDiscard ? (
-                                                    <Check size={11} />
-                                                  ) : (
-                                                    <RotateCcw size={11} />
-                                                  )}
-                                                </button>
-                                              </div>
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    )}
-                                  </>
-                                ) : (
-                                  <div className="git-clean-line">
-                                    <span>Working tree clean</span>
-                                    {stagedFiles.length === 0 && (
-                                      <button
-                                        type="button"
-                                        className="mini-link-btn"
-                                        onClick={() =>
-                                          onSelectDiff(repo.rel_path, undefined, false)
-                                        }
-                                        title="Open repo diff"
-                                      >
-                                        <GitCompareArrows size={11} />
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-
-                                <div className="git-subsection" data-git-section="commits">
-                                  <div className="git-subsection-head">
-                                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                                      <GitCommitHorizontal size={11} />
-                                      Recent Commits
-                                    </span>
-                                  </div>
-                                  {logCache?.loading && (logCache.commits.length ?? 0) === 0 ? (
-                                    <div className="git-muted-note">Loading commits…</div>
-                                  ) : logCache?.error ? (
-                                    <div className="git-inline-err">{logCache.error}</div>
-                                  ) : (logCache?.commits.length ?? 0) === 0 ? (
-                                    <div className="git-muted-note">No commits yet</div>
-                                  ) : (
-                                    logCache?.commits.map((c) => (
-                                      <button
-                                        key={c.hash}
-                                        type="button"
-                                        className="tree-row git-commit-row"
-                                        onClick={() => onSelectCommitDiff(repo.rel_path, c.hash)}
-                                        onDoubleClick={() =>
-                                          onSelectCommitDiff(repo.rel_path, c.hash, { pin: true })
-                                        }
-                                        title={`${c.short_hash} · ${c.author} (${c.relative_time})\n${c.subject}`}
-                                      >
-                                        <span className="commit-hash">{c.short_hash}</span>
-                                        <span className="tree-name commit-subject">{c.subject}</span>
-                                        <span className="commit-time">{c.relative_time}</span>
-                                      </button>
-                                    ))
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                  </div>
-                )}
-              </>
+            {tab === "git" && sessionId && (
+              <GitPanel
+                sessionId={sessionId}
+                supportsGit={supportsGit}
+                gitLoading={gitLoading}
+                gitError={gitError}
+                gitRepos={gitRepos}
+                repoLogs={repoLogs}
+                repoBranches={repoBranches}
+                branchPickerRepo={branchPickerRepo}
+                newBranchInputs={currentNewBranchInputs}
+                commitInputs={currentCommitInputs}
+                repoBusy={currentRepoBusy}
+                repoFeedback={currentRepoFeedback}
+                confirmDiscardKey={confirmDiscardKey}
+                isRepoExpanded={isRepoExpanded}
+                onToggleRepoCard={toggleRepoCard}
+                onToggleBranchPicker={toggleBranchPicker}
+                onSetNewBranchInput={(r, v) => {
+                  if (!contextKey) return;
+                  const fullKey = repoStateKey(contextKey, r);
+                  setNewBranchInputs((prev) => ({ ...prev, [fullKey]: v }));
+                }}
+                onSetCommitInput={(r, v) => {
+                  if (!contextKey) return;
+                  const fullKey = repoStateKey(contextKey, r);
+                  setCommitInputs((prev) => ({ ...prev, [fullKey]: v }));
+                }}
+                onStage={handleStage}
+                onUnstage={handleUnstage}
+                onDiscard={handleDiscard}
+                onCommit={handleCommit}
+                onCheckout={handleCheckout}
+                onSync={handleSync}
+                onSelectDiff={onSelectDiff}
+                onSelectCommitDiff={onSelectCommitDiff}
+                onDragStartDiff={onDragStartDiff}
+                onDragEndWorkbench={onDragEndWorkbench}
+              />
             )}
 
             {tab === "todo" && (
@@ -1261,7 +706,12 @@ export const RightSidebar = memo(function RightSidebar({
       )}
       {fileMenu && session && fileMenu.sessionId === session.id && (
         <ViewportContextMenu x={fileMenu.x} y={fileMenu.y} onClose={() => setFileMenu(null)}>
-          <FileContextActions session={session} relPath={fileMenu.relPath} isDirectory={fileMenu.isDirectory} onClose={() => setFileMenu(null)} />
+          <FileContextActions
+            session={session}
+            relPath={fileMenu.relPath}
+            isDirectory={fileMenu.isDirectory}
+            onClose={() => setFileMenu(null)}
+          />
         </ViewportContextMenu>
       )}
     </aside>

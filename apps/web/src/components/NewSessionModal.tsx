@@ -78,6 +78,14 @@ export function NewSessionModal({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const openSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -238,6 +246,7 @@ export function NewSessionModal({
         rows: 36,
       });
       if (
+        mountedRef.current &&
         submitEpoch === useHubStore.getState().workspaceEpoch &&
         submitSeq === openSeqRef.current
       ) {
@@ -245,6 +254,7 @@ export function NewSessionModal({
       }
     } catch (err) {
       if (
+        mountedRef.current &&
         submitEpoch === useHubStore.getState().workspaceEpoch &&
         submitSeq === openSeqRef.current
       ) {

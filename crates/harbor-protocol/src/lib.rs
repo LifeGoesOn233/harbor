@@ -939,4 +939,57 @@ mod protocol_v4_tests {
         let json = serde_json::to_value(WsServerEvent::ResyncRequired).unwrap();
         assert_eq!(json, serde_json::json!({ "type": "resync_required" }));
     }
+
+    #[test]
+    fn documented_v4_hook_and_session_state_changed_contracts_match() {
+        let hook_json = serde_json::json!({
+            "session_id": "11111111-1111-4111-8111-111111111111",
+            "generation": "22222222-2222-4222-8222-222222222222",
+            "state": "working",
+            "turn_id": "turn-1",
+            "title": "Fixing tunnel rebuild"
+        });
+        let parsed_hook: AgentHookRequest = serde_json::from_value(hook_json).unwrap();
+        assert_eq!(parsed_hook.generation, "22222222-2222-4222-8222-222222222222");
+        assert_eq!(parsed_hook.state, TurnState::Working);
+        assert_eq!(parsed_hook.turn_id.as_deref(), Some("turn-1"));
+
+        let missing_gen_hook = serde_json::json!({
+            "session_id": "11111111-1111-4111-8111-111111111111",
+            "state": "working"
+        });
+        assert!(serde_json::from_value::<AgentHookRequest>(missing_gen_hook).is_err());
+
+        let ws_evt_json = serde_json::json!({
+            "type": "session_state_changed",
+            "session_id": "11111111-1111-4111-8111-111111111111",
+            "facts": {
+                "generation": "22222222-2222-4222-8222-222222222222",
+                "seq": 3,
+                "process": "running",
+                "turn": "ended",
+                "source": "hook",
+                "turn_id": "turn-1",
+                "last_turn_outcome": {
+                    "id": "outcome-1",
+                    "result": "finished",
+                    "at_ms": 1760000000000i64
+                }
+            }
+        });
+        let parsed_evt: WsServerEvent = serde_json::from_value(ws_evt_json.clone()).unwrap();
+        match &parsed_evt {
+            WsServerEvent::SessionStateChanged { session_id, facts } => {
+                assert_eq!(session_id, "11111111-1111-4111-8111-111111111111");
+                assert_eq!(facts.turn, TurnState::Ended);
+                assert_eq!(facts.source, TurnSource::Hook);
+                assert_eq!(
+                    facts.last_turn_outcome.as_ref().map(|o| o.result),
+                    Some(TurnResult::Finished)
+                );
+            }
+            other => panic!("unexpected ws event: {other:?}"),
+        }
+        assert!(ws_evt_json.get("capabilities").is_none());
+    }
 }

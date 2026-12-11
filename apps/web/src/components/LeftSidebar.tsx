@@ -1,76 +1,26 @@
 import {
   Archive,
   ArchiveRestore,
-  ChevronDown,
-  ChevronRight,
   ImagePlus,
-  FolderGit2,
   Pencil,
   Pin,
   PinOff,
-  SquareTerminal,
   Plus,
   RotateCcw,
+  SquareTerminal,
   Trash2,
-  X,
 } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import type { NodeRef, Project, SessionSummary } from "../generated";
 import { useWorkbenchStore } from "../stores/workbenchStore";
+import { isSessionStopped } from "../utils/sessionStatus";
+import { ProjectIconDialog } from "./ProjectIcon";
 import { MenuAction, ViewportContextMenu } from "./ViewportContextMenu";
-import { ProjectIcon, ProjectIconDialog } from "./ProjectIcon";
-import { AgentPresetIcon } from "./icons/AgentPresetIcon";
-import { SessionStateGlyph, SessionStatePill, sessionStateDescription } from "./SessionStateBadge";
-
-import { displayState, isSessionStopped, needsAttention, sessionExitCode, useDisplayState, type DisplayState } from "../utils/sessionStatus";
+import { ArchivedView } from "./sidebar/ArchivedView";
+import { ProjectsTree } from "./sidebar/ProjectsTree";
+import { StatesView } from "./sidebar/StatesView";
 
 type SidebarViewMode = "projects" | "states" | "archived";
-
-interface StateGroupDef {
-  id: "needs_input" | "working" | "done" | "idle" | "ended" | "offline";
-  label: string;
-  states: DisplayState[];
-  dotClass: string;
-}
-
-const STATE_GROUPS: readonly StateGroupDef[] = [
-  {
-    id: "needs_input",
-    label: "Needs attention",
-    states: ["waiting_approval", "needs_input", "blocked"],
-    dotClass: "dot-warn",
-  },
-  {
-    id: "working",
-    label: "Working",
-    states: ["working"],
-    dotClass: "dot-working",
-  },
-  {
-    id: "done",
-    label: "Turn ended",
-    states: ["done", "failed", "interrupted"],
-    dotClass: "dot-done",
-  },
-  {
-    id: "idle",
-    label: "Idle / Running",
-    states: ["idle", "running"],
-    dotClass: "dot-idle",
-  },
-  {
-    id: "ended",
-    label: "Process ended",
-    states: ["stopped", "exited"],
-    dotClass: "dot-idle",
-  },
-  {
-    id: "offline",
-    label: "Disconnected",
-    states: ["offline"],
-    dotClass: "dot-idle",
-  },
-];
 
 interface LeftSidebarProps {
   projects: Project[];
@@ -99,24 +49,6 @@ interface LeftSidebarProps {
   onDragEndWorkbench?: () => void;
 }
 
-function shortPath(rootPath: string): string {
-  const clean = rootPath.replace(/\/+$/, "");
-  if (!clean) return "/";
-  const parts = clean.split("/");
-  return parts.length <= 2 ? clean : parts.slice(-2).join("/");
-}
-
-function sessionLocationMeta(s: SessionSummary): { badge: string | null; label: string } {
-  if (s.node.kind === "ssh") {
-    return { badge: "SSH", label: `${s.node.ssh_host}:${shortPath(s.root_path)}` };
-  }
-  if (s.node.kind === "remote_daemon") {
-    const ep = s.node.endpoint.replace(/^https?:\/\//, "");
-    return { badge: "NODE", label: `${ep}:${shortPath(s.root_path)}` };
-  }
-  return { badge: null, label: shortPath(s.root_path) };
-}
-
 export const LeftSidebar = memo(function LeftSidebar({
   projects,
   sessions,
@@ -143,25 +75,18 @@ export const LeftSidebar = memo(function LeftSidebar({
   const [viewMode, setViewMode] = useState<SidebarViewMode>("projects");
   const collapsedProjects = useWorkbenchStore((s) => s.collapsedProjects);
   const toggleCollapse = useWorkbenchStore((s) => s.toggleProjectCollapsed);
-  const [collapsedStateGroups, setCollapsedStateGroups] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<{
     kind: "project" | "session";
     id: string;
     value: string;
   } | null>(null);
-  const statusFor = useDisplayState();
   const [iconProjectId, setIconProjectId] = useState<string | null>(null);
-  const iconProject = projects.find(project => project.id === iconProjectId);
+  const iconProject = projects.find((project) => project.id === iconProjectId);
   const [ctxMenu, setCtxMenu] = useState<
     | { kind: "project"; project: Project; x: number; y: number }
     | { kind: "session"; session: SessionSummary; x: number; y: number }
     | null
   >(null);
-  const [dragProjectId, setDragProjectId] = useState<string | null>(null);
-  const [dropTarget, setDropTarget] = useState<{
-    id: string;
-    position: "before" | "after";
-  } | null>(null);
 
   const activeProjects = useMemo(() => projects.filter((p) => !p.archived), [projects]);
   const archivedProjects = useMemo(() => projects.filter((p) => p.archived), [projects]);
@@ -187,220 +112,6 @@ export const LeftSidebar = memo(function LeftSidebar({
     } else {
       onRenameSession(id, trimmed);
     }
-  };
-
-  // Clicking a Project with active sessions ONLY expands/collapses it; switching focus requires clicking a Session.
-  // Empty Projects (0 active sessions) still select the project so the quick-launch canvas opens.
-  const handleProjectCardClick = (projectId: string, hasSessions: boolean) => {
-    if (!hasSessions) {
-      onSelectProject(projectId);
-      return;
-    }
-    toggleCollapse(projectId);
-  };
-
-  const handleDropOnProject = (targetId: string, position: "before" | "after") => {
-    if (!dragProjectId || dragProjectId === targetId) {
-      setDragProjectId(null);
-      setDropTarget(null);
-      return;
-    }
-    const ids = projects.map((p) => p.id);
-    const fromIdx = ids.indexOf(dragProjectId);
-    const targetIdx = ids.indexOf(targetId);
-    if (fromIdx === -1 || targetIdx === -1) {
-      setDragProjectId(null);
-      setDropTarget(null);
-      return;
-    }
-
-    const draggedProj = projects[fromIdx];
-    const targetProj = projects[targetIdx];
-    const without = ids.filter((id) => id !== dragProjectId);
-    const adjustedTargetIdx = without.indexOf(targetId);
-    const insertIdx = position === "after" ? adjustedTargetIdx + 1 : adjustedTargetIdx;
-    without.splice(insertIdx, 0, dragProjectId);
-
-    const pinSync =
-      draggedProj.pinned !== targetProj.pinned
-        ? { id: dragProjectId, pinned: targetProj.pinned }
-        : undefined;
-
-    setDragProjectId(null);
-    setDropTarget(null);
-    onReorderProjects(without, pinSync);
-  };
-
-  const renderSessionRow = (s: SessionSummary, opts?: { showProject?: boolean }) => {
-    const locMeta = sessionLocationMeta(s);
-    const status = statusFor(s);
-    const baseState = displayState(s);
-    const exitCode = sessionExitCode(s);
-    const isStopped = isSessionStopped(s);
-    const projName = opts?.showProject ? projectMap.get(s.project_id)?.name : undefined;
-    return (
-      <div
-        key={s.id}
-        role="button"
-        tabIndex={0}
-        className={`sidebar-session-row ${s.id === activeSessionId ? "active" : ""}`}
-        data-session-id={s.id}
-        data-session-state={baseState}
-        data-session-status={status}
-        data-session-archived={s.archived ? "true" : "false"}
-        draggable={editing?.id !== s.id && !s.archived && s.project_id === activeProjectId}
-        onDragStart={(e) => {
-          if (editing?.id === s.id || s.archived || s.project_id !== activeProjectId) return;
-          e.dataTransfer.effectAllowed = "copyMove";
-          e.dataTransfer.setData("text/plain", `session:${s.id}`);
-          onDragStartSession?.(s.id);
-        }}
-        onDragEnd={() => onDragEndWorkbench?.()}
-        onClick={() => onSelectSession(s.project_id, s.id)}
-        onDoubleClick={(e) => {
-          if (editing?.id === s.id) return;
-          e.stopPropagation();
-          onPinSession?.(s.project_id, s.id);
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setCtxMenu({
-            kind: "session",
-            session: s,
-            x: e.clientX,
-            y: e.clientY,
-          });
-        }}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            onSelectSession(s.project_id, s.id);
-          }
-        }}
-        title={`${s.title} — ${s.root_path}\n${sessionStateDescription(s, status)}`}
-      >
-        <div className="sidebar-session-top">
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              minWidth: 0,
-              flex: "1 1 auto",
-            }}
-          >
-            <SessionStateGlyph state={status} exitCode={exitCode} />
-            {editing?.kind === "session" && editing.id === s.id ? (
-              <input
-                className="inline-rename-input"
-                value={editing.value}
-                autoFocus
-                aria-label={`Rename session ${s.title}`}
-                onClick={(e) => e.stopPropagation()}
-                onChange={(e) =>
-                  setEditing({
-                    kind: "session",
-                    id: s.id,
-                    value: e.target.value,
-                  })
-                }
-                onBlur={() => commitRename(s.title)}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    commitRename(s.title);
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    setEditing(null);
-                  }
-                }}
-              />
-            ) : (
-              <span className="tree-name">{s.title}</span>
-            )}
-            {locMeta.badge && <span className="kbd">{locMeta.badge}</span>}
-          </span>
-          <span className="session-state-pill-wrap">
-            <SessionStatePill state={status} exitCode={exitCode} />
-          </span>
-          <span className="row-action-tray">
-            <button
-              className="icon-btn row-action-btn"
-              style={{ padding: 2 }}
-              aria-label={`Rename session ${s.title}`}
-              title="Rename session"
-              onClick={(e) => {
-                e.stopPropagation();
-                setEditing({ kind: "session", id: s.id, value: s.title });
-              }}
-            >
-              <Pencil size={10} />
-            </button>
-            {isStopped && (
-              <button
-                className="icon-btn row-action-btn"
-                style={{ padding: 2 }}
-                aria-label={`Restart ${s.title}`}
-                title="Restart session"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRestartSession(s);
-                }}
-              >
-                <RotateCcw size={11} />
-              </button>
-            )}
-            <button
-              className="icon-btn row-action-btn"
-              style={{ padding: 2 }}
-              aria-label={s.archived ? `Unarchive ${s.title}` : `Archive ${s.title}`}
-              title={s.archived ? "Restore from archive" : "Archive session (keeps files browsable)"}
-              onClick={(e) => {
-                e.stopPropagation();
-                onArchiveSession(s.id, !s.archived);
-              }}
-            >
-              {s.archived ? <ArchiveRestore size={11} /> : <Archive size={11} />}
-            </button>
-            {!s.archived && (
-              <button
-                className="icon-btn row-action-btn"
-                style={{ padding: 2 }}
-                aria-label={`New session in ${s.root_path}`}
-                title="New session in same directory"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenNewSessionModal(s.project_id, s.node, s.root_path);
-                }}
-              >
-                <Plus size={11} />
-              </button>
-            )}
-            <button
-              className="icon-btn row-action-btn danger"
-              style={{ padding: 2 }}
-              aria-label={`Delete session ${s.title}`}
-              title="Delete session"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteSession(s.id);
-              }}
-            >
-              <X size={11} />
-            </button>
-          </span>
-        </div>
-        <div className="sidebar-session-meta" style={{ display: "flex", alignItems: "center", gap: 5 }}>
-          <AgentPresetIcon presetId={s.preset_id} size={11} />
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {projName ? `${projName} · ${locMeta.label}` : locMeta.label}
-          </span>
-        </div>
-      </div>
-    );
   };
 
   return (
@@ -445,428 +156,97 @@ export const LeftSidebar = memo(function LeftSidebar({
 
       <div className="pane-body">
         {viewMode === "states" ? (
-          activeSessions.length === 0 ? (
-            <div className="empty-state" style={{ height: "auto", padding: "28px 12px" }}>
-              <div>No active sessions</div>
-            </div>
-          ) : (
-            <div className="state-view-list">
-              {STATE_GROUPS.map((group) => {
-                const items = activeSessions.filter((s) => group.states.includes(statusFor(s)));
-                if (items.length === 0) return null;
-                const isGroupCollapsed = Boolean(collapsedStateGroups[group.id]);
-                return (
-                  <div key={group.id} className="state-group" data-state-group={group.id}>
-                    <button
-                      type="button"
-                      className="state-group-header"
-                      onClick={() =>
-                        setCollapsedStateGroups((prev) => ({
-                          ...prev,
-                          [group.id]: !isGroupCollapsed,
-                        }))
-                      }
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        {isGroupCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                        <span className={`dot ${group.dotClass}`} />
-                        <span>{group.label}</span>
-                      </span>
-                      <span className="tag">{items.length}</span>
-                    </button>
-                    {!isGroupCollapsed && (
-                      <div className="state-group-items">
-                        {items.map((s) => renderSessionRow(s, { showProject: true }))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )
+          <StatesView
+            activeSessions={activeSessions}
+            projectMap={projectMap}
+            activeProjectId={activeProjectId}
+            activeSessionId={activeSessionId}
+            editing={editing}
+            onSetEditing={setEditing}
+            onCommitRename={commitRename}
+            onSelectSession={onSelectSession}
+            onPinSession={onPinSession}
+            onRestartSession={onRestartSession}
+            onArchiveSession={onArchiveSession}
+            onOpenNewSessionModal={onOpenNewSessionModal}
+            onDeleteSession={onDeleteSession}
+            onOpenSessionContextMenu={(session, x, y) => setCtxMenu({ kind: "session", session, x, y })}
+            onDragStartSession={onDragStartSession}
+            onDragEndWorkbench={onDragEndWorkbench}
+          />
         ) : viewMode === "archived" ? (
-          archivedTotalCount === 0 ? (
-            <div className="empty-state" style={{ height: "auto", padding: "28px 12px" }}>
-              <Archive size={20} />
-              <div>No archived items</div>
-              <div style={{ fontSize: "var(--ui-text-11-5)", color: "var(--text-muted)" }}>
-                Archive projects or sessions from hover actions or right-click menu.
-              </div>
-            </div>
-          ) : (
-            <div className="state-view-list">
-              {archivedProjects.length > 0 && (
-                <div className="state-group" data-archived-group="projects">
-                  <div className="state-group-header" style={{ cursor: "default" }}>
-                    <span>Archived Projects</span>
-                    <span className="tag">{archivedProjects.length}</span>
-                  </div>
-                  <div className="state-group-items">
-                    {archivedProjects.map((project) => {
-                      const pSessions = sessions.filter((s) => s.project_id === project.id);
-                      const primaryLoc = project.locations[0]?.root_path ?? project.name;
-                      return (
-                        <div
-                          key={project.id}
-                          className="project-card"
-                          data-project-id={project.id}
-                          data-project-archived="true"
-                          title={primaryLoc}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setCtxMenu({
-                              kind: "project",
-                              project,
-                              x: e.clientX,
-                              y: e.clientY,
-                            });
-                          }}
-                        >
-                          <div className="project-row">
-                            <div className="project-title">
-                              <ProjectIcon project={project} />
-                              <span className="tree-name">{project.name}</span>
-                              {pSessions.length > 0 && (
-                                <span className="tag">{pSessions.length}</span>
-                              )}
-                            </div>
-                            <div className="row-actions">
-                              <button
-                                type="button"
-                                className="icon-btn row-action-btn"
-                                style={{ padding: 3 }}
-                                aria-label={`Unarchive project ${project.name}`}
-                                title="Restore project"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onArchiveProject(project.id, false);
-                                }}
-                              >
-                                <ArchiveRestore size={12} />
-                              </button>
-                              <button
-                                type="button"
-                                className="icon-btn row-action-btn danger"
-                                style={{ padding: 3 }}
-                                aria-label={`Delete project ${project.name}`}
-                                title="Delete project"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onDeleteProject(project.id);
-                                }}
-                              >
-                                <Trash2 size={12} />
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {archivedSessions.length > 0 && (
-                <div className="state-group" data-archived-group="sessions">
-                  <div className="state-group-header" style={{ cursor: "default" }}>
-                    <span>Archived Sessions</span>
-                    <span className="tag">{archivedSessions.length}</span>
-                  </div>
-                  <div className="state-group-items">
-                    {archivedSessions.map((s) => renderSessionRow(s, { showProject: true }))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )
-        ) : activeProjects.length === 0 ? (
-          <div className="empty-state" style={{ height: "auto", padding: "28px 12px" }}>
-            <FolderGit2 size={24} />
-            <div>{projects.length === 0 ? "No projects" : "All projects archived"}</div>
-            <button className="btn-ghost" onClick={onOpenAddProjectModal}>
-              <Plus size={14} />
-              Create Project
-            </button>
-          </div>
+          <ArchivedView
+            archivedProjects={archivedProjects}
+            archivedSessions={archivedSessions}
+            allSessions={sessions}
+            projectMap={projectMap}
+            activeProjectId={activeProjectId}
+            activeSessionId={activeSessionId}
+            editing={editing}
+            onSetEditing={setEditing}
+            onCommitRename={commitRename}
+            onArchiveProject={onArchiveProject}
+            onDeleteProject={onDeleteProject}
+            onSelectSession={onSelectSession}
+            onPinSession={onPinSession}
+            onRestartSession={onRestartSession}
+            onArchiveSession={onArchiveSession}
+            onOpenNewSessionModal={onOpenNewSessionModal}
+            onDeleteSession={onDeleteSession}
+            onOpenProjectContextMenu={(project, x, y) => setCtxMenu({ kind: "project", project, x, y })}
+            onOpenSessionContextMenu={(session, x, y) => setCtxMenu({ kind: "session", session, x, y })}
+            onDragStartSession={onDragStartSession}
+            onDragEndWorkbench={onDragEndWorkbench}
+          />
         ) : (
-          activeProjects.map((project) => {
-            const isSelected = project.id === activeProjectId;
-            const isCollapsed = Boolean(collapsedProjects[project.id]);
-            const projectSessions = activeSessions.filter((s) => s.project_id === project.id);
-            const hasSessions = projectSessions.length > 0;
-            const waitingCount = projectSessions.filter(
-              (s) => needsAttention(statusFor(s)),
-            ).length;
-            const workingCount = projectSessions.filter((s) => statusFor(s) === "working").length;
-            const doneCount = projectSessions.filter((s) => statusFor(s) === "done").length;
-            const errCount = projectSessions.filter(
-              (s) => s.facts.process === "exited" && (s.facts.exit_code ?? 0) !== 0,
-            ).length;
-            const primaryLoc = project.locations[0]?.root_path ?? project.name;
-            const isDragging = dragProjectId === project.id;
-            const dropPos = dropTarget?.id === project.id ? dropTarget.position : null;
-
-            return (
-              <div key={project.id} className="project-group">
-                <div
-                  role="button"
-                  tabIndex={0}
-                  draggable={!editing}
-                  className={`project-card ${isSelected ? "selected" : ""} ${isDragging ? "dragging" : ""} ${
-                    dropPos === "before"
-                      ? "drag-over-before"
-                      : dropPos === "after"
-                        ? "drag-over-after"
-                        : ""
-                  }`}
-                  style={{ marginBottom: 2 }}
-                  data-project-id={project.id}
-                  title={primaryLoc}
-                  onClick={() => handleProjectCardClick(project.id, hasSessions)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setCtxMenu({
-                      kind: "project",
-                      project,
-                      x: e.clientX,
-                      y: e.clientY,
-                    });
-                  }}
-                  onDragStart={(e) => {
-                    if (editing) {
-                      e.preventDefault();
-                      return;
-                    }
-                    setDragProjectId(project.id);
-                    e.dataTransfer.effectAllowed = "move";
-                    e.dataTransfer.setData("text/plain", project.id);
-                  }}
-                  onDragOver={(e) => {
-                    if (!dragProjectId || dragProjectId === project.id) return;
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = "move";
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const position =
-                      e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-                    setDropTarget((curr) =>
-                      curr?.id === project.id && curr.position === position
-                        ? curr
-                        : { id: project.id, position },
-                    );
-                  }}
-                  onDragLeave={(e) => {
-                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                      setDropTarget((curr) => (curr?.id === project.id ? null : curr));
-                    }
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const position =
-                      e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-                    handleDropOnProject(project.id, position);
-                  }}
-                  onDragEnd={() => {
-                    setDragProjectId(null);
-                    setDropTarget(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      handleProjectCardClick(project.id, hasSessions);
-                    }
-                  }}
-                >
-                  <div className="project-row">
-                    <div className="project-title">
-                      {hasSessions ? (
-                        <button
-                          className="icon-btn"
-                          style={{ padding: 1, flexShrink: 0 }}
-                          aria-label={
-                            isCollapsed ? `Expand ${project.name}` : `Collapse ${project.name}`
-                          }
-                          title={isCollapsed ? "Expand project" : "Collapse project"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleCollapse(project.id);
-                          }}
-                        >
-                          {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                        </button>
-                      ) : (
-                        <span style={{ width: 14, flexShrink: 0 }} aria-hidden="true" />
-                      )}
-                      <ProjectIcon project={project} />
-                      {project.pinned && (
-                        <Pin size={10} color="var(--accent)" style={{ flexShrink: 0 }} />
-                      )}
-                      {editing?.kind === "project" && editing.id === project.id ? (
-                        <input
-                          className="inline-rename-input"
-                          value={editing.value}
-                          autoFocus
-                          aria-label={`Rename project ${project.name}`}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) =>
-                            setEditing({ kind: "project", id: project.id, value: e.target.value })
-                          }
-                          onBlur={() => commitRename(project.name)}
-                          onKeyDown={(e) => {
-                            e.stopPropagation();
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              commitRename(project.name);
-                            } else if (e.key === "Escape") {
-                              e.preventDefault();
-                              setEditing(null);
-                            }
-                          }}
-                        />
-                      ) : (
-                        <span
-                          className="tree-name"
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            setEditing({ kind: "project", id: project.id, value: project.name });
-                          }}
-                        >
-                          {project.name}
-                        </span>
-                      )}
-                    </div>
-                    <div className="row-actions">
-                      {(waitingCount > 0 ||
-                        workingCount > 0 ||
-                        doneCount > 0 ||
-                        errCount > 0) && (
-                        <span className="project-state-summary">
-                          {waitingCount > 0 && (
-                            <span
-                              className="state-chip state-chip-warn"
-                              title={`${waitingCount} needing attention`}
-                            >
-                              <span className="dot dot-warn" />
-                              {waitingCount}
-                            </span>
-                          )}
-                          {workingCount > 0 && (
-                            <span
-                              className="state-chip state-chip-working"
-                              title={`${workingCount} running`}
-                            >
-                              <span className="dot dot-working" />
-                              {workingCount}
-                            </span>
-                          )}
-                          {doneCount > 0 && (
-                            <span
-                              className="state-chip state-chip-done"
-                              title={`${doneCount} completed`}
-                            >
-                              <span className="dot dot-done" />
-                              {doneCount}
-                            </span>
-                          )}
-                          {errCount > 0 && (
-                            <span
-                              className="state-chip state-chip-err"
-                              title={`${errCount} failed`}
-                            >
-                              <span className="dot dot-err" />
-                              {errCount}
-                            </span>
-                          )}
-                        </span>
-                      )}
-                      <div className="row-action-tray">
-                        <button
-                          className="icon-btn row-action-btn"
-                          style={{ padding: 2 }}
-                          aria-label={
-                            project.pinned ? `Unpin ${project.name}` : `Pin ${project.name}`
-                          }
-                          title={project.pinned ? "Unpin project" : "Pin project"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onTogglePinProject(project);
-                          }}
-                        >
-                          <Pin
-                            size={11}
-                            color={project.pinned ? "var(--accent)" : undefined}
-                          />
-                        </button>
-                        <button
-                          className="icon-btn row-action-btn"
-                          style={{ padding: 2 }}
-                          aria-label={`Rename project ${project.name}`}
-                          title="Rename project"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setEditing({ kind: "project", id: project.id, value: project.name });
-                          }}
-                        >
-                          <Pencil size={11} />
-                        </button>
-                        <button
-                          className="icon-btn row-action-btn"
-                          style={{ padding: 2 }}
-                          aria-label={`New Session in ${project.name}`}
-                          title={isSelected ? "New Session" : `New Session in ${project.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenNewSessionModal(project.id);
-                          }}
-                        >
-                          <Plus size={12} />
-                        </button>
-                        <button
-                          className="icon-btn row-action-btn"
-                          style={{ padding: 2 }}
-                          aria-label={`Archive project ${project.name}`}
-                          title="Archive project (stops live sessions)"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onArchiveProject(project.id, true);
-                          }}
-                        >
-                          <Archive size={11} />
-                        </button>
-                        <button
-                          className="icon-btn row-action-btn danger"
-                          style={{ padding: 2 }}
-                          aria-label={`Delete project ${project.name}`}
-                          title="Delete project"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteProject(project.id);
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {!isCollapsed && projectSessions.length > 0 && (
-                  <div className="sidebar-sessions">
-                    {projectSessions.map((s) => renderSessionRow(s))}
-                  </div>
-                )}
-              </div>
-            );
-          })
+          <ProjectsTree
+            allProjects={projects}
+            activeProjects={activeProjects}
+            activeSessions={activeSessions}
+            projectMap={projectMap}
+            activeProjectId={activeProjectId}
+            activeSessionId={activeSessionId}
+            collapsedProjects={collapsedProjects}
+            editing={editing}
+            onSetEditing={setEditing}
+            onCommitRename={commitRename}
+            onToggleCollapse={toggleCollapse}
+            onSelectProject={onSelectProject}
+            onTogglePinProject={onTogglePinProject}
+            onArchiveProject={onArchiveProject}
+            onReorderProjects={onReorderProjects}
+            onDeleteProject={onDeleteProject}
+            onOpenAddProjectModal={onOpenAddProjectModal}
+            onOpenNewSessionModal={onOpenNewSessionModal}
+            onSelectSession={onSelectSession}
+            onPinSession={onPinSession}
+            onRestartSession={onRestartSession}
+            onArchiveSession={onArchiveSession}
+            onDeleteSession={onDeleteSession}
+            onOpenProjectContextMenu={(project, x, y) => setCtxMenu({ kind: "project", project, x, y })}
+            onOpenSessionContextMenu={(session, x, y) => setCtxMenu({ kind: "session", session, x, y })}
+            onDragStartSession={onDragStartSession}
+            onDragEndWorkbench={onDragEndWorkbench}
+          />
         )}
       </div>
 
-      {iconProject && <ProjectIconDialog key={iconProject.id} project={iconProject} onSaved={onIconSaved} onClose={() => setIconProjectId(null)} />}
+      {iconProject && (
+        <ProjectIconDialog
+          key={iconProject.id}
+          project={iconProject}
+          onSaved={onIconSaved}
+          onClose={() => setIconProjectId(null)}
+        />
+      )}
+
       {ctxMenu && (
-        <ViewportContextMenu x={ctxMenu.x} y={ctxMenu.y} label={ctxMenu.kind === "project" ? "Project actions" : "Session actions"} onClose={() => setCtxMenu(null)}>
+        <ViewportContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          label={ctxMenu.kind === "project" ? "Project actions" : "Session actions"}
+          onClose={() => setCtxMenu(null)}
+        >
           {ctxMenu.kind === "project" ? (
             <>
               {!ctxMenu.project.archived && (
@@ -901,7 +281,13 @@ export const LeftSidebar = memo(function LeftSidebar({
                   >
                     Rename Project
                   </MenuAction>
-                  <MenuAction icon={ImagePlus} onClick={() => { setIconProjectId(ctxMenu.project.id); setCtxMenu(null); }}>
+                  <MenuAction
+                    icon={ImagePlus}
+                    onClick={() => {
+                      setIconProjectId(ctxMenu.project.id);
+                      setCtxMenu(null);
+                    }}
+                  >
                     Change Icon…
                   </MenuAction>
                 </>

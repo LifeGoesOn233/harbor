@@ -20,6 +20,7 @@ import type {
   Project,
   RuntimeStatusResponse,
   SaveSshHostRequest,
+  SessionFacts,
   SessionLocation,
   SessionSummary,
   SshHostEntry,
@@ -119,6 +120,36 @@ let hadDisconnect = false;
 let fullSyncInFlight: Promise<void> | null = null;
 let fullSyncPending = false;
 let wsProtocolError: string | null = null;
+const MAX_EARLY_SESSION_FACTS = 128;
+const earlySessionFacts = new Map<string, SessionFacts>();
+
+function bufferEarlySessionFacts(sessionId: string, incoming: SessionFacts): void {
+  const prev = earlySessionFacts.get(sessionId);
+  const merged = prev ? mergeMonotonicFacts(prev, incoming) : incoming;
+  if (earlySessionFacts.has(sessionId)) {
+    earlySessionFacts.delete(sessionId);
+  }
+  earlySessionFacts.set(sessionId, merged);
+  while (earlySessionFacts.size > MAX_EARLY_SESSION_FACTS) {
+    const oldest = earlySessionFacts.keys().next().value;
+    if (oldest === undefined) break;
+    earlySessionFacts.delete(oldest);
+  }
+}
+
+function consumeMergedFacts(
+  sessionId: string,
+  incoming: SessionFacts,
+  existing?: SessionFacts,
+): SessionFacts {
+  let merged = existing ? mergeMonotonicFacts(existing, incoming) : incoming;
+  const early = earlySessionFacts.get(sessionId);
+  if (early) {
+    merged = mergeMonotonicFacts(merged, early);
+    earlySessionFacts.delete(sessionId);
+  }
+  return merged;
+}
 
 interface WorkspaceContext {
   epoch: number;
@@ -162,6 +193,7 @@ function resetWorkspaceLifecycle(): number {
   fullSyncInFlight = null;
   fullSyncPending = false;
   wsProtocolError = null;
+  earlySessionFacts.clear();
   return workspaceEpoch;
 }
 
@@ -312,13 +344,21 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         } else {
           harborWs.discardStaleOfflineInput(evt.session_id, evt.facts.generation);
         }
-        set((s) => ({
-          sessions: s.sessions.map((sess) =>
-            sess.id === evt.session_id
-              ? { ...sess, facts: mergeMonotonicFacts(sess.facts, evt.facts) }
-              : sess,
-          ),
-        }));
+        set((s) => {
+          const found = s.sessions.some((sess) => sess.id === evt.session_id);
+          if (!found) {
+            bufferEarlySessionFacts(evt.session_id, evt.facts);
+            return s;
+          }
+          earlySessionFacts.delete(evt.session_id);
+          return {
+            sessions: s.sessions.map((sess) =>
+              sess.id === evt.session_id
+                ? { ...sess, facts: mergeMonotonicFacts(sess.facts, evt.facts) }
+                : sess,
+            ),
+          };
+        });
       } else if (evt.type === "session_title_changed") {
         set((s) => ({
           sessions: s.sessions.map((sess) =>
@@ -382,7 +422,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         if (request < fullSnapshotApplied) return;
         fullSnapshotApplied = request;
       }
-      const nextSessions = mergeSessionSnapshot({
+      const mergedSnapshot = mergeSessionSnapshot({
         current: get().sessions,
         snapshot,
         scope: projectScope,
@@ -390,6 +430,10 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         initialGenerations: initial,
         scopedWatermarks: scopedSnapshotApplied,
       });
+      const nextSessions = mergedSnapshot.map((sess) => ({
+        ...sess,
+        facts: consumeMergedFacts(sess.id, sess.facts),
+      }));
       const consumed = tryConsumeNotification(get().pendingNotification, get().projects, nextSessions);
       set({
         sessions: nextSessions,
@@ -690,30 +734,39 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
   spawnAndActivateSession: async (payload, splitTarget) => {
     const ctx = captureWorkspace(get().scope, get().activeProfile);
     set({ spawnError: null });
+    const spawnReqSeq = ++snapshotReqSeq;
     const created = await harborApi.createSession(payload, ctx.signal);
     if (!isCurrentWorkspace(ctx, get().activeProfile)) return created;
-    scopedSnapshotApplied[created.project_id] = ++snapshotReqSeq;
-    const nextSessions = [...get().sessions.filter((s) => s.id !== created.id), created];
+    scopedSnapshotApplied[created.project_id] = Math.max(
+      scopedSnapshotApplied[created.project_id] ?? 0,
+      spawnReqSeq,
+    );
+    const existing = get().sessions.find((s) => s.id === created.id);
+    const mergedCreated: SessionSummary = {
+      ...created,
+      facts: consumeMergedFacts(created.id, created.facts, existing?.facts),
+    };
+    const nextSessions = [...get().sessions.filter((s) => s.id !== created.id), mergedCreated];
     set({ sessions: nextSessions });
 
     const wb = useWorkbenchStore.getState();
-    wb.setActiveProjectId(created.project_id);
+    wb.setActiveProjectId(mergedCreated.project_id);
     wb.updateLayout(
-      created.project_id,
+      mergedCreated.project_id,
       (prev) => {
         if (splitTarget) {
           return splitPaneWithTab(prev, splitTarget.paneId, splitTarget.direction, {
-            id: terminalTabId(created.id),
+            id: terminalTabId(mergedCreated.id),
             kind: "terminal",
-            sessionId: created.id,
+            sessionId: mergedCreated.id,
           }).layout;
         }
-        return focusOrOpenTerminalTab(prev, created.id, { preview: false });
+        return focusOrOpenTerminalTab(prev, mergedCreated.id, { preview: false });
       },
       nextSessions,
     );
     void get().refreshRuntimeStatus();
-    return created;
+    return mergedCreated;
   },
 
   launchPresetAtLocation: async (project, preset, loc, cwdRel) => {
@@ -848,7 +901,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
       const nextSessions = get().sessions.map((s) =>
         s.id === restarted.id
-          ? { ...restarted, facts: mergeMonotonicFacts(s.facts, restarted.facts) }
+          ? { ...restarted, facts: consumeMergedFacts(restarted.id, restarted.facts, s.facts) }
           : s,
       );
       set({ sessions: nextSessions });

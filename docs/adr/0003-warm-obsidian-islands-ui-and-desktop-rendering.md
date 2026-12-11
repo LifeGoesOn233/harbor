@@ -1,6 +1,6 @@
 # ADR 0003: Warm Obsidian Islands UI System & Cross-Platform Desktop Rendering
 
-- **Status**: Accepted (extends [ADR 0001](0001-daemon-ui-decoupling.md) & [ADR 0002](0002-electron-desktop-shell.md))
+- **Status**: Accepted (extends [ADR 0001](0001-daemon-ui-decoupling.md) & [ADR 0002](0002-electron-desktop-shell.md); amended by [ADR 0004](0004-daemon-frontend-responsibilities.md) & [ADR 0005](0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md): `GET /api/fonts` was retired in favor of frontend local font discovery, `@xterm/addon-webgl` loads lazily, and alt-screen reattach uses `vte` tracking + `PtySync` snapshot boundaries instead of `rows - 1` bounces)
 - **Date**: 2026-12-02
 
 ## Context

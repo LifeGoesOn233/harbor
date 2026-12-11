@@ -1,9 +1,8 @@
 import { ClipboardCopy, Code2, MessageSquarePlus, Send } from "lucide-react";
-import { useEffect } from "react";
 import type { SessionSummary } from "../../generated";
-import { useOverlayStore } from "../../stores/overlayStore";
 import { sessionExitCode, useDisplayState } from "../../utils/sessionStatus";
 import { SessionStateGlyph } from "../SessionStateBadge";
+import { ViewportContextMenu } from "../ViewportContextMenu";
 
 export interface SendToSessionContextMenuState {
   x: number;
@@ -22,6 +21,10 @@ interface SendToSessionMenuProps {
   onClose: () => void;
 }
 
+/**
+ * Preview/Markdown context menu unified onto `ViewportContextMenu` for Portal rendering,
+ * zoom-aware viewport clamping, and overlay focus-guard registration.
+ */
 export function SendToSessionMenu({
   menu,
   liveSessions,
@@ -31,25 +34,6 @@ export function SendToSessionMenu({
   onClose,
 }: SendToSessionMenuProps) {
   const statusFor = useDisplayState();
-  useEffect(() => {
-    if (!menu) return;
-    const unregisterOverlay = useOverlayStore.getState().registerContextMenu();
-    const handleMouseDown = () => onClose();
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("mousedown", handleMouseDown);
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      unregisterOverlay();
-      window.removeEventListener("mousedown", handleMouseDown);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [menu, onClose]);
-
   if (!menu) return null;
 
   const selectedText = menu.selectedText ?? "";
@@ -61,19 +45,13 @@ export function SendToSessionMenu({
     liveSessions[0] ??
     null;
 
-  const menuWidth = 250;
-  const approxHeight = 140 + liveSessions.length * 28;
-  const left = Math.min(menu.x, Math.max(8, window.innerWidth - menuWidth - 8));
-  const top = Math.min(menu.y, Math.max(8, window.innerHeight - approxHeight - 8));
-
   return (
-    <div
-      className="term-context-menu send-session-menu"
-      style={{ left, top }}
-      role="menu"
-      aria-label="Send to Session Menu"
-      onMouseDown={(e) => e.stopPropagation()}
-      onClick={(e) => e.stopPropagation()}
+    <ViewportContextMenu
+      x={menu.x}
+      y={menu.y}
+      onClose={onClose}
+      label="Send to Session Menu"
+      className="send-session-menu"
     >
       <div className="ctx-menu-header" title={menu.refString}>
         {menu.refString}
@@ -224,6 +202,6 @@ export function SendToSessionMenu({
           </span>
         </button>
       )}
-    </div>
+    </ViewportContextMenu>
   );
 }

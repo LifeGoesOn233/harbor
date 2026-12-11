@@ -20,8 +20,8 @@ export function MenuAction({ icon: Icon, children, shortcut, danger, disabled, o
   );
 }
 
-export function ViewportContextMenu({ x, y, onClose, label, children }: {
-  x: number; y: number; onClose: () => void; label?: string; children: ReactNode;
+export function ViewportContextMenu({ x, y, onClose, label, className = "wb-tab-context-menu", children }: {
+  x: number; y: number; onClose: () => void; label?: string; className?: string; children: ReactNode;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -60,7 +60,7 @@ export function ViewportContextMenu({ x, y, onClose, label, children }: {
       document.removeEventListener("keydown", escape);
     };
   }, [onClose]);
-  return createPortal(<div ref={menuRef} className="term-context-menu wb-tab-context-menu"
+  return createPortal(<div ref={menuRef} className={`term-context-menu ${className}`.trim()}
     role={label ? "menu" : undefined} aria-label={label}
     onMouseDown={e => e.stopPropagation()} onClick={e => e.stopPropagation()}>{children}</div>, document.body);
 }

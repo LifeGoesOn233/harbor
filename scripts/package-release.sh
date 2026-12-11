@@ -15,7 +15,7 @@ mkdir -p "$root"/{apps/desktop/electron,apps/web}
 cp target/release/{harbor,harbor-daemon} "$root/"
 cp -R apps/web/dist "$root/apps/web/"
 cp -R apps/desktop/icons "$root/apps/desktop/"
-cp apps/desktop/electron/{main.mjs,preload.cjs,daemonBootstrap.mjs} "$root/apps/desktop/electron/"
+cp apps/desktop/electron/{main.mjs,preload.cjs,daemonBootstrap.mjs,permissions.mjs} "$root/apps/desktop/electron/"
 cp apps/desktop/package.json "$root/apps/desktop/"
 cp LICENSE README.md CHANGELOG.md "$root/"
 tar -C "$tmp" -czf "$out/$name.tar.gz" "$name"

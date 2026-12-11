@@ -1,10 +1,15 @@
-import { memo, useCallback, useEffect, type ComponentType } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useState, type ComponentType } from "react";
 import type { SessionSummary } from "../generated";
 import { selectSessionDraftItems, useDraftStore } from "../stores/draftStore";
 import { usePreviewStore } from "../stores/previewStore";
 import { EMPTY_PREVIEW_VIEW, previewEntryId } from "../utils/previewState";
 import type { WorkbenchTab } from "../utils/workbenchLayout";
-import { PreviewStage, type PreviewStageProps } from "./PreviewStage";
+import { ChunkErrorBoundary } from "./ChunkErrorBoundary";
+import type { PreviewStageProps } from "./preview/types";
+
+const LazyPreviewStage = lazy(() =>
+  import("./PreviewStage").then((m) => ({ default: m.PreviewStage })),
+);
 
 export interface PreviewPaneHostProps {
   tab: Extract<WorkbenchTab, { kind: "preview" }>;
@@ -46,7 +51,7 @@ export const PreviewPaneHost = memo(function PreviewPaneHost({
   onSendToTui,
   onSendToSession,
   onOpenFileLink,
-  PreviewComponent = PreviewStage,
+  PreviewComponent = LazyPreviewStage,
 }: PreviewPaneHostProps) {
   const entryId = previewEntryId(tab.sessionId, tab.previewKey);
   const entry = usePreviewStore((s) => s.entries[entryId]);
@@ -136,41 +141,52 @@ export const PreviewPaneHost = memo(function PreviewPaneHost({
     [session, onOpenFileLink],
   );
 
+  const [retrySeq, setRetrySeq] = useState(0);
+
   const initialScrollTop = entry
     ? usePreviewStore.getState().getScrollTop(tab.sessionId, tab.previewKey)
     : 0;
 
   return (
-    <PreviewComponent
-      embeddedHeader
-      headerActionsHost={headerActionsHost}
-      onPinTab={handlePinTab}
-      target={entry?.target ?? null}
-      loading={entry ? entry.loading : true}
-      error={entry?.error ?? null}
-      hasActiveSession={effectivePasteSessionId !== null}
-      session={session}
-      viewKey={entryId}
-      viewMeta={entry?.view ?? EMPTY_PREVIEW_VIEW}
-      initialScrollTop={initialScrollTop}
-      scrollToLineReq={
-        scrollTarget ? { line: scrollTarget.line, seq: scrollTarget.seq } : null
-      }
-      annotations={annotations}
-      draftContent={entry?.draftContent ?? null}
-      editing={entry?.editing ?? false}
-      onDraftChange={handleDraftChange}
-      onAddAnnotation={handleAddAnnotation}
-      onRemoveAnnotation={handleRemoveAnnotation}
-      onUpdateViewMeta={handleUpdateViewMeta}
-      onScrollChange={handleScrollChange}
-      onToggleDiffStaged={handleToggleDiffStaged}
-      onFileSaved={handleFileSaved}
-      onSendToTui={onSendToTui}
-      targetSessions={liveProjectSessions}
-      defaultTargetSessionId={effectivePasteSessionId}
-      onSendToSession={onSendToSession}
-      onOpenFileLink={handleOpenFileLink}
-    />
+    <ChunkErrorBoundary
+      variant="pane"
+      title="preview"
+      resetKey={`${entryId}::${retrySeq}`}
+      onRetry={() => setRetrySeq((n) => n + 1)}
+    >
+      <Suspense fallback={<div className="empty-state">Loading preview…</div>}>
+        <PreviewComponent
+          embeddedHeader
+          headerActionsHost={headerActionsHost}
+          onPinTab={handlePinTab}
+          target={entry?.target ?? null}
+          loading={entry ? entry.loading : true}
+          error={entry?.error ?? null}
+          hasActiveSession={effectivePasteSessionId !== null}
+          session={session}
+          viewKey={entryId}
+          viewMeta={entry?.view ?? EMPTY_PREVIEW_VIEW}
+          initialScrollTop={initialScrollTop}
+          scrollToLineReq={
+            scrollTarget ? { line: scrollTarget.line, seq: scrollTarget.seq } : null
+          }
+          annotations={annotations}
+          draftContent={entry?.draftContent ?? null}
+          editing={entry?.editing ?? false}
+          onDraftChange={handleDraftChange}
+          onAddAnnotation={handleAddAnnotation}
+          onRemoveAnnotation={handleRemoveAnnotation}
+          onUpdateViewMeta={handleUpdateViewMeta}
+          onScrollChange={handleScrollChange}
+          onToggleDiffStaged={handleToggleDiffStaged}
+          onFileSaved={handleFileSaved}
+          onSendToTui={onSendToTui}
+          targetSessions={liveProjectSessions}
+          defaultTargetSessionId={effectivePasteSessionId}
+          onSendToSession={onSendToSession}
+          onOpenFileLink={handleOpenFileLink}
+        />
+      </Suspense>
+    </ChunkErrorBoundary>
   );
 });

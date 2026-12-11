@@ -49,6 +49,14 @@ export function CreateProjectModal({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const openSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -97,6 +105,7 @@ export function CreateProjectModal({
       setMode("local");
       await onCreated(created);
       if (
+        mountedRef.current &&
         submitEpoch === useHubStore.getState().workspaceEpoch &&
         submitSeq === openSeqRef.current
       ) {
@@ -104,6 +113,7 @@ export function CreateProjectModal({
       }
     } catch (err) {
       if (
+        mountedRef.current &&
         submitEpoch === useHubStore.getState().workspaceEpoch &&
         submitSeq === openSeqRef.current
       ) {

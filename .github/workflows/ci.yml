@@ -14,11 +14,18 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Node.js and pnpm
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: pnpm/action-setup@v4
+          cache: pnpm
+
+      - name: Check workspace version consistency
+        run: node scripts/check-versions.mjs
 
       - name: Run Rust unit tests
         run: cargo test
@@ -42,10 +49,34 @@ jobs:
           pnpm test:desktop
           pnpm check:e2e
           pnpm --filter @harbor/web build
-          node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs apps/desktop/electron/daemonBootstrap.mjs
+          node scripts/check-web-bundle.mjs
+          node --check apps/desktop/electron/main.mjs apps/desktop/electron/dev.mjs apps/desktop/electron/preload.cjs apps/desktop/electron/daemonBootstrap.mjs apps/desktop/electron/permissions.mjs
 
-      - name: Build daemon & CLI binaries and run Web E2E suite
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install Playwright browsers and OS dependencies
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Build daemon & CLI binaries and run full E2E baseline
         run: |
           cargo build -p harbor-daemon -p harbor-cli
-          pnpm exec playwright install --with-deps chromium
           pnpm test:e2e
+          pnpm test:e2e:ime
+          xvfb-run --auto-servernum pnpm test:e2e:electron
+          pnpm test:e2e:node
+          pnpm test:e2e:remote
+
+      - name: Upload Playwright report and traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-artifacts
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7

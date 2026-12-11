@@ -11,6 +11,8 @@ import {
   launchSessionAndWait,
   repoRoot,
   startIsolatedDaemon,
+  typeInActiveTerminal,
+  waitForTerminalText,
   type RunningDaemon,
   type TempFixtures,
 } from "./helpers/harborEnv";
@@ -175,4 +177,45 @@ test("renders Mermaid sequence diagrams under production dist CSP and preserves 
   await expect(preview.locator("pre code")).toHaveText([invalid]);
   expect(pageErrors).toEqual([]);
   expect(cspErrors).toEqual([]);
+});
+
+test("isolates lazy modal and preview chunk 404 failures without blanking live terminal", async ({
+  page,
+}) => {
+  await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
+  fs.writeFileSync(path.join(fixtures.alphaPath, "README.md"), "# Chunk Failure Test\n");
+  await gotoHarbor(page, distServer.url);
+
+  await page.locator(".project-card", { hasText: "proj-alpha" }).click();
+  const sid = await launchSessionAndWait(page, () =>
+    page.locator(".agent-stage-body").getByRole("button", { name: "Shell", exact: true }).click(),
+  );
+  await typeInActiveTerminal(page, "echo BEFORE_CHUNK_404", sid);
+  await waitForTerminalText(page, sid, "BEFORE_CHUNK_404");
+
+  await page.route("**/assets/SettingsModal-*.js", (route) =>
+    route.fulfill({ status: 404, body: "not found" }),
+  );
+  await page.locator('button[aria-label="Appearance, Font and Shortcuts Settings"]').click();
+  const modalErr = page.getByTestId("overlay-chunk-error");
+  await expect(modalErr).toBeVisible();
+  const rootChildrenAfterModalFail = await page.evaluate(
+    () => document.getElementById("root")?.childElementCount ?? 0,
+  );
+  expect(rootChildrenAfterModalFail).toBeGreaterThan(0);
+
+  await modalErr.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(modalErr).toBeHidden();
+  await typeInActiveTerminal(page, "echo AFTER_MODAL_CHUNK_FAIL", sid);
+  await waitForTerminalText(page, sid, "AFTER_MODAL_CHUNK_FAIL");
+
+  await page.route("**/assets/PreviewStage-*.js", (route) =>
+    route.fulfill({ status: 404, body: "not found" }),
+  );
+  await page.locator(".tree-row", { hasText: "README.md" }).first().click();
+  await expect(page.getByTestId("preview-chunk-error")).toBeVisible();
+  await expect(page.locator(`.terminal-pane-wrap[data-session-id="${sid}"]`)).toBeVisible();
+
+  await typeInActiveTerminal(page, "echo STILL_ALIVE_AFTER_CHUNK_FAIL", sid);
+  await waitForTerminalText(page, sid, "STILL_ALIVE_AFTER_CHUNK_FAIL");
 });

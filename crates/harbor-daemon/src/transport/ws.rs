@@ -222,26 +222,34 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
                         if !handled_locally
                             && matches!(frame_type, FRAME_PTY_INPUT | FRAME_PTY_RESIZE)
                             && let Some(hub_state) = hub.as_ref()
-                            && let Err(err) =
-                                hub_state.nodes.forward_binary_if_remote(uuid, data).await
                         {
-                            tracing::warn!(
-                                session_id = %uuid,
-                                %err,
-                                "Remote PTY binary frame delivery failed"
-                            );
-                            if frame_type == FRAME_PTY_INPUT {
-                                emit_pty_input_error(&out_tx, uuid, "remote_error", err);
-                            }
-                            // If session runs on SSH host whose tunnel dropped, nudge recovery.
-                            if let Ok(Some(stored)) =
-                                hub_state.get_stored_session(&uuid.to_string()).await
+                            let ready_now = hub_state
+                                .nodes
+                                .client_for_session(uuid)
+                                .is_some_and(|c| c.is_ready());
+                            if !ready_now
+                                && let Ok(Some(stored)) =
+                                    hub_state.get_stored_session(&uuid.to_string()).await
                                 && let NodeRef::Ssh { ssh_host } = stored.node
                             {
                                 let ssh_mgr = hub_state.ssh_bootstrap.clone();
                                 tokio::spawn(async move {
                                     let _ = ssh_mgr.ensure_node(&ssh_host).await;
                                 });
+                            }
+                            if let Err(err) = hub_state.nodes.enqueue_remote_binary(
+                                uuid,
+                                data,
+                                Some(out_tx.clone()),
+                            ) {
+                                tracing::warn!(
+                                    session_id = %uuid,
+                                    %err,
+                                    "Remote PTY binary frame delivery failed"
+                                );
+                                if frame_type == FRAME_PTY_INPUT {
+                                    emit_pty_input_error(&out_tx, uuid, "remote_error", err);
+                                }
                             }
                         }
                     }

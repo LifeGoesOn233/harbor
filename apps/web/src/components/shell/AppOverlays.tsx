@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect } from "react";
 import type { Project, SessionSummary } from "../../generated";
 import {
   jumpToNextAttentionSession,
@@ -10,11 +10,23 @@ import { useOverlayStore } from "../../stores/overlayStore";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
 import { getActiveContextSnapshot } from "../../stores/workbenchSelectors";
 import { focusOrOpenTerminalTab } from "../../utils/workbenchLayout";
-import { CommandPalette } from "../CommandPalette";
-import { CreateProjectModal } from "../CreateProjectModal";
-import { NewSessionModal } from "../NewSessionModal";
-import { QuickOpenModal } from "../QuickOpenModal";
-import { SettingsModal } from "../SettingsModal";
+import { ChunkErrorBoundary } from "../ChunkErrorBoundary";
+
+const CommandPalette = lazy(() =>
+  import("../CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const CreateProjectModal = lazy(() =>
+  import("../CreateProjectModal").then((m) => ({ default: m.CreateProjectModal })),
+);
+const NewSessionModal = lazy(() =>
+  import("../NewSessionModal").then((m) => ({ default: m.NewSessionModal })),
+);
+const QuickOpenModal = lazy(() =>
+  import("../QuickOpenModal").then((m) => ({ default: m.QuickOpenModal })),
+);
+const SettingsModal = lazy(() =>
+  import("../SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
 
 interface AppOverlaysProps {
   activeProject: Project | null;
@@ -89,111 +101,130 @@ export const AppOverlays = memo(function AppOverlays({
         ))}
       </datalist>
 
-      <CommandPalette
-        open={activeModal === "cmdPalette"}
-        projects={projects}
-        sessions={sessions}
-        waitingApprovalCount={waitingCount}
-        onClose={closeCmdPalette}
-        onSelectProject={(projectId) => {
-          setActiveProjectId(projectId);
-          useHubStore.getState().setSpawnError(null);
-        }}
-        onSelectSession={(projectId, sessionId) => {
-          if (projectId !== activeProjectId) {
-            setActiveProjectId(projectId);
-          }
-          updateLayout(
-            projectId,
-            (prev) => focusOrOpenTerminalTab(prev, sessionId, { preview: false }),
-            sessions,
-          );
-        }}
-        onJumpNextApproval={() => jumpToNextAttentionSession(readResults)}
-        onTriggerTerminalSearch={() => {
-          const ctx = getActiveContextSnapshot();
-          const targetId =
-            ctx.focusedActiveTab?.kind === "terminal"
-              ? ctx.focusedActiveTab.sessionId
-              : ctx.focusedSession?.id;
-          if (targetId) triggerTerminalSearch(targetId);
-        }}
-        onOpenQuickOpen={() => openQuickOpen("files")}
-        onOpenWorkspaceSearch={() => openQuickOpen("text")}
-        onToggleMaximizeStage={toggleMaximizeStage}
-        onOpenAddProject={openCreateProject}
-        onOpenNewSession={() => {
-          if (activeProject) {
-            openNewSession({ projectId: activeProject.id });
-          } else {
-            openCreateProject();
-          }
-        }}
-        onOpenSettings={() => openSettings("appearance")}
-        onToggleLeft={toggleLeftSidebar}
-        onTogglePreview={() => {
-          const ctx = getActiveContextSnapshot();
-          togglePreviewStage(ctx.activeProject?.id ?? null, ctx.focusedSession, sessions);
-        }}
-        onToggleRight={toggleRightSidebar}
-        onToggleSplit={() => {
-          const ctx = getActiveContextSnapshot();
-          splitPaneOrLaunchShell(ctx.currentLayout.focusedPaneId, "horizontal");
-        }}
-        onZoomDelta={zoomDelta}
-        onZoomReset={zoomReset}
-      />
+      <ChunkErrorBoundary
+        variant="modal"
+        title={activeModal ?? "dialog"}
+        resetKey={activeModal ?? "none"}
+        onDismiss={() => closeModal()}
+      >
+        <Suspense fallback={null}>
+        {activeModal === "cmdPalette" && (
+          <CommandPalette
+            open
+            projects={projects}
+            sessions={sessions}
+            waitingApprovalCount={waitingCount}
+            onClose={closeCmdPalette}
+            onSelectProject={(projectId) => {
+              setActiveProjectId(projectId);
+              useHubStore.getState().setSpawnError(null);
+            }}
+            onSelectSession={(projectId, sessionId) => {
+              if (projectId !== activeProjectId) {
+                setActiveProjectId(projectId);
+              }
+              updateLayout(
+                projectId,
+                (prev) => focusOrOpenTerminalTab(prev, sessionId, { preview: false }),
+                sessions,
+              );
+            }}
+            onJumpNextApproval={() => jumpToNextAttentionSession(readResults)}
+            onTriggerTerminalSearch={() => {
+              const ctx = getActiveContextSnapshot();
+              const targetId =
+                ctx.focusedActiveTab?.kind === "terminal"
+                  ? ctx.focusedActiveTab.sessionId
+                  : ctx.focusedSession?.id;
+              if (targetId) triggerTerminalSearch(targetId);
+            }}
+            onOpenQuickOpen={() => openQuickOpen("files")}
+            onOpenWorkspaceSearch={() => openQuickOpen("text")}
+            onToggleMaximizeStage={toggleMaximizeStage}
+            onOpenAddProject={openCreateProject}
+            onOpenNewSession={() => {
+              if (activeProject) {
+                openNewSession({ projectId: activeProject.id });
+              } else {
+                openCreateProject();
+              }
+            }}
+            onOpenSettings={() => openSettings("appearance")}
+            onToggleLeft={toggleLeftSidebar}
+            onTogglePreview={() => {
+              const ctx = getActiveContextSnapshot();
+              togglePreviewStage(ctx.activeProject?.id ?? null, ctx.focusedSession, sessions);
+            }}
+            onToggleRight={toggleRightSidebar}
+            onToggleSplit={() => {
+              const ctx = getActiveContextSnapshot();
+              splitPaneOrLaunchShell(ctx.currentLayout.focusedPaneId, "horizontal");
+            }}
+            onZoomDelta={zoomDelta}
+            onZoomReset={zoomReset}
+          />
+        )}
 
-      <QuickOpenModal
-        open={activeModal === "quickOpen"}
-        initialMode={quickOpenMode}
-        session={focusedSession}
-        onClose={closeQuickOpen}
-        onSelectFile={(relPath, lineNumber) => {
-          if (focusedSession) {
-            openPreviewInWorkbench(
-              focusedSession.id,
-              focusedSession.project_id,
-              { kind: "file", relPath },
-              sessions,
-              lineNumber ? { startLine: lineNumber, preview: false } : { preview: false },
-            );
-          }
-        }}
-      />
+        {activeModal === "quickOpen" && (
+          <QuickOpenModal
+            open
+            initialMode={quickOpenMode}
+            session={focusedSession}
+            onClose={closeQuickOpen}
+            onSelectFile={(relPath, lineNumber) => {
+              if (focusedSession) {
+                openPreviewInWorkbench(
+                  focusedSession.id,
+                  focusedSession.project_id,
+                  { kind: "file", relPath },
+                  sessions,
+                  lineNumber ? { startLine: lineNumber, preview: false } : { preview: false },
+                );
+              }
+            }}
+          />
+        )}
 
-      <SettingsModal
-        open={activeModal === "settings"}
-        appearance={appearance}
-        initialTab={settingsInitialTab}
-        onChange={setAppearance}
-        onClose={closeSettings}
-      />
+        {activeModal === "settings" && (
+          <SettingsModal
+            open
+            appearance={appearance}
+            initialTab={settingsInitialTab}
+            onChange={setAppearance}
+            onClose={closeSettings}
+          />
+        )}
 
-      <CreateProjectModal
-        open={activeModal === "createProject"}
-        sshHosts={sshHosts}
-        onSaveSshHost={saveSshHost}
-        onCreated={async (created) => {
-          onProjectCreated(created);
-        }}
-        onClose={closeCreateProject}
-      />
+        {activeModal === "createProject" && (
+          <CreateProjectModal
+            open
+            sshHosts={sshHosts}
+            onSaveSshHost={saveSshHost}
+            onCreated={async (created) => {
+              onProjectCreated(created);
+            }}
+            onClose={closeCreateProject}
+          />
+        )}
 
-      <NewSessionModal
-        open={activeModal === "newSession"}
-        project={modalProject}
-        presets={presets}
-        sshHosts={sshHosts}
-        focusedSession={focusedSession}
-        initialNode={sessionModalTarget?.node}
-        initialPath={sessionModalTarget?.path}
-        onSaveSshHost={saveSshHost}
-        onLaunch={async (payload) => {
-          await spawnAndActivateSession(payload);
-        }}
-        onClose={closeNewSession}
-      />
+        {activeModal === "newSession" && (
+          <NewSessionModal
+            open
+            project={modalProject}
+            presets={presets}
+            sshHosts={sshHosts}
+            focusedSession={focusedSession}
+            initialNode={sessionModalTarget?.node}
+            initialPath={sessionModalTarget?.path}
+            onSaveSshHost={saveSshHost}
+            onLaunch={async (payload) => {
+              await spawnAndActivateSession(payload);
+            }}
+            onClose={closeNewSession}
+          />
+        )}
+      </Suspense>
+      </ChunkErrorBoundary>
     </>
   );
 });

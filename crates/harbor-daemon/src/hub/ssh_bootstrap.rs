@@ -169,6 +169,7 @@ impl SshBootstrapManager {
                 return Ok((entry.endpoint.clone(), entry.client.clone()));
             }
             active.remove(ssh_host).map(|mut old| {
+                old.client.mark_disconnected();
                 old.alive.store(false, Ordering::Release);
                 if let Some(tx) = old.tunnel_stop_tx.take() {
                     let _ = tx.send(());
@@ -219,8 +220,8 @@ impl SshBootstrapManager {
             Some(auth_token),
         );
 
-        let ws_deadline = Instant::now() + Duration::from_secs(4);
-        while !client.is_connected() {
+        let ws_deadline = Instant::now() + Duration::from_secs(6);
+        while !client.is_ready() {
             if let Some(err) = client.last_error()
                 && Instant::now() >= ws_deadline
             {
@@ -254,6 +255,7 @@ impl SshBootstrapManager {
             tokio::select! {
                 _ = tunnel.wait() => {
                     alive.store(false, Ordering::Release);
+                    mgr.nodes.mark_endpoint_disconnected(&watch_ep);
                     let mut remove_ep = false;
                     {
                         let mut active = mgr.active.lock().await;
@@ -273,6 +275,7 @@ impl SshBootstrapManager {
                 }
                 _ = tunnel_stop_rx => {
                     alive.store(false, Ordering::Release);
+                    mgr.nodes.mark_endpoint_disconnected(&watch_ep);
                     let _ = tunnel.kill().await;
                 }
             }

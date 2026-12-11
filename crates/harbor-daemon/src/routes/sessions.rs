@@ -433,6 +433,9 @@ pub(super) async fn spawn_resolved_session(
             summary.forward_ssh_host = None;
             summary.capabilities = SessionCapabilities::for_target(&summary.node, None);
             state.nodes.register_session(global_id, &ep);
+            state
+                .nodes
+                .record_session_generation(global_id, &summary.facts.generation);
             summary
         }
         NodeRef::RemoteDaemon { endpoint } => {
@@ -472,6 +475,9 @@ pub(super) async fn spawn_resolved_session(
             summary.capabilities =
                 SessionCapabilities::for_target(&summary.node, summary.forward_ssh_host.as_deref());
             state.nodes.register_session(global_id, &norm);
+            state
+                .nodes
+                .record_session_generation(global_id, &summary.facts.generation);
             summary
         }
     };

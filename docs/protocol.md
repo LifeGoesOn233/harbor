@@ -15,8 +15,8 @@ When `harbor-daemon` starts, it writes a runtime manifest to:
   "pid": 12345,
   "host": "127.0.0.1",
   "port": 4747,
-  "version": "0.1.0",
-  "protocol_version": 3,
+  "version": "0.2.1",
+  "protocol_version": 4,
   "mode": "hub",
   "started_at": "2026-12-01T00:00:00Z"
 }
@@ -25,13 +25,13 @@ When `harbor-daemon` starts, it writes a runtime manifest to:
 ## 2. HTTP Control Plane (`/api/*` & `/node/*`)
 
 A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node` (`HARBOR_MODE`):
-- **Hub (`--mode hub`)**: Persists abstract `Project` + remembered `locations` + durable `Session` metadata (each bound to `<NodeRef, root_path>`) in SQLite, owns local PTYs, manages SSH/SFTP + target-deduplicated tunnels, connects to remote `remote_daemon` nodes via deduplicated HTTP + WebSocket clients, and merges live + `stopped` sessions under globally unique UUIDs.
-- **Node (`--mode node`)**: Stateless remote worker exposing `/node/*` + `/api/health` (`mode: "node"`). Owns remote PTYs in memory keyed by Hub-assigned `session_id` UUIDs so Hub restarts transparently re-sync live remote sessions and replay their scrollback buffers.
+- **Hub (`--mode hub`)**: Persists abstract `Project`, remembered `locations` (including optional `forward_ssh_host`), and durable `Session` metadata (bound to `<NodeRef, root_path>` + optional `forward_ssh_host`) in SQLite via a dedicated worker thread, owns local PTYs via `NodeCore`, auto-bootstraps remote SSH `harbor-daemon --mode node` workers over OpenSSH `ssh -N -L` control tunnels, connects to `remote_daemon` nodes via deduplicated HTTP + WebSocket clients, and merges live + `stopped` sessions under globally unique UUIDs.
+- **Node (`--mode node`)**: Headless `NodeCore` worker exposing `/node/*` + `/api/health` (`mode: "node"`), protected by Bearer authentication (`--auth-token`, `--auth-token-file`, or explicit `--allow-unauthenticated` for trusted local tests), with optional `--idle-shutdown-secs` and `--orphan-timeout-secs` lifecycle guards. Owns remote PTYs in memory keyed by Hub-assigned `session_id` UUIDs so Hub restarts transparently re-sync live remote sessions and replay their scrollback buffers via cursor-aware `PtySync`.
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Daemon health, version, PID, uptime, `protocol_version: 3`, `mode` (`hub` \| `node`) |
-| `GET` | `/api/fonts` | Local installed font families (`fc-list`, prioritizing Nerd Font / monospace faces) |
+| `GET` | `/api/health` | Daemon health, version, PID, uptime, `protocol_version: 4`, `mode` (`hub` \| `node`) |
+| `GET` | `/api/runtime/status` | Live Hub runtime status including connected/offline Node state and active SSH hosts |
 | `GET` | `/api/presets` | Built-in and configured TUI agent presets (`claude-code`, `codex`, `agy`, `shell`) |
 | `GET` | `/api/ssh/hosts` | Concrete host aliases discovered from `~/.ssh/config` (including `identity_file`) |
 | `POST` | `/api/ssh/hosts` | Append or upsert an SSH host alias entry (`SaveSshHostRequest`) into `~/.ssh/config` |
@@ -50,7 +50,8 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `POST` | `/api/sessions/{id}/restart` | Respawn a stopped/exited Session with its original `id`, `<node, root_path>`, and optional `resume: true` |
 | `DELETE` | `/api/sessions/{id}` | Terminate PTY if live and permanently delete the Session record |
 | `POST` | `/api/sessions/{id}/paste` | Inject text into a PTY via terminal Bracketed Paste (`ESC[200~ ... ESC[201~`) |
-| `GET` | `/api/sessions/{id}/fs/list?path=...` | Browse files in the Session's `<node, root_path>` (Local FS, SSH SFTP, or Harbor Node — works even when `stopped`) |
+| `GET` | `/api/sessions/{id}/tail` | Read plain-text sanitized terminal scrollback tail (`SessionTailResponse`) for headless CLI/MCP inspection |
+| `GET` | `/api/sessions/{id}/fs/list?path=...` | Browse files in the Session's `<node, root_path>` via `NodeCore` + `SafePath` (works even when `stopped`) |
 | `GET` | `/api/sessions/{id}/fs/read?path=...` | Preview file content (512 KiB cap & binary detection) in the Session's directory |
 | `GET` | `/api/sessions/{id}/fs/raw?path=...` | Stream raw workspace image/binary asset (10 MiB cap, safe relative path, Local or Harbor Node) |
 | `GET` | `/api/sessions/{id}/fs/files?q=...&limit=80` | Fuzzy file listing for Quick Open across workspace directories (Local or Harbor Node) |
@@ -73,12 +74,13 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `GET` | `/api/sessions/{id}/forwards` | List SSH local port forward rules & deduplicated live tunnel state for `(ssh_host, root_path)` |
 | `POST` | `/api/sessions/{id}/forwards/{name}/start` | Start a managed `ssh -N -L` tunnel for the Session's `(ssh_host, root_path)` |
 | `POST` | `/api/sessions/{id}/forwards/{name}/stop` | Stop an active `ssh -N -L` tunnel for the Session's `(ssh_host, root_path)` |
-| `POST` | `/api/hooks/agent` | Receive L1 CLI lifecycle hooks (`working` / `waiting_approval` / `idle` / `done` + optional `title`) |
-| `*` | `/node/{health,discover,fs/*,git/*,sessions*,hooks/agent,ws}` | Internal Node worker endpoints used by Hub `RemoteNodeClient` |
+| `POST` | `/api/hooks/agent` | Receive L1 CLI lifecycle hooks (`AgentHookRequest`: required `session_id`, `generation`, `state`, plus optional `turn_id` / `request_id` / `result` / `message` / `title`) |
+| `POST` | `/node/shutdown` | Request graceful shutdown of a `--mode node` worker (Bearer-authenticated) |
+| `*` | `/node/{health,shutdown,discover,fs/*,git/*,sessions*,hooks/agent,ws}` | Internal Bearer-authenticated `NodeCore` endpoints used by Hub `RemoteNodeClient` (`Authorization: Bearer <token>`) |
 
 ## 3. Three-Layer Agent State & OSC Protocol
 
-The execution owner (local Hub or Remote Node) creates a new UUID `generation` on each spawn, including restart of the same Session ID. `SessionSummary` and `session_state_changed` carry the same optional `facts` snapshot. Protocol v3's existing `state`, `exit_code`, and event types remain intact: old readers ignore extra fields; an absent `facts` from a legacy Hub/Node is not evidence of a turn.
+The execution owner (local Hub `NodeCore` or Remote Node) creates a new UUID `generation` on each spawn, including restart of the same Session ID. `SessionSummary` carries **mandatory** `facts: SessionFacts` and `capabilities: SessionCapabilities`, while WebSocket `session_state_changed` events carry `{ type, session_id, facts }` (no `capabilities`). Protocol v4 drops optional `facts` fallbacks. State changes also feed `TurnTransition` events in daemon internals for Phase 2 coordination.
 
 ```
 facts = { generation, seq, process: running | stopped | exited, exit_code?,
@@ -90,22 +92,54 @@ facts = { generation, seq, process: running | stopped | exited, exit_code?,
 
 `seq` orders snapshots **within** a generation. All timestamps are Unix milliseconds. Outcomes have stable owner-issued IDs; `finished` confirms a turn boundary, not task success. Explicit idle or clear retains the last outcome. `needs_input`, `blocked`, and clear use legacy `idle`, never `waiting_approval`. Stopping/exiting closes active requests and rejects later semantic events. Receiving bytes, submitting a paste, typing, and PTY silence don't start a turn or resolve a request. Activity-only updates are coalesced; shells with no explicit evidence have `turn: unknown` even when the legacy activity indicator alternates between `working` and `idle`.
 
-- **Hook:** Local and Node PTYs inject `HARBOR_SESSION_ID`, `HARBOR_GENERATION` and `HARBOR_HOOK_URL`. The Claude preset registers invocation-local `UserPromptSubmit` and `Stop` commands sending only Session ID, generation, and `working`/`done`. They neither forward hook stdin nor write user configuration. `harbor hook` includes the generation from its matching session environment. `POST /api/hooks/agent` accepts legacy `{session_id,state,message?,title?}` and optional `generation`, `turn_id`, `request_id`, `result` (`done` only). An omitted generation is accepted for compatibility and cannot isolate late callbacks after restart. Only lifecycle code establishes stopped/exited.
+- **Hook:** Local and Node PTYs inject `HARBOR_SESSION_ID`, `HARBOR_GENERATION` and `HARBOR_HOOK_URL`. The Claude preset registers invocation-local `UserPromptSubmit` and `Stop` commands sending `session_id`, `generation`, and `state` (`working` / `ended`). They neither forward hook stdin nor write user configuration. `harbor hook` includes the generation from `HARBOR_GENERATION` and translates CLI aliases (`waiting_approval` → `approval`, `done` → `ended`). `POST /api/hooks/agent` requires `session_id`, `generation`, and `state` (`TurnState`: `unknown | working | needs_input | approval | blocked | idle | ended`), plus optional `turn_id`, `request_id`, `result` (`finished | failed | interrupted`), `message`, and `title`. Omitting `generation` is rejected with HTTP `422 Unprocessable Entity` so stale hooks from a superseded generation cannot leak across restarts. Only lifecycle code establishes `stopped`/`exited`.
+
+```json
+// POST /api/hooks/agent (Protocol v4 request payload)
+{
+  "session_id": "11111111-1111-4111-8111-111111111111",
+  "generation": "22222222-2222-4222-8222-222222222222",
+  "state": "working",
+  "turn_id": "turn-1",
+  "title": "Fixing tunnel rebuild"
+}
+```
+
+```json
+// WS /ws server event: session_state_changed
+{
+  "type": "session_state_changed",
+  "session_id": "11111111-1111-4111-8111-111111111111",
+  "facts": {
+    "generation": "22222222-2222-4222-8222-222222222222",
+    "seq": 3,
+    "process": "running",
+    "turn": "ended",
+    "source": "hook",
+    "turn_id": "turn-1",
+    "last_turn_outcome": {
+      "id": "outcome-1",
+      "result": "finished",
+      "at_ms": 1760000000000
+    }
+  }
+}
+```
 - **OSC:** Standard OSC 0/2 updates eligible unlocked titles. OSC 7501 supports Harbor semicolon fields and native colon fields. Native message fields are not needed to classify a turn and are not forwarded. Local/Node agy preset processes receive `AGY_CLI_OSC7501=on`; the probe `7501;?` is not answered. OSC 9/777 emits a generic notification, not a semantic transition. OSC 8 and OSC 52 remain frontend concerns.
 - **Conflicts:** Claude prefers observed hooks for starts/ends; Codex/agy prefer observed structured OSC. A repeated identified end or outstanding request emits one notification. A new explicit start allows another completion notification. Without a reliable start or provider ID, repeated primary-source Stops remain ambiguous and retain their native notifications. Ordinary output, activity-only updates and process exit do not emit completion notifications.
 - **Node transport:** Hub forwards live state/notification events and reads owner snapshots via `/node/sessions`. A failed list preserves the last known remote snapshot in the live Hub; use `nodes_changed` and runtime status to mark connectivity, not a fabricated `stopped`/`exited` event. Refresh snapshots on WS connection or Node connectivity change; never replay desktop notifications from snapshots. A live Node retains its generation across reconnections. Bare SSH does not install remote hooks or force remote environment variables.
 
 ## 4. WebSocket Data Plane (`/ws`)
 
-The `/ws` endpoint multiplexes JSON control/status events (Text frames) and high-throughput terminal PTY streams (Binary frames) over a single connection.
+The `/ws` endpoint multiplexes JSON control/status events (Text frames) and high-throughput terminal PTY streams (Binary frames) over a single connection. Handshake order is fixed: the daemon subscribes to broadcasts before emitting `hello { version, protocol_version: 4 }`; clients validate `protocol_version === 4` before marking ready and fetching initial REST snapshots.
 
 ### Text Frames (`WsServerEvent` / `WsClientEvent`)
 - Client → Server:
-  - `ping`: Keepalive heartbeat
-  - `subscribe_session`: Replays up to 2 MiB of buffered PTY scrollback as chunked Binary `0x01` frames, then streams 4 ms coalesced live output
+  - `ping`: Keepalive heartbeat (must be answered by matching `pong`, not ordinary PTY traffic)
+  - `subscribe_session` (optional `from_offset`): Emits `pty_sync { session_id, start_offset, end_offset, reset, already_attached }`, replays buffered PTY scrollback as chunked Binary `0x01` frames, then streams 4 ms coalesced live output
   - `unsubscribe_session`: Detaches the client view without killing the daemon-owned PTY process
 - Server → Client:
-  - `hello`, `pong`, `projects_changed`, `sessions_changed`, `session_state_changed`, `session_title_changed`, `port_forwards_changed`, `session_notification`
+  - `hello`, `pong`, `projects_changed`, `sessions_changed`, `session_state_changed`, `session_title_changed`, `port_forwards_changed`, `nodes_changed`, `resync_required`, `pty_sync`, `pty_input_error`, `session_notification`
 
 ### Binary Frames (PTY Multiplexing)
 ```text

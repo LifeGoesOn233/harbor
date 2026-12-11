@@ -28,10 +28,10 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
  │    │         ├── Live：活 PTY 留存在各自 Node 内存；承载 File Explorer / Git / Preview / Run / Forwards
  │    │         └── Stopped：停止进程后仍保留持久化 Session，可浏览文件与 Git Diff，一键 Restart / Resume
  │    └── Channels（统一协作群，不硬分 chat/swarm；scope 支持 Global / Project；成员仅存 session_id[]）
- └── Nodes（数据面 · 无状态执行器，后端按 node_ref 内存去重复用连接）
-      ├── local                      内置本机 Node（PTY / FS / Git）
-      ├── ssh:<ssh_host>             L1 零侵入 SSH Driver（ssh/sftp/按 <ssh_host:root_path> 去重的端口转发）
-      └── remote_daemon:<endpoint>   L2 远端常驻 harbor-daemon Node（经隧道或直连接入，Hub 重启保活）
+ └── Nodes（数据面 · 统一 NodeCore 执行器，后端按 node_ref 内存去重复用连接）
+      ├── local                      内置本机 Node（PTY / SafePath FS / Git）
+      ├── ssh:<ssh_host>             自动引导的远程 harbor-daemon --mode node（OpenSSH 控制隧道 + Bearer Token + 独立 forward_ssh_host）
+      └── remote_daemon:<endpoint>   直连远端常驻 harbor-daemon Node（可按需绑定独立 forward_ssh_host）
 ```
 
 ### 2.1 Hub-and-Spoke 多机联邦设计（不做多端数据库同步）
@@ -93,9 +93,9 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 
 ---
 
-### v0.2.x 收口（进入 Phase 2 之前）
+### v0.2.x 收口已完成（准备进入 Phase 2）
 
-按[实施清单](../TODO.md)先修投递、菜单、终端选区与 MP4 回归，再完成本地文件操作、隔离的静态 HTML 画廊、独立视频文件播放（Markdown 不嵌入 MP4 播放器）与纯色焦点条。所有约定的修复与需求验收后，以全项目架构评估与治理作为最后一关：从精简现状到替换技术栈、整体重写均可选，完成选定方案并用[行为基线](e2e-baseline.md)验收后再进入 Phase 2。Mermaid 支持单列为非阻塞新增能力，不扩大准入范围。
+已按[实施清单](../TODO.md)与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md) 完成 Waves 0–5 全项目架构精简与治理：`PROTOCOL_VERSION = 4`、统一 `NodeCore` 与 `SafePath`、SSH 自动引导 `harbor-node` 与控制隧道恢复、SQLite 独立 worker、前端 6 个 Zustand Store 与按需加载（首屏 JS `< 1.1 MB`）、组件与 CSS `@layer` 分层、隔离的 `*-workbench.spec.ts` 基线、完整 5 套 CI 基线与静态 Linux `musl` Node 发布产物。下一步可直接进入 Phase 2（`v0.3`）。
 
 ### Phase 2（v0.3）：零侵入 Daemon 调度中枢 · Agent Hook / 精确 Resume 与编排
 

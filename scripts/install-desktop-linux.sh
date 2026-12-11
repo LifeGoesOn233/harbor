@@ -129,7 +129,7 @@ Terminal=false
 Categories=Development;IDE;
 Keywords=agent;terminal;ade;ide;claude;codex;ssh;harbor;
 StartupNotify=true
-StartupWMClass=harbor
+StartupWMClass=Harbor
 EOF
 chmod 644 "$DESKTOP_FILE"
 
