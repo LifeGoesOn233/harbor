@@ -254,6 +254,15 @@ fn write_secret_file(path: &Path, content: &str) -> Result<(), Box<dyn std::erro
     }
 }
 
+fn format_host_for_url(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -271,11 +280,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         args.host.as_str()
     };
-    let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let bind_addr: SocketAddr =
+        format!("{}:{}", format_host_for_url(&args.host), args.port).parse()?;
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let actual_port = local_addr.port();
-    let daemon_url = format!("http://{hook_host}:{actual_port}");
+    let daemon_url = format!("http://{}:{actual_port}", format_host_for_url(hook_host));
 
     match args.mode {
         DaemonMode::Hub => {
@@ -438,9 +448,19 @@ mod tests {
             json_map.get("http://10.0.0.2:4748").map(String::as_str),
             Some("t2")
         );
-
         let pair_map =
             parse_endpoint_auth_tokens("http://10.0.0.1:4748=t1, http://10.0.0.2:4748=t2").unwrap();
         assert_eq!(pair_map, json_map);
+    }
+
+    #[test]
+    fn formats_ipv6_hosts_with_brackets_in_urls() {
+        assert_eq!(format_host_for_url("127.0.0.1"), "127.0.0.1");
+        assert_eq!(format_host_for_url("::1"), "[::1]");
+        assert_eq!(format_host_for_url("[::1]"), "[::1]");
+        let bind_addr: SocketAddr = format!("{}:4747", format_host_for_url("::1"))
+            .parse()
+            .unwrap();
+        assert!(bind_addr.is_ipv6());
     }
 }

@@ -9,7 +9,6 @@ use serde::Deserialize;
 
 use crate::hub::remote_node::proxy::forward_to_node;
 use crate::state::AppState;
-use crate::transport::raw::serve_local_raw_file;
 
 use super::sessions::resolve_session_target;
 use super::{ApiErr, api_err, require_capability};
@@ -98,13 +97,10 @@ pub(super) async fn read_session_raw_file(
     require_capability(target.capabilities.fs_raw, "fs_raw")?;
     match &target.node {
         NodeRef::Local => {
-            serve_local_raw_file(
-                std::path::Path::new(&target.root_path),
-                &query.path,
-                &headers,
-                gallery,
-            )
-            .await
+            state
+                .local_core
+                .fs_raw(&target.root_path, &query.path, &headers, gallery)
+                .await
         }
         node => {
             let client = resolve_remote_or_err(&state, node).await?;

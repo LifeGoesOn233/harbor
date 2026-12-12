@@ -1,25 +1,106 @@
+use std::any::Any;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use harbor_protocol::{
-    FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_RESIZE, NodeRef, PROTOCOL_VERSION, WsClientEvent,
+    FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_RESIZE, PROTOCOL_VERSION, WsClientEvent,
     WsServerEvent,
 };
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
-use crate::hub::remote_node::RemoteNodeClient;
-use crate::hub::remote_node::client::RemotePtyEvent;
-use crate::hub::remote_node::manager::RemotePtySubscription;
-use crate::node_core::NodeCore;
-use crate::pty::PtyWriteError;
-use crate::state::AppState;
-
-const PTY_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(4);
+const PTY_COALESCE_WINDOW: Duration = Duration::from_millis(4);
 const PTY_MAX_FRAME_BYTES: usize = 64 * 1024;
+
+pub type WsBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsPtyError {
+    NotFound,
+    QueueFull,
+    Closed,
+    Timeout,
+    Unavailable(String),
+    Internal(String),
+}
+
+impl WsPtyError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound => "session_not_found",
+            Self::QueueFull => "queue_full",
+            Self::Closed | Self::Internal(_) => "pty_write_error",
+            Self::Timeout | Self::Unavailable(_) => "remote_error",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotFound => "session not found".to_string(),
+            Self::QueueFull => "PTY input queue is full".to_string(),
+            Self::Closed => "PTY writer is closed".to_string(),
+            Self::Timeout => "Timed out waiting for PTY write".to_string(),
+            Self::Unavailable(msg) | Self::Internal(msg) => msg.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsPtyEvent {
+    Sync {
+        start_offset: u64,
+        end_offset: u64,
+        reset: bool,
+        already_attached: bool,
+    },
+    Chunk(Bytes),
+}
+
+pub enum WsPtyStream {
+    Bytes(broadcast::Receiver<Bytes>),
+    Events(broadcast::Receiver<WsPtyEvent>),
+}
+
+pub struct WsPtySubscription {
+    pub initial_sync: Option<(u64, u64, bool, bool)>,
+    pub snapshot: Bytes,
+    pub is_first_subscriber: bool,
+    pub stream: WsPtyStream,
+    pub guard: Option<Box<dyn Any + Send + Sync>>,
+}
+
+pub trait WsSessionBackend: Send + Sync + 'static {
+    fn subscribe_events(&self) -> broadcast::Receiver<WsServerEvent>;
+
+    fn subscribe_pty(
+        &self,
+        session_id: Uuid,
+        from_offset: Option<u64>,
+    ) -> WsBoxFuture<'_, Result<WsPtySubscription, WsPtyError>>;
+
+    fn write_pty(
+        &self,
+        session_id: Uuid,
+        raw_frame: Bytes,
+        payload: Bytes,
+        err_tx: mpsc::Sender<Message>,
+    ) -> WsBoxFuture<'_, Result<(), WsPtyError>>;
+
+    fn resize_pty(
+        &self,
+        session_id: Uuid,
+        cols: u16,
+        rows: u16,
+        raw_frame: Bytes,
+        err_tx: mpsc::Sender<Message>,
+    ) -> WsBoxFuture<'_, Result<(), WsPtyError>>;
+}
 
 pub fn encode_pty_output_frame(session_id: Uuid, chunk: &[u8]) -> Bytes {
     let mut buf = BytesMut::with_capacity(1 + 16 + chunk.len());
@@ -29,7 +110,12 @@ pub fn encode_pty_output_frame(session_id: Uuid, chunk: &[u8]) -> Bytes {
     buf.freeze()
 }
 
-fn emit_pty_input_error(out_tx: &mpsc::Sender<Message>, uuid: Uuid, code: &str, message: String) {
+pub fn emit_pty_input_error(
+    out_tx: &mpsc::Sender<Message>,
+    uuid: Uuid,
+    code: &str,
+    message: String,
+) {
     let evt = WsServerEvent::PtyInputError {
         session_id: uuid.to_string(),
         code: code.to_string(),
@@ -40,28 +126,11 @@ fn emit_pty_input_error(out_tx: &mpsc::Sender<Message>, uuid: Uuid, code: &str, 
     }
 }
 
-async fn resolve_ws_remote_client(hub: &AppState, uuid: Uuid) -> Option<Arc<RemoteNodeClient>> {
-    if let Some(client) = hub.nodes.client_for_session(uuid) {
-        return Some(client);
-    }
-    let stored = hub
-        .get_stored_session(&uuid.to_string())
-        .await
-        .ok()
-        .flatten()?;
-    if matches!(stored.node, NodeRef::Local) {
-        return None;
-    }
-    let client = hub.resolve_remote_client(&stored.node).await.ok()?;
-    hub.nodes.register_session(uuid, &client.endpoint);
-    Some(client)
-}
-
-pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) {
+pub async fn serve_ws<B: WsSessionBackend>(socket: WebSocket, backend: Arc<B>) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(512);
     // Subscribe before emitting Hello so no broadcast event slips into the gap between handshake and catch-up.
-    let mut events_rx = core.events_tx.subscribe();
+    let mut events_rx = backend.subscribe_events();
 
     let hello = WsServerEvent::Hello {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -113,176 +182,138 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
     });
 
     let mut pty_subs: HashMap<Uuid, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut sub_serials: HashMap<Uuid, u64> = HashMap::new();
+    let (sub_ready_tx, mut sub_ready_rx) =
+        mpsc::channel::<(Uuid, u64, Result<WsPtySubscription, WsPtyError>)>(64);
 
-    while let Some(Ok(msg)) = ws_stream.next().await {
-        match msg {
-            Message::Text(text) => {
-                if let Ok(evt) = serde_json::from_str::<WsClientEvent>(&text) {
-                    match evt {
-                        WsClientEvent::Ping { timestamp_ms } => {
-                            if let Ok(pong) =
-                                serde_json::to_string(&WsServerEvent::Pong { timestamp_ms })
-                            {
-                                let _ = out_tx.send(Message::Text(pong.into())).await;
-                            }
-                        }
-                        WsClientEvent::SubscribeSession {
-                            session_id,
-                            from_offset,
-                        } => {
-                            if let Ok(uuid) = Uuid::parse_str(&session_id) {
-                                if let Some(prev) = pty_subs.remove(&uuid) {
-                                    prev.abort();
-                                }
-                                if let Some(sub) = core.subscribe_pty_from(uuid, from_offset) {
-                                    // Always emit cursor/snapshot bounds before streaming bytes so both
-                                    // Hub->Node peers and browser panes isolate historical replay accurately.
-                                    if let Ok(sync_txt) =
-                                        serde_json::to_string(&WsServerEvent::PtySync {
-                                            session_id: session_id.clone(),
-                                            start_offset: sub.start_offset,
-                                            end_offset: sub.end_offset,
-                                            reset: sub.reset,
-                                            already_attached: sub.already_attached,
-                                        })
-                                        && out_tx
-                                            .send(Message::Text(sync_txt.into()))
-                                            .await
-                                            .is_err()
-                                    {
-                                        break;
-                                    }
-                                    let sub_tx = out_tx.clone();
-                                    let handle = tokio::spawn(forward_pty_chunks(
-                                        uuid,
-                                        sub.snapshot,
-                                        sub.live_rx,
-                                        sub_tx,
-                                    ));
-                                    pty_subs.insert(uuid, handle);
-                                } else if let Some(hub_state) = hub.as_ref()
-                                    && let Some(client) =
-                                        resolve_ws_remote_client(hub_state, uuid).await
-                                    && let Ok(sub) =
-                                        hub_state.nodes.subscribe_remote_pty(uuid, &client).await
-                                {
-                                    if let Some((start_offset, end_offset, reset, already_attached)) =
-                                        sub.initial_sync
-                                        && let Ok(sync_txt) =
-                                            serde_json::to_string(&WsServerEvent::PtySync {
-                                                session_id: session_id.clone(),
-                                                start_offset,
-                                                end_offset,
-                                                reset,
-                                                already_attached,
-                                            })
-                                        && out_tx
-                                            .send(Message::Text(sync_txt.into()))
-                                            .await
-                                            .is_err()
-                                    {
-                                        break;
-                                    }
-                                    let sub_tx = out_tx.clone();
-                                    let handle = tokio::spawn(forward_remote_pty_events(
-                                        uuid, session_id, sub, sub_tx,
-                                    ));
-                                    pty_subs.insert(uuid, handle);
-                                }
-                            }
-                        }
-                        WsClientEvent::UnsubscribeSession { session_id } => {
-                            if let Ok(uuid) = Uuid::parse_str(&session_id)
-                                && let Some(handle) = pty_subs.remove(&uuid)
-                            {
-                                handle.abort();
-                            }
-                        }
-                    }
+    loop {
+        tokio::select! {
+            ready = sub_ready_rx.recv() => {
+                let Some((uuid, serial, res)) = ready else {
+                    break;
+                };
+                if sub_serials.get(&uuid).copied() != Some(serial) {
+                    continue;
                 }
-            }
-            Message::Binary(data) => {
-                if data.len() >= 17 {
-                    let frame_type = data[0];
-                    if let Ok(uuid) = Uuid::from_slice(&data[1..17]) {
-                        let payload = &data[17..];
-                        let handled_locally = match frame_type {
-                            FRAME_PTY_INPUT => match core.try_write_pty_input(uuid, payload) {
-                                Ok(()) => true,
-                                Err(PtyWriteError::NotFound) => false,
-                                Err(err @ (PtyWriteError::QueueFull | PtyWriteError::Timeout)) => {
-                                    tracing::warn!(session_id = %uuid, %err, "Local PTY input queue saturated");
-                                    emit_pty_input_error(
-                                        &out_tx,
-                                        uuid,
-                                        "queue_full",
-                                        err.to_string(),
-                                    );
-                                    true
-                                }
-                                Err(err @ (PtyWriteError::Closed | PtyWriteError::Io(_))) => {
-                                    tracing::warn!(session_id = %uuid, %err, "Local PTY input rejected");
-                                    emit_pty_input_error(
-                                        &out_tx,
-                                        uuid,
-                                        "pty_write_error",
-                                        err.to_string(),
-                                    );
-                                    true
-                                }
-                            },
-                            FRAME_PTY_RESIZE if payload.len() >= 4 => {
-                                let cols = u16::from_be_bytes([payload[0], payload[1]]);
-                                let rows = u16::from_be_bytes([payload[2], payload[3]]);
-                                match core.resize_pty(uuid, cols, rows) {
-                                    Ok(()) => true,
-                                    Err(PtyWriteError::NotFound) => false,
-                                    Err(err) => {
-                                        tracing::warn!(session_id = %uuid, %err, "Local PTY resize failed");
-                                        true
-                                    }
-                                }
-                            }
-                            _ => false,
-                        };
-                        if !handled_locally
-                            && matches!(frame_type, FRAME_PTY_INPUT | FRAME_PTY_RESIZE)
-                            && let Some(hub_state) = hub.as_ref()
+                match res {
+                    Ok(sub) => {
+                        if let Some((start_offset, end_offset, reset, already_attached)) =
+                            sub.initial_sync
+                            && !send_sync_event(
+                                &out_tx,
+                                &uuid.to_string(),
+                                sub.is_first_subscriber,
+                                start_offset,
+                                end_offset,
+                                reset,
+                                already_attached,
+                            )
+                            .await
                         {
-                            let ready_now = hub_state
-                                .nodes
-                                .client_for_session(uuid)
-                                .is_some_and(|c| c.is_ready());
-                            if !ready_now
-                                && let Ok(Some(stored)) =
-                                    hub_state.get_stored_session(&uuid.to_string()).await
-                                && let NodeRef::Ssh { ssh_host } = stored.node
-                            {
-                                let ssh_mgr = hub_state.ssh_bootstrap.clone();
-                                tokio::spawn(async move {
-                                    let _ = ssh_mgr.ensure_node(&ssh_host).await;
-                                });
-                            }
-                            if let Err(err) = hub_state.nodes.enqueue_remote_binary(
-                                uuid,
-                                data,
-                                Some(out_tx.clone()),
-                            ) {
-                                tracing::warn!(
-                                    session_id = %uuid,
-                                    %err,
-                                    "Remote PTY binary frame delivery failed"
-                                );
-                                if frame_type == FRAME_PTY_INPUT {
-                                    emit_pty_input_error(&out_tx, uuid, "remote_error", err);
+                            break;
+                        }
+                        if let Some(prev) = pty_subs.remove(&uuid) {
+                            prev.abort();
+                        }
+                        let sub_tx = out_tx.clone();
+                        let sub_backend = Arc::clone(&backend);
+                        let handle = tokio::spawn(forward_pty_subscription(
+                            uuid,
+                            sub,
+                            sub_backend,
+                            sub_tx,
+                        ));
+                        pty_subs.insert(uuid, handle);
+                    }
+                    Err(err) => {
+                        tracing::debug!(session_id = %uuid, err = %err.message(), "WS PTY subscribe failed");
+                    }
+                }
+            }
+            incoming = ws_stream.next() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                match msg {
+                    Message::Text(text) => {
+                        if let Ok(evt) = serde_json::from_str::<WsClientEvent>(&text) {
+                            match evt {
+                                WsClientEvent::Ping { timestamp_ms } => {
+                                    if let Ok(pong) = serde_json::to_string(&WsServerEvent::Pong { timestamp_ms }) {
+                                        let _ = out_tx.send(Message::Text(pong.into())).await;
+                                    }
+                                }
+                                WsClientEvent::SubscribeSession {
+                                    session_id,
+                                    from_offset,
+                                } => {
+                                    if let Ok(uuid) = Uuid::parse_str(&session_id) {
+                                        if let Some(prev) = pty_subs.remove(&uuid) {
+                                            prev.abort();
+                                        }
+                                        let serial = sub_serials
+                                            .entry(uuid)
+                                            .and_modify(|s| *s = s.wrapping_add(1))
+                                            .or_insert(1);
+                                        let serial = *serial;
+                                        let ready_tx = sub_ready_tx.clone();
+                                        let b = Arc::clone(&backend);
+                                        // Subscribe outside the main WS loop so slow remote/SSH bootstrap
+                                        // never freezes heartbeats or healthy sessions on the same socket.
+                                        tokio::spawn(async move {
+                                            let res = b.subscribe_pty(uuid, from_offset).await;
+                                            let _ = ready_tx.send((uuid, serial, res)).await;
+                                        });
+                                    }
+                                }
+                                WsClientEvent::UnsubscribeSession { session_id } => {
+                                    if let Ok(uuid) = Uuid::parse_str(&session_id) {
+                                        sub_serials
+                                            .entry(uuid)
+                                            .and_modify(|s| *s = s.wrapping_add(1))
+                                            .or_insert(1);
+                                        if let Some(handle) = pty_subs.remove(&uuid) {
+                                            handle.abort();
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                    Message::Binary(data) => {
+                        if data.len() >= 17 {
+                            let frame_type = data[0];
+                            if let Ok(uuid) = Uuid::from_slice(&data[1..17]) {
+                                let payload = data.slice(17..);
+                                match frame_type {
+                                    FRAME_PTY_INPUT => {
+                                        if let Err(err) = backend
+                                            .write_pty(uuid, data, payload, out_tx.clone())
+                                            .await
+                                        {
+                                            tracing::warn!(session_id = %uuid, msg = %err.message(), "PTY input rejected");
+                                            emit_pty_input_error(&out_tx, uuid, err.code(), err.message());
+                                        }
+                                    }
+                                    FRAME_PTY_RESIZE if payload.len() >= 4 => {
+                                        let cols = u16::from_be_bytes([payload[0], payload[1]]);
+                                        let rows = u16::from_be_bytes([payload[2], payload[3]]);
+                                        if let Err(err) = backend
+                                            .resize_pty(uuid, cols, rows, data, out_tx.clone())
+                                            .await
+                                        {
+                                            tracing::debug!(session_id = %uuid, msg = %err.message(), "PTY resize failed");
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
@@ -293,60 +324,7 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
     writer_task.abort();
 }
 
-async fn forward_pty_chunks(
-    uuid: Uuid,
-    snapshot: Bytes,
-    mut live_rx: broadcast::Receiver<Bytes>,
-    sub_tx: mpsc::Sender<Message>,
-) {
-    for slice in snapshot.chunks(PTY_MAX_FRAME_BYTES) {
-        let frame = encode_pty_output_frame(uuid, slice);
-        if sub_tx.send(Message::Binary(frame)).await.is_err() {
-            return;
-        }
-    }
-    let mut pending = BytesMut::with_capacity(8192);
-    loop {
-        let first = match live_rx.recv().await {
-            Ok(chunk) => chunk,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(_) => break,
-        };
-        pending.clear();
-        pending.extend_from_slice(&first);
-
-        if pending.len() < PTY_MAX_FRAME_BYTES {
-            let timer = tokio::time::sleep(PTY_COALESCE_WINDOW);
-            tokio::pin!(timer);
-            loop {
-                tokio::select! {
-                    _ = &mut timer => break,
-                    res = live_rx.recv() => {
-                        match res {
-                            Ok(chunk) => {
-                                pending.extend_from_slice(&chunk);
-                                if pending.len() >= PTY_MAX_FRAME_BYTES {
-                                    break;
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-        }
-
-        for slice in pending.chunks(PTY_MAX_FRAME_BYTES) {
-            let frame = encode_pty_output_frame(uuid, slice);
-            if sub_tx.send(Message::Binary(frame)).await.is_err() {
-                return;
-            }
-        }
-    }
-}
-
-async fn send_remote_sync(
+async fn send_sync_event(
     sub_tx: &mpsc::Sender<Message>,
     session_id: &str,
     is_first_subscriber: bool,
@@ -368,87 +346,151 @@ async fn send_remote_sync(
     true
 }
 
-async fn forward_remote_pty_events(
-    uuid: Uuid,
-    session_id: String,
-    mut sub: RemotePtySubscription,
-    sub_tx: mpsc::Sender<Message>,
-) {
-    let _hold = sub.guard;
-    for slice in sub.snapshot.chunks(PTY_MAX_FRAME_BYTES) {
+async fn send_binary_chunks(uuid: Uuid, bytes: &[u8], sub_tx: &mpsc::Sender<Message>) -> bool {
+    for slice in bytes.chunks(PTY_MAX_FRAME_BYTES) {
         let frame = encode_pty_output_frame(uuid, slice);
         if sub_tx.send(Message::Binary(frame)).await.is_err() {
-            return;
+            return false;
         }
+    }
+    true
+}
+
+async fn forward_pty_subscription<B: WsSessionBackend>(
+    uuid: Uuid,
+    mut sub: WsPtySubscription,
+    backend: Arc<B>,
+    sub_tx: mpsc::Sender<Message>,
+) {
+    let mut _guard = sub.guard.take();
+    let session_id = uuid.to_string();
+    let mut synced_offset: Option<u64> = sub.initial_sync.map(|(_, end, _, _)| end);
+
+    if !sub.snapshot.is_empty() && !send_binary_chunks(uuid, &sub.snapshot, &sub_tx).await {
+        return;
     }
 
     let mut pending = BytesMut::with_capacity(8192);
     loop {
-        let first = match sub.live_rx.recv().await {
-            Ok(RemotePtyEvent::Sync {
-                start_offset,
-                end_offset,
-                reset,
-                already_attached,
-            }) => {
-                if !send_remote_sync(
-                    &sub_tx,
-                    &session_id,
-                    sub.is_first_subscriber,
-                    start_offset,
-                    end_offset,
-                    reset,
-                    already_attached,
-                )
-                .await
-                {
-                    return;
-                }
-                continue;
-            }
-            Ok(RemotePtyEvent::Chunk(chunk)) => chunk,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(_) => break,
-        };
-
         pending.clear();
-        pending.extend_from_slice(&first);
         let mut deferred_sync: Option<(u64, u64, bool, bool)> = None;
+        let mut hit_lag = false;
 
-        if pending.len() < PTY_MAX_FRAME_BYTES {
-            let timer = tokio::time::sleep(PTY_COALESCE_WINDOW);
-            tokio::pin!(timer);
-            loop {
-                tokio::select! {
-                    _ = &mut timer => break,
-                    res = sub.live_rx.recv() => {
-                        match res {
-                            Ok(RemotePtyEvent::Chunk(chunk)) => {
-                                pending.extend_from_slice(&chunk);
-                                if pending.len() >= PTY_MAX_FRAME_BYTES {
-                                    break;
+        match &mut sub.stream {
+            WsPtyStream::Bytes(live_rx) => {
+                let first = match live_rx.recv().await {
+                    Ok(chunk) => chunk,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        hit_lag = true;
+                        Bytes::new()
+                    }
+                    Err(_) => break,
+                };
+                if !hit_lag {
+                    pending.extend_from_slice(&first);
+                    if pending.len() < PTY_MAX_FRAME_BYTES {
+                        let timer = tokio::time::sleep(PTY_COALESCE_WINDOW);
+                        tokio::pin!(timer);
+                        loop {
+                            tokio::select! {
+                                _ = &mut timer => break,
+                                res = live_rx.recv() => {
+                                    match res {
+                                        Ok(chunk) => {
+                                            pending.extend_from_slice(&chunk);
+                                            if pending.len() >= PTY_MAX_FRAME_BYTES {
+                                                break;
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                                            hit_lag = true;
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
                                 }
                             }
-                            Ok(RemotePtyEvent::Sync { start_offset, end_offset, reset, already_attached }) => {
-                                deferred_sync = Some((start_offset, end_offset, reset, already_attached));
-                                break;
+                        }
+                    }
+                }
+            }
+            WsPtyStream::Events(live_rx) => {
+                let first = match live_rx.recv().await {
+                    Ok(WsPtyEvent::Sync {
+                        start_offset,
+                        end_offset,
+                        reset,
+                        already_attached,
+                    }) => {
+                        synced_offset = Some(start_offset);
+                        if !send_sync_event(
+                            &sub_tx,
+                            &session_id,
+                            sub.is_first_subscriber,
+                            start_offset,
+                            end_offset,
+                            reset,
+                            already_attached,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    Ok(WsPtyEvent::Chunk(chunk)) => chunk,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        hit_lag = true;
+                        Bytes::new()
+                    }
+                    Err(_) => break,
+                };
+                if !hit_lag {
+                    pending.extend_from_slice(&first);
+                    if pending.len() < PTY_MAX_FRAME_BYTES {
+                        let timer = tokio::time::sleep(PTY_COALESCE_WINDOW);
+                        tokio::pin!(timer);
+                        loop {
+                            tokio::select! {
+                                _ = &mut timer => break,
+                                res = live_rx.recv() => {
+                                    match res {
+                                        Ok(WsPtyEvent::Chunk(chunk)) => {
+                                            pending.extend_from_slice(&chunk);
+                                            if pending.len() >= PTY_MAX_FRAME_BYTES {
+                                                break;
+                                            }
+                                        }
+                                        Ok(WsPtyEvent::Sync { start_offset, end_offset, reset, already_attached }) => {
+                                            deferred_sync = Some((start_offset, end_offset, reset, already_attached));
+                                            break;
+                                        }
+                                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                                            hit_lag = true;
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(_) => break,
                         }
                     }
                 }
             }
         }
 
-        for slice in pending.chunks(PTY_MAX_FRAME_BYTES) {
-            let frame = encode_pty_output_frame(uuid, slice);
-            if sub_tx.send(Message::Binary(frame)).await.is_err() {
+        if !pending.is_empty() {
+            if !send_binary_chunks(uuid, &pending, &sub_tx).await {
                 return;
             }
+            if let Some(off) = synced_offset.as_mut() {
+                *off = off.saturating_add(pending.len() as u64);
+            }
         }
-        if let Some((start_offset, end_offset, reset, already_attached)) = deferred_sync
-            && !send_remote_sync(
+
+        if let Some((start_offset, end_offset, reset, already_attached)) = deferred_sync {
+            synced_offset = Some(start_offset);
+            if !send_sync_event(
                 &sub_tx,
                 &session_id,
                 sub.is_first_subscriber,
@@ -458,8 +500,40 @@ async fn forward_remote_pty_events(
                 already_attached,
             )
             .await
-        {
-            return;
+            {
+                return;
+            }
+        }
+
+        if hit_lag {
+            let Ok(mut resync) = backend.subscribe_pty(uuid, synced_offset).await else {
+                break;
+            };
+            if let Some((start_offset, end_offset, reset, already_attached)) = resync.initial_sync {
+                if !send_sync_event(
+                    &sub_tx,
+                    &session_id,
+                    resync.is_first_subscriber,
+                    start_offset,
+                    end_offset,
+                    reset,
+                    already_attached,
+                )
+                .await
+                {
+                    return;
+                }
+                synced_offset = Some(end_offset);
+            } else {
+                synced_offset = None;
+            }
+            if !resync.snapshot.is_empty()
+                && !send_binary_chunks(uuid, &resync.snapshot, &sub_tx).await
+            {
+                return;
+            }
+            _guard = resync.guard.take();
+            sub = resync;
         }
     }
 }
@@ -467,7 +541,9 @@ async fn forward_remote_pty_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_core::NodeCore;
     use axum::extract::ws::WebSocketUpgrade;
+    use harbor_protocol::NodeRef;
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 
@@ -484,7 +560,7 @@ mod tests {
                 "/ws",
                 axum::routing::get(move |ws: WebSocketUpgrade| {
                     let c = server_core.clone();
-                    async move { ws.on_upgrade(move |socket| serve_ws(socket, c, None)) }
+                    async move { ws.on_upgrade(move |socket| serve_ws(socket, Arc::new(c))) }
                 }),
             );
             axum::serve(listener, app).await.unwrap();
@@ -591,7 +667,7 @@ mod tests {
                 "/ws",
                 axum::routing::get(move |ws: WebSocketUpgrade| {
                     let c = server_core.clone();
-                    async move { ws.on_upgrade(move |socket| serve_ws(socket, c, None)) }
+                    async move { ws.on_upgrade(move |socket| serve_ws(socket, Arc::new(c))) }
                 }),
             );
             axum::serve(listener, app).await.unwrap();
@@ -672,6 +748,209 @@ mod tests {
 
         let _ = core.pty.kill_session(blocked_id);
         let _ = core.pty.kill_session(healthy_id);
+        server_task.abort();
+    }
+
+    struct MockWsBackend {
+        events_tx: broadcast::Sender<WsServerEvent>,
+        delay: Duration,
+        live_tx: broadcast::Sender<Bytes>,
+        full_buffer: std::sync::Mutex<Vec<u8>>,
+    }
+
+    impl WsSessionBackend for MockWsBackend {
+        fn subscribe_events(&self) -> broadcast::Receiver<WsServerEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn subscribe_pty(
+            &self,
+            _session_id: Uuid,
+            from_offset: Option<u64>,
+        ) -> WsBoxFuture<'_, Result<WsPtySubscription, WsPtyError>> {
+            Box::pin(async move {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                let buf = self.full_buffer.lock().unwrap();
+                let total = buf.len() as u64;
+                let (slice, start, reset) = match from_offset {
+                    Some(off) if off <= total => {
+                        (Bytes::copy_from_slice(&buf[off as usize..]), off, false)
+                    }
+                    Some(_) => (Bytes::copy_from_slice(&buf), 0, true),
+                    None => (Bytes::copy_from_slice(&buf), 0, false),
+                };
+                Ok(WsPtySubscription {
+                    initial_sync: Some((start, total, reset, false)),
+                    snapshot: slice,
+                    is_first_subscriber: true,
+                    stream: WsPtyStream::Bytes(self.live_tx.subscribe()),
+                    guard: None,
+                })
+            })
+        }
+
+        fn write_pty(
+            &self,
+            _session_id: Uuid,
+            _raw_frame: Bytes,
+            _payload: Bytes,
+            _err_tx: mpsc::Sender<Message>,
+        ) -> WsBoxFuture<'_, Result<(), WsPtyError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resize_pty(
+            &self,
+            _session_id: Uuid,
+            _cols: u16,
+            _rows: u16,
+            _raw_frame: Bytes,
+            _err_tx: mpsc::Sender<Message>,
+        ) -> WsBoxFuture<'_, Result<(), WsPtyError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_subscribe_pty_does_not_block_ping_pong_on_ws() {
+        let (events_tx, _) = broadcast::channel(8);
+        let (live_tx, _) = broadcast::channel(16);
+        let backend = Arc::new(MockWsBackend {
+            events_tx,
+            delay: Duration::from_millis(300),
+            live_tx,
+            full_buffer: std::sync::Mutex::new(Vec::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_backend = Arc::clone(&backend);
+        let server_task = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/ws",
+                axum::routing::get(move |ws: WebSocketUpgrade| {
+                    let b = Arc::clone(&srv_backend);
+                    async move { ws.on_upgrade(move |socket| serve_ws(socket, b)) }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let _ = ws_stream.next().await;
+
+        let sub = serde_json::to_string(&WsClientEvent::SubscribeSession {
+            session_id: Uuid::new_v4().to_string(),
+            from_offset: None,
+        })
+        .unwrap();
+        ws_stream
+            .send(TungsteniteMsg::Text(sub.into()))
+            .await
+            .unwrap();
+
+        let ping = serde_json::to_string(&WsClientEvent::Ping { timestamp_ms: 4242 }).unwrap();
+        ws_stream
+            .send(TungsteniteMsg::Text(ping.into()))
+            .await
+            .unwrap();
+
+        let pong = tokio::time::timeout(Duration::from_millis(120), async {
+            while let Some(Ok(msg)) = ws_stream.next().await {
+                if let TungsteniteMsg::Text(txt) = msg
+                    && let Ok(WsServerEvent::Pong { timestamp_ms }) =
+                        serde_json::from_str::<WsServerEvent>(&txt)
+                {
+                    return timestamp_ms;
+                }
+            }
+            panic!("WS closed before Pong");
+        })
+        .await
+        .expect("slow subscribe_pty stalled Ping/Pong");
+        assert_eq!(pong, 4242);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn lagged_pty_stream_resyncs_with_cursor_without_losing_bytes() {
+        let (events_tx, _) = broadcast::channel(8);
+        let (live_tx, _) = broadcast::channel(2);
+        let backend = Arc::new(MockWsBackend {
+            events_tx,
+            delay: Duration::ZERO,
+            live_tx: live_tx.clone(),
+            full_buffer: std::sync::Mutex::new(b"INIT".to_vec()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_backend = Arc::clone(&backend);
+        let server_task = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/ws",
+                axum::routing::get(move |ws: WebSocketUpgrade| {
+                    let b = Arc::clone(&srv_backend);
+                    async move { ws.on_upgrade(move |socket| serve_ws(socket, b)) }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let sid = Uuid::new_v4();
+        let (mut ws_stream, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let _ = ws_stream.next().await;
+
+        let sub = serde_json::to_string(&WsClientEvent::SubscribeSession {
+            session_id: sid.to_string(),
+            from_offset: None,
+        })
+        .unwrap();
+        ws_stream
+            .send(TungsteniteMsg::Text(sub.into()))
+            .await
+            .unwrap();
+
+        // Wait until initial snapshot arrives so subscription live_rx is active.
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(msg)) = ws_stream.next().await {
+                if let TungsteniteMsg::Binary(bin) = msg
+                    && bin.len() > 17
+                {
+                    received.extend_from_slice(&bin[17..]);
+                    if received.ends_with(b"INIT") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Overflow live_tx (cap=2) while updating full_buffer so Lagged recovers exact delta.
+        for chunk in [b"A1".as_slice(), b"B2", b"C3", b"D4"] {
+            backend.full_buffer.lock().unwrap().extend_from_slice(chunk);
+            let _ = live_tx.send(Bytes::from_static(chunk));
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(msg)) = ws_stream.next().await {
+                if let TungsteniteMsg::Binary(bin) = msg
+                    && bin.len() > 17
+                {
+                    received.extend_from_slice(&bin[17..]);
+                    if received == b"INITA1B2C3D4" {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out recovering missed bytes across lagged PTY broadcast");
+        assert_eq!(received, b"INITA1B2C3D4");
+
         server_task.abort();
     }
 }

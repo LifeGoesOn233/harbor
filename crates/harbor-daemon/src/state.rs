@@ -64,6 +64,8 @@ impl AppState {
 
         if tokio::runtime::Handle::try_current().is_ok() {
             let store_bg = store.clone();
+            let local_bg = local_core.clone();
+            let nodes_bg = nodes.clone();
             let mut rx = events_tx.subscribe();
             tokio::spawn(async move {
                 loop {
@@ -77,22 +79,39 @@ impl AppState {
                             store_bg.persist_terminal_facts(&session_id, &facts);
                         }
                         Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "State persistence subscriber lagged; reconciling terminal facts"
+                            );
+                            for session in local_bg
+                                .list_sessions(None)
+                                .into_iter()
+                                .chain(nodes_bg.all_cached_sessions())
+                            {
+                                if session.facts.process != ProcessState::Running {
+                                    store_bg.persist_terminal_facts(&session.id, &session.facts);
+                                }
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
 
-            // Warm direct remote routes & reconnect surviving remote SSH nodes cleanly in the background.
+            // Seed locked remote titles, warm direct remote routes, and reconnect active SSH nodes.
             let warm_store = store.clone();
             let warm_nodes = nodes.clone();
             let warm_ssh = ssh_bootstrap.clone();
             tokio::spawn(async move {
+                for (sid, title) in warm_store.persisted_locked_remote_titles().await {
+                    warm_nodes.set_locked_title(&sid, Some(title));
+                }
                 let routes = warm_store.stored_remote_routes().await;
                 let endpoints = warm_store.remote_node_endpoints().await;
                 warm_nodes.warm_routes(routes, endpoints);
 
-                let ssh_hosts = warm_store.persisted_ssh_hosts_with_sessions().await;
+                let ssh_hosts = warm_store.persisted_active_ssh_hosts().await;
                 if !ssh_hosts.is_empty() {
                     let _ = join_all(ssh_hosts.into_iter().map(|host| {
                         let ssh = warm_ssh.clone();
@@ -258,7 +277,10 @@ impl AppState {
                             return Err((400, "Harbor Node endpoint cannot be empty".into()));
                         }
                         let client = self.nodes.client_for(&norm);
-                        let _ = client.discover(raw_path).await.map_err(|e| (502, e))?;
+                        let _ = client
+                            .discover(raw_path)
+                            .await
+                            .map_err(|e| e.into_status_message())?;
                         let fallback = Path::new(raw_path)
                             .file_name()
                             .and_then(|n| n.to_str())

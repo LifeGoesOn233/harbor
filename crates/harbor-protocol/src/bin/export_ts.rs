@@ -4,18 +4,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use harbor_protocol::{
-    AgentHookRequest, AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry,
-    FsListResponse, FsPasteImageResponse, FsQuickOpenResponse, FsReadResponse, FsSearchMatch,
-    FsSearchResponse, FsWriteRequest, FsWriteResponse, GitActionResponse, GitBranchEntry,
-    GitBranchesResponse, GitCheckoutRequest, GitCommitEntry, GitCommitRequest, GitDiffResponse,
-    GitDiscardRequest, GitFileChange, GitFileDiffEntry, GitFileLineChangesResponse,
-    GitFileStatusKind, GitLogResponse, GitRepoRef, GitStageRequest, GitStructuredDiffResponse,
-    GitSyncAction, GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse,
-    NodeRef, NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
-    ProjectGitStatusResponse, RegisterProjectRequest, ReorderProjectsRequest, RepoGitStatus,
-    RestartSessionRequest, RuntimeStatusResponse, SaveSshHostRequest, SessionCapabilities,
-    SessionLocation, SessionState, SessionSummary, SessionTailResponse, SessionWorkload,
-    SshHostEntry, UpdateProjectRequest, UpdateSessionRequest, WsClientEvent, WsServerEvent,
+    AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry, FsListResponse,
+    FsPasteImageResponse, FsQuickOpenResponse, FsReadResponse, FsSearchMatch, FsSearchResponse,
+    FsWriteRequest, FsWriteResponse, GitActionResponse, GitBranchEntry, GitBranchesResponse,
+    GitCheckoutRequest, GitCommitEntry, GitCommitRequest, GitDiffResponse, GitDiscardRequest,
+    GitFileChange, GitFileDiffEntry, GitFileLineChangesResponse, GitFileStatusKind, GitLogResponse,
+    GitRepoRef, GitStageRequest, GitStructuredDiffResponse, GitSyncAction, GitSyncRequest,
+    HealthResponse, NodeRef, NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec,
+    PortForwardStatus, Project, ProjectGitStatusResponse, RegisterProjectRequest,
+    ReorderProjectsRequest, RepoGitStatus, RestartSessionRequest, RuntimeStatusResponse,
+    SaveSshHostRequest, SessionCapabilities, SessionLocation, SessionState, SessionSummary,
+    SessionTailResponse, SessionWorkload, SshHostEntry, UpdateProjectRequest, UpdateSessionRequest,
+    WsClientEvent, WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -43,10 +43,7 @@ fn export_all_types(staging_dir: &Path) -> Result<(), Box<dyn std::error::Error>
     CreateSessionRequest::export_all(&cfg)?;
     UpdateSessionRequest::export_all(&cfg)?;
     RestartSessionRequest::export_all(&cfg)?;
-    NodeDiscoverResponse::export_all(&cfg)?;
-    NodeCreateSessionRequest::export_all(&cfg)?;
     PasteSessionRequest::export_all(&cfg)?;
-    AgentHookRequest::export_all(&cfg)?;
     AgentPreset::export_all(&cfg)?;
     FsEntry::export_all(&cfg)?;
     FsListResponse::export_all(&cfg)?;

@@ -273,6 +273,7 @@ impl SshBootstrapManager {
                             tracing::warn!(ssh_host = %watch_host, endpoint = %watch_ep, "SSH control tunnel exited unexpectedly; scheduling reconnect");
                             if let Err(err) = mgr.ensure_node(&watch_host).await {
                                 tracing::warn!(ssh_host = %watch_host, "SSH control tunnel reconnect failed: {err}");
+                                mgr.nodes.evict_dead_endpoint(&watch_ep).await;
                             }
                         }
                     }
@@ -332,6 +333,48 @@ fn build_base_ssh_command(ssh_host: &str) -> Result<Command, String> {
     Ok(cmd)
 }
 
+const HARBOR_SENTINEL_BEGIN: &str = "__HARBOR_BEGIN__";
+const HARBOR_SENTINEL_END: &str = "__HARBOR_END__";
+
+const IS_HARBOR_PID_SH: &str = r#"is_harbor_pid() {
+  PID="$1"
+  [ -n "$PID" ] || return 1
+  kill -0 "$PID" 2>/dev/null || return 1
+  if [ -r "/proc/$PID/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | grep -Fq "harbor-daemon"
+  else
+    ps -p "$PID" -o args= 2>/dev/null | grep -Fq "harbor-daemon"
+  fi
+}"#;
+
+fn extract_sentinel_block(stdout: &str) -> Result<String, String> {
+    let mut lines = Vec::new();
+    let mut inside = false;
+    let mut found_end = false;
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed == HARBOR_SENTINEL_BEGIN {
+            lines.clear();
+            inside = true;
+            found_end = false;
+            continue;
+        }
+        if trimmed == HARBOR_SENTINEL_END && inside {
+            inside = false;
+            found_end = true;
+            continue;
+        }
+        if inside {
+            lines.push(raw_line);
+        }
+    }
+    if found_end {
+        Ok(lines.join("\n"))
+    } else {
+        Err("Missing Harbor sentinel delimiters in remote stdout".to_string())
+    }
+}
+
 async fn probe_remote_host(ssh_host: &str) -> Result<RemoteProbe, String> {
     let ver = env!("CARGO_PKG_VERSION");
     let custom_data_dir = std::env::var("HARBOR_SSH_NODE_DATA_DIR")
@@ -341,11 +384,12 @@ async fn probe_remote_host(ssh_host: &str) -> Result<RemoteProbe, String> {
 
     let data_dir_expr = match custom_data_dir {
         Some(dir) => format!("'{}'", dir.replace('\'', "'\\''")),
-        None => r#""$HOME/.local/share/harbor/node""#.to_string(),
+        None => format!(r#""$HOME/.local/share/harbor/node/v{ver}""#),
     };
 
     let script = format!(
         r#"set -e
+{IS_HARBOR_PID_SH}
 UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
 BIN_DIR="$HOME/.local/share/harbor/bin"
@@ -363,7 +407,7 @@ if [ -s "$DATA_DIR/daemon.json" ] && [ -s "$DATA_DIR/auth.token" ]; then
   LIVE_PID=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$DATA_DIR/daemon.json" | head -n1)
   LIVE_PORT=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$DATA_DIR/daemon.json" | head -n1)
   LIVE_VER=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DATA_DIR/daemon.json" | head -n1)
-  if [ -n "$LIVE_PID" ] && [ -n "$LIVE_PORT" ] && kill -0 "$LIVE_PID" 2>/dev/null; then
+  if [ -n "$LIVE_PID" ] && [ -n "$LIVE_PORT" ] && is_harbor_pid "$LIVE_PID"; then
     LIVE_TOKEN=$(cat "$DATA_DIR/auth.token" 2>/dev/null || true)
   else
     LIVE_PID=""
@@ -371,21 +415,37 @@ if [ -s "$DATA_DIR/daemon.json" ] && [ -s "$DATA_DIR/auth.token" ]; then
     LIVE_VER=""
   fi
 fi
-printf 'UNAME_S=%s\nUNAME_M=%s\nBIN_DIR=%s\nBIN_PATH=%s\nDATA_DIR=%s\nBIN_EXISTS=%s\nLIVE_PORT=%s\nLIVE_VER=%s\nLIVE_TOKEN=%s\n' \
+printf '{begin}\nUNAME_S=%s\nUNAME_M=%s\nBIN_DIR=%s\nBIN_PATH=%s\nDATA_DIR=%s\nBIN_EXISTS=%s\nLIVE_PORT=%s\nLIVE_VER=%s\nLIVE_TOKEN=%s\n{end}\n' \
   "$UNAME_S" "$UNAME_M" "$BIN_DIR" "$BIN_PATH" "$DATA_DIR" "$BIN_EXISTS" "$LIVE_PORT" "$LIVE_VER" "$LIVE_TOKEN"
-"#
+"#,
+        begin = HARBOR_SENTINEL_BEGIN,
+        end = HARBOR_SENTINEL_END,
     );
 
     let mut cmd = build_base_ssh_command(ssh_host)?;
-    cmd.arg(&script)
-        .stdin(Stdio::null())
+    cmd.arg("sh")
+        .arg("-s")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = tokio::time::timeout(Duration::from_secs(12), cmd.output())
-        .await
-        .map_err(|_| format!("Timed out probing SSH host '{ssh_host}'"))?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to invoke ssh for '{ssh_host}': {e}"))?;
+    let output = tokio::time::timeout(Duration::from_secs(12), async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(script.as_bytes())
+                .await
+                .map_err(|e| format!("Failed writing probe script for '{ssh_host}': {e}"))?;
+        }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("Failed waiting on ssh probe for '{ssh_host}': {e}"))
+    })
+    .await
+    .map_err(|_| format!("Timed out probing SSH host '{ssh_host}'"))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -400,8 +460,10 @@ printf 'UNAME_S=%s\nUNAME_M=%s\nBIN_DIR=%s\nBIN_PATH=%s\nDATA_DIR=%s\nBIN_EXISTS
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let block = extract_sentinel_block(&stdout)
+        .map_err(|e| format!("Invalid SSH probe output from '{ssh_host}': {e}"))?;
     let mut kv = HashMap::new();
-    for line in stdout.lines() {
+    for line in block.lines() {
         if let Some((k, v)) = line.split_once('=') {
             kv.insert(k.trim().to_string(), v.trim().to_string());
         }
@@ -533,7 +595,9 @@ async fn upload_node_binary(
         shell_quote(remote_bin_path),
     );
     let mut cmd = build_base_ssh_command(ssh_host)?;
-    cmd.arg(&script)
+    cmd.arg("sh")
+        .arg("-c")
+        .arg(&script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -589,11 +653,12 @@ async fn launch_remote_node(
         .unwrap_or(86400);
     let target_ver = env!("CARGO_PKG_VERSION");
 
-    // Token is delivered via stdin (never CLI argv) and guarded by an atomic remote $DATA_DIR.lock.
+    // Delivered over SSH stdin (`sh -s`), never process argv, and guarded by atomic $DATA_DIR.lock.
     let script = format!(
         r#"set -e
 umask 077
-IFS= read -r HARBOR_TOK
+{IS_HARBOR_PID_SH}
+HARBOR_TOK={tok}
 DD={dd}
 DATA_PARENT=$(dirname "$DD")
 mkdir -p "$DATA_PARENT" "$DD"
@@ -621,11 +686,12 @@ if [ -s "$DD/daemon.json" ] && [ -s "$DD/auth.token" ]; then
   LIVE_PID=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$DD/daemon.json" | head -n1)
   LIVE_PORT=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$DD/daemon.json" | head -n1)
   LIVE_VER=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DD/daemon.json" | head -n1)
-  if [ -n "$LIVE_PID" ] && [ -n "$LIVE_PORT" ] && [ "$LIVE_VER" = "{ver}" ] && kill -0 "$LIVE_PID" 2>/dev/null; then
+  if [ -n "$LIVE_PID" ] && [ -n "$LIVE_PORT" ] && [ "$LIVE_VER" = "{ver}" ] && is_harbor_pid "$LIVE_PID"; then
     LIVE_TOK=$(cat "$DD/auth.token" 2>/dev/null || true)
     if [ -n "$LIVE_TOK" ]; then
-      printf 'TOKEN=%s\n' "$LIVE_TOK"
+      printf '{begin}\nTOKEN=%s\n' "$LIVE_TOK"
       cat "$DD/daemon.json"
+      printf '\n{end}\n'
       exit 0
     fi
   fi
@@ -638,8 +704,9 @@ nohup {bp} --mode node --host 127.0.0.1 --port 0 --data-dir "$DD" --auth-token-f
 j=0
 while [ "$j" -lt 80 ]; do
   if [ -s "$DD/daemon.json" ]; then
-    printf 'TOKEN=%s\n' "$HARBOR_TOK"
+    printf '{begin}\nTOKEN=%s\n' "$HARBOR_TOK"
     cat "$DD/daemon.json"
+    printf '\n{end}\n'
     exit 0
   fi
   j=$((j + 1))
@@ -648,15 +715,19 @@ done
 echo "Remote harbor-node did not emit daemon.json in time:" >&2
 cat "$DD/node.log" >&2 || true
 exit 1"#,
+        tok = shell_quote(token),
         dd = shell_quote(data_dir),
         bp = shell_quote(bin_path),
         idle = idle_secs,
         orphan = orphan_secs,
         ver = target_ver,
+        begin = HARBOR_SENTINEL_BEGIN,
+        end = HARBOR_SENTINEL_END,
     );
 
     let mut cmd = build_base_ssh_command(ssh_host)?;
-    cmd.arg(&script)
+    cmd.arg("sh")
+        .arg("-s")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -665,17 +736,19 @@ exit 1"#,
         .spawn()
         .map_err(|e| format!("Failed to launch harbor-node on '{ssh_host}': {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(format!("{token}\n").as_bytes())
+    let output = tokio::time::timeout(Duration::from_secs(20), async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).await.map_err(|e| {
+                format!("Failed writing launch script to ssh stdin for '{ssh_host}': {e}")
+            })?;
+        }
+        child
+            .wait_with_output()
             .await
-            .map_err(|e| format!("Failed writing auth token to ssh stdin for '{ssh_host}': {e}"))?;
-    }
-
-    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
-        .await
-        .map_err(|_| format!("Timed out launching harbor-node on '{ssh_host}'"))?
-        .map_err(|e| format!("Failed to launch harbor-node on '{ssh_host}': {e}"))?;
+            .map_err(|e| format!("Failed to launch harbor-node on '{ssh_host}': {e}"))
+    })
+    .await
+    .map_err(|_| format!("Timed out launching harbor-node on '{ssh_host}'"))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -686,9 +759,11 @@ exit 1"#,
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let block = extract_sentinel_block(&stdout)
+        .map_err(|e| format!("Invalid launch output from '{ssh_host}': {e}"))?;
     let mut resolved_token: Option<String> = None;
     let mut json_buf = String::new();
-    for line in stdout.lines() {
+    for line in block.lines() {
         if resolved_token.is_none()
             && let Some(tok) = line.strip_prefix("TOKEN=")
         {
@@ -817,5 +892,13 @@ mod tests {
         assert_eq!(normalize_arch("x86_64").unwrap(), "x86_64");
         assert_eq!(normalize_arch("arm64").unwrap(), "aarch64");
         assert!(normalize_arch("riscv64").is_err());
+    }
+
+    #[test]
+    fn extract_sentinel_block_strips_login_shell_noise() {
+        let noisy = "Welcome from .bashrc\nUNAME_S=fake\n__HARBOR_BEGIN__\nUNAME_S=Linux\nUNAME_M=x86_64\n__HARBOR_END__\nlogout\n";
+        let extracted = extract_sentinel_block(noisy).unwrap();
+        assert_eq!(extracted, "UNAME_S=Linux\nUNAME_M=x86_64");
+        assert!(extract_sentinel_block("no delimiters here").is_err());
     }
 }

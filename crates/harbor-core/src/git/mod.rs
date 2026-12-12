@@ -519,4 +519,50 @@ mod tests {
         assert_eq!(z_entry.old_content, "old-z\n");
         assert_eq!(z_entry.new_content, "new-z\n");
     }
+
+    #[tokio::test]
+    async fn commit_diff_includes_merge_commit_changes_via_first_parent() {
+        let dir = tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@harbor.dev"]);
+        run_git(&["config", "user.name", "Harbor Test"]);
+
+        std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "base"]);
+
+        run_git(&["checkout", "-b", "feat"]);
+        std::fs::write(dir.path().join("feat.txt"), "from-feat\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "add feat"]);
+
+        run_git(&["checkout", "main"]);
+        run_git(&["merge", "--no-ff", "feat", "-m", "merge feat"]);
+
+        let log = get_repo_log(dir.path(), ".", 5).await.unwrap();
+        let merge_hash = &log.commits[0].hash;
+        assert_eq!(log.commits[0].subject, "merge feat");
+
+        let commit_diff = get_commit_diff(dir.path(), ".", merge_hash).await.unwrap();
+        assert!(commit_diff.diff.contains("feat.txt"));
+        assert!(commit_diff.diff.contains("from-feat"));
+
+        let sdiff = get_structured_diff(dir.path(), ".", None, false, Some(merge_hash))
+            .await
+            .unwrap();
+        assert!(sdiff.files.iter().any(|f| f.path == "feat.txt"));
+    }
 }

@@ -376,15 +376,13 @@ pub struct RestartSessionRequest {
 }
 
 /// Response returned by `GET /node/discover` on a remote Harbor Node.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeDiscoverResponse {
     pub repos: Vec<GitRepoRef>,
 }
 
 /// Payload forwarded from Hub to a remote Harbor Node (`POST /node/sessions`).
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeCreateSessionRequest {
     pub session_id: Option<String>,
     pub project_id: String,
@@ -395,10 +393,8 @@ pub struct NodeCreateSessionRequest {
     pub cwd_rel: Option<String>,
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub role: Option<String>,
     pub cols: Option<u16>,
     pub rows: Option<u16>,
@@ -807,19 +803,17 @@ pub struct RuntimeStatusResponse {
 }
 
 /// Payload for `POST /api/hooks/agent` (L1 CLI lifecycle hook callback).
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHookRequest {
     pub generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub result: Option<TurnResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
 
     pub session_id: String,
     pub state: TurnState,

@@ -126,6 +126,13 @@ impl TunnelManager {
             }
         }
 
+        if std::net::TcpListener::bind(("127.0.0.1", forward.local_port)).is_err() {
+            return Err(format!(
+                "Local port {} is already in use by another process",
+                forward.local_port
+            ));
+        }
+
         let spec_arg = format!(
             "127.0.0.1:{}:127.0.0.1:{}",
             forward.local_port, forward.remote_port
@@ -328,26 +335,37 @@ impl TunnelManager {
     }
 }
 
+async fn read_forward_exit_error(
+    exit_status: std::process::ExitStatus,
+    child: &mut Child,
+) -> String {
+    let mut err_msg = format!("SSH port forward exited ({exit_status})");
+    if let Some(mut se) = child.stderr.take() {
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            AsyncReadExt::take(&mut se, 1024).read_to_end(&mut buf),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&buf).trim().to_string();
+        if !text.is_empty() {
+            err_msg = format_ssh_stderr_hint(&text, "Tunnel error");
+        }
+    }
+    err_msg
+}
+
 async fn wait_until_forward_ready(child: &mut Child, local_port: u16) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(Some(exit_status)) = child.try_wait() {
-            let mut err_msg = format!("SSH port forward exited ({exit_status})");
-            if let Some(mut se) = child.stderr.take() {
-                let mut buf = Vec::new();
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(200),
-                    AsyncReadExt::take(&mut se, 1024).read_to_end(&mut buf),
-                )
-                .await;
-                let text = String::from_utf8_lossy(&buf).trim().to_string();
-                if !text.is_empty() {
-                    err_msg = format_ssh_stderr_hint(&text, "Tunnel error");
-                }
-            }
-            return Err(err_msg);
+            return Err(read_forward_exit_error(exit_status, child).await);
         }
         if TcpStream::connect(("127.0.0.1", local_port)).await.is_ok() {
+            // Confirm ssh is still alive so another pre-existing listener cannot trigger a false positive.
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                return Err(read_forward_exit_error(exit_status, child).await);
+            }
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -388,5 +406,28 @@ mod tests {
             },
         );
         assert_eq!(mgr.active_ssh_hosts().await, vec!["[::1]:2222".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn start_forward_rejects_already_occupied_local_port() {
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let (tx, _rx) = broadcast::channel(8);
+        let mgr = TunnelManager::new(tx);
+        let err = mgr
+            .start_forward_for_target(
+                "p1",
+                None,
+                "gpu-box",
+                "/repo",
+                &PortForwardSpec {
+                    name: "web".into(),
+                    local_port: port,
+                    remote_port: 8080,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("already in use"), "got: {err}");
     }
 }

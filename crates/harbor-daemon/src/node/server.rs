@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::WebSocketUpgrade;
@@ -11,7 +11,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use chrono::Utc;
 use harbor_core::fs::{MAX_RAW_FILE_BYTES, MAX_WRITE_FILE_BYTES};
 use harbor_protocol::{
     AgentHookRequest, ApiError, FsListResponse, FsPasteImageResponse, FsQuickOpenResponse,
@@ -28,7 +27,7 @@ use tokio::task::JoinHandle;
 use tower_http::trace::TraceLayer;
 
 use crate::node_core::{NodeCore, NodeCoreErr};
-use crate::transport::{raw::serve_local_raw_file, ws::serve_ws};
+use crate::transport::ws::serve_ws;
 
 /// Configuration for `harbor-daemon --mode node`.
 #[derive(Debug, Clone, Default)]
@@ -44,7 +43,8 @@ pub struct NodeRuntime {
     pub core: NodeCore,
     auth_token: Option<String>,
     active_hub_ws: Arc<AtomicUsize>,
-    last_activity_ms: Arc<AtomicI64>,
+    last_activity_ms: Arc<AtomicU64>,
+    last_hub_seen_ms: Arc<AtomicU64>,
     idle_shutdown_secs: u64,
     orphan_timeout_secs: u64,
     shutdown_requested: Arc<AtomicBool>,
@@ -65,7 +65,8 @@ impl NodeRuntime {
             core,
             auth_token: config.auth_token,
             active_hub_ws: Arc::new(AtomicUsize::new(0)),
-            last_activity_ms: Arc::new(AtomicI64::new(Utc::now().timestamp_millis())),
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
+            last_hub_seen_ms: Arc::new(AtomicU64::new(0)),
             idle_shutdown_secs: config.idle_shutdown_secs,
             orphan_timeout_secs: config.orphan_timeout_secs,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
@@ -74,9 +75,23 @@ impl NodeRuntime {
         }
     }
 
+    fn monotonic_ms(&self) -> u64 {
+        self.core
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
     pub fn touch_activity(&self) {
         self.last_activity_ms
-            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+            .store(self.monotonic_ms(), Ordering::Relaxed);
+    }
+
+    pub fn touch_hub_activity(&self) {
+        let now = self.monotonic_ms();
+        self.last_activity_ms.store(now, Ordering::Relaxed);
+        self.last_hub_seen_ms.store(now, Ordering::Relaxed);
     }
 
     pub fn active_ws_count(&self) -> usize {
@@ -109,32 +124,38 @@ impl NodeRuntime {
                 }
                 let live_ptys = runtime.core.live_session_count();
                 let active_ws = runtime.active_ws_count();
-                if live_ptys > 0 || active_ws > 0 {
-                    runtime.touch_activity();
+                let now_ms = runtime.monotonic_ms();
+                if active_ws > 0 {
+                    runtime.touch_hub_activity();
                     continue;
                 }
-                let now_ms = Utc::now().timestamp_millis();
-                let last_ms = runtime.last_activity_ms.load(Ordering::Relaxed);
-                let idle_ms = now_ms.saturating_sub(last_ms) as u64;
-                if runtime.idle_shutdown_secs > 0
-                    && idle_ms >= runtime.idle_shutdown_secs.saturating_mul(1000)
-                {
-                    tracing::info!(
-                        idle_secs = idle_ms / 1000,
-                        "Harbor Node idle with 0 live PTYs and 0 Hub WS connections; shutting down cleanly"
-                    );
-                    runtime.trigger_shutdown();
-                    break;
+                if live_ptys > 0 {
+                    // Live PTY keeps idle_shutdown_secs at bay, but does NOT mask Hub orphan disconnect.
+                    runtime.touch_activity();
+                } else if runtime.idle_shutdown_secs > 0 {
+                    let last_ms = runtime.last_activity_ms.load(Ordering::Relaxed);
+                    let idle_ms = now_ms.saturating_sub(last_ms);
+                    if idle_ms >= runtime.idle_shutdown_secs.saturating_mul(1000) {
+                        tracing::info!(
+                            idle_secs = idle_ms / 1000,
+                            "Harbor Node idle with 0 live PTYs and 0 Hub WS connections; shutting down cleanly"
+                        );
+                        runtime.trigger_shutdown();
+                        break;
+                    }
                 }
-                if runtime.orphan_timeout_secs > 0
-                    && runtime.core.started_at.elapsed().as_secs() >= runtime.orphan_timeout_secs
-                {
-                    tracing::info!(
-                        uptime_secs = runtime.core.started_at.elapsed().as_secs(),
-                        "Harbor Node orphan timeout reached with 0 live PTYs; shutting down cleanly"
-                    );
-                    runtime.trigger_shutdown();
-                    break;
+                if runtime.orphan_timeout_secs > 0 {
+                    let last_hub_ms = runtime.last_hub_seen_ms.load(Ordering::Relaxed);
+                    let orphan_ms = now_ms.saturating_sub(last_hub_ms);
+                    if orphan_ms >= runtime.orphan_timeout_secs.saturating_mul(1000) {
+                        tracing::info!(
+                            orphan_secs = orphan_ms / 1000,
+                            live_ptys,
+                            "Harbor Node orphan timeout reached; shutting down cleanly"
+                        );
+                        runtime.trigger_shutdown();
+                        break;
+                    }
                 }
             }
         });
@@ -163,7 +184,7 @@ struct WsConnectionGuard {
 impl WsConnectionGuard {
     fn new(runtime: NodeRuntime) -> Self {
         runtime.active_hub_ws.fetch_add(1, Ordering::Relaxed);
-        runtime.touch_activity();
+        runtime.touch_hub_activity();
         Self { runtime }
     }
 }
@@ -171,7 +192,7 @@ impl WsConnectionGuard {
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
         self.runtime.active_hub_ws.fetch_sub(1, Ordering::Relaxed);
-        self.runtime.touch_activity();
+        self.runtime.touch_hub_activity();
     }
 }
 
@@ -218,7 +239,7 @@ async fn node_auth_middleware(
         }
     }
     if !is_public {
-        state.touch_activity();
+        state.touch_hub_activity();
     }
     next.run(req).await
 }
@@ -328,9 +349,11 @@ async fn node_fs_raw(
     headers: HeaderMap,
     Query(q): Query<NodeFsQuery>,
 ) -> Result<Response, NodeCoreErr> {
-    let root = state.core.resolve_root_dir(&q.root_path)?;
     let gallery = route.as_str().ends_with("/gallery-asset");
-    serve_local_raw_file(&root, &q.path, &headers, gallery).await
+    state
+        .core
+        .fs_raw(&q.root_path, &q.path, &headers, gallery)
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -667,7 +690,7 @@ async fn node_ws_handler(
 ) -> impl IntoResponse {
     ws.on_upgrade(move |socket| async move {
         let _guard = WsConnectionGuard::new(state.clone());
-        serve_ws(socket, state.core.clone(), None).await;
+        serve_ws(socket, std::sync::Arc::new(state.core.clone())).await;
     })
 }
 
@@ -830,5 +853,54 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orphan_timeout_fires_even_with_live_pty_when_no_hub_is_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = NodeRuntime::open_with_config(
+            dir.path().to_path_buf(),
+            "http://127.0.0.1:0".into(),
+            NodeServerConfig {
+                auth_token: None,
+                idle_shutdown_secs: 60,
+                orphan_timeout_secs: 1,
+            },
+        );
+        let mut rx = rt.subscribe_shutdown();
+        rt.spawn_idle_monitor();
+
+        let summary = rt
+            .core
+            .spawn_session(
+                crate::pty::SpawnSessionTarget {
+                    forced_session_id: None,
+                    node: NodeRef::Local,
+                    root_path: dir.path().to_string_lossy().into_owned(),
+                    forward_ssh_host: None,
+                    title_locked: false,
+                    repos: vec![],
+                    commands: vec![],
+                    forwards: vec![],
+                    parent_session_id: None,
+                    role: None,
+                },
+                serde_json::from_value(serde_json::json!({
+                    "project_id": "p",
+                    "command": "/bin/sh",
+                    "args": ["-c", "sleep 5"]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .is_ok(),
+            "orphan timeout should trigger when Hub is absent even with live PTY"
+        );
+        let _ = rt.core.kill_session(&summary.id);
     }
 }

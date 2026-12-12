@@ -50,6 +50,8 @@ enum Commands {
         #[arg(long)]
         result: Option<String>,
         #[arg(long)]
+        agent_session_id: Option<String>,
+        #[arg(long)]
         message: Option<String>,
         #[arg(long)]
         title: Option<String>,
@@ -250,10 +252,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             ProjectAction::Add { path, name } => {
+                let raw = std::path::Path::new(&path);
+                let resolved_path = if raw.is_absolute() {
+                    raw.to_path_buf()
+                } else {
+                    std::env::current_dir()?.join(raw)
+                };
                 let project = client
                     .register_project(&RegisterProjectRequest {
                         name,
-                        root_path: Some(path),
+                        root_path: Some(resolved_path.to_string_lossy().into_owned()),
                         node: Some(NodeRef::Local),
                         forward_ssh_host: None,
                     })
@@ -271,7 +279,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ProjectAction::Rm { id } => {
                 client.delete_project(&id).await?;
-                println!("Removed project {id}");
+                if cli.json {
+                    println!("{}", serde_json::json!({"ok": true, "id": id}));
+                } else {
+                    println!("Removed project {id}");
+                }
             }
         },
         Commands::Sessions { action } => match action {
@@ -342,7 +354,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             SessionAction::Kill { id } => {
                 client.kill_session(&id).await?;
-                println!("Terminated session {id}");
+                if cli.json {
+                    println!("{}", serde_json::json!({"ok": true, "id": id}));
+                } else {
+                    println!("Terminated session {id}");
+                }
             }
         },
         Commands::Hook {
@@ -352,6 +368,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             turn_id,
             request_id,
             result,
+            agent_session_id,
             message,
             title,
         } => {
@@ -366,6 +383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     turn_id,
                     request_id,
                     result: parsed_result,
+                    agent_session_id,
                     session_id: session,
                     state: parsed_state,
                     message,

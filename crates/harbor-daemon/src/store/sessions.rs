@@ -308,7 +308,7 @@ impl Store {
                 .ok()??;
             if let Some(raw) = facts_raw
                 && let Ok(facts) = serde_json::from_str::<SessionFacts>(&raw)
-                && facts.process == ProcessState::Stopped
+                && matches!(facts.process, ProcessState::Stopped | ProcessState::Exited)
                 && !facts.generation.starts_with("stored-")
             {
                 return None;
@@ -370,6 +370,42 @@ impl Store {
         .await?
     }
 
+    pub async fn update_agent_session_id(
+        &self,
+        id: &str,
+        agent_session_id: &str,
+    ) -> Result<bool, String> {
+        let id = id.to_string();
+        let agent_session_id = agent_session_id.to_string();
+        self.with_conn(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE sessions SET agent_session_id = ?1 WHERE id = ?2",
+                    params![agent_session_id, id],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(affected > 0)
+        })
+        .await?
+    }
+
+    pub async fn persisted_locked_remote_titles(&self) -> Vec<(String, String)> {
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, title FROM sessions WHERE title_locked = 1 AND node_kind != 'local' AND title != ''",
+            ) && let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            {
+                for item in rows.flatten() {
+                    out.push(item);
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     pub async fn is_session_title_locked(&self, id: &str) -> bool {
         let id = id.to_string();
         self.with_conn(move |conn| {
@@ -417,16 +453,28 @@ impl Store {
         .unwrap_or_default()
     }
 
-    pub async fn persisted_ssh_hosts_with_sessions(&self) -> Vec<String> {
+    /// Returns SSH hosts with non-archived sessions that may still be running or need startup recovery.
+    /// Excludes hosts whose sessions are all stopped, exited, or archived so idle remote nodes stay asleep.
+    pub async fn persisted_active_ssh_hosts(&self) -> Vec<String> {
         self.with_conn(|conn| {
             let mut set = HashSet::new();
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT DISTINCT node_target FROM sessions WHERE node_kind = 'ssh' AND node_target != ''",
-            ) && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+                "SELECT node_target, terminal_facts FROM sessions WHERE node_kind = 'ssh' AND node_target != '' AND archived = 0",
+            ) && let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
             {
-                for h in rows.flatten() {
+                for (h, facts_raw) in rows.flatten() {
                     let trimmed = h.trim().to_string();
-                    if !trimmed.is_empty() {
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let inactive = facts_raw
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<SessionFacts>(raw).ok())
+                        .is_some_and(|f| {
+                            matches!(f.process, ProcessState::Stopped | ProcessState::Exited)
+                                && !f.generation.starts_with("stored-")
+                        });
+                    if !inactive {
                         set.insert(trimmed);
                     }
                 }

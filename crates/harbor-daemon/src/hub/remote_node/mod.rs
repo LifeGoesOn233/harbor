@@ -7,4 +7,4 @@ pub use client::{RemoteNodeClient, normalize_endpoint};
 pub use manager::NodeManager;
 
 #[cfg(test)]
-pub use client::http_to_ws_url;
+pub use client::{RemoteNodeError, http_to_ws_url};

@@ -175,8 +175,24 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 }
 
 async fn runtime_status(State(state): State<AppState>) -> Json<RuntimeStatusResponse> {
-    let all_sessions = sessions::collect_all_sessions(&state, None).await;
-    let active_sessions: Vec<_> = all_sessions.into_iter().filter(|s| !s.archived).collect();
+    // Pure in-memory + SQLite aggregation: polling runtime status must never trigger SSH or remote HTTP.
+    let mut by_id: HashMap<String, harbor_protocol::SessionSummary> = HashMap::new();
+    for s in state.list_stored_sessions(None).await.unwrap_or_default() {
+        by_id.insert(s.id.clone(), s);
+    }
+    for s in state.nodes.all_cached_sessions() {
+        let archived = by_id.get(&s.id).is_some_and(|prev| prev.archived);
+        let mut merged = s;
+        merged.archived = archived;
+        by_id.insert(merged.id.clone(), merged);
+    }
+    for s in state.local_core.list_sessions(None) {
+        let archived = by_id.get(&s.id).is_some_and(|prev| prev.archived);
+        let mut merged = s;
+        merged.archived = archived;
+        by_id.insert(merged.id.clone(), merged);
+    }
+    let active_sessions: Vec<_> = by_id.into_values().filter(|s| !s.archived).collect();
 
     let total_session_count = active_sessions.len() as u32;
     let mut live_session_count = 0;
@@ -1973,6 +1989,90 @@ mod tests {
         assert_eq!(node_ok.status(), StatusCode::OK);
 
         node_runtime.shutdown();
+        state.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_hook_persists_agent_session_id_into_sqlite() {
+        let dir = std::env::temp_dir().join(format!("hb-hook-agent-sid-{}", Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let project = state
+            .register_project(RegisterProjectRequest {
+                name: Some("hook-sid".into()),
+                root_path: Some(ws.to_string_lossy().into_owned()),
+                node: Some(NodeRef::Local),
+                forward_ssh_host: None,
+            })
+            .await
+            .unwrap();
+
+        let app = build_router(state.clone());
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_id": project.id,
+                            "command": "/bin/sh",
+                            "args": ["-c", "sleep 5"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let body = to_bytes(create_res.into_body(), usize::MAX).await.unwrap();
+        let created: SessionSummary = serde_json::from_slice(&body).unwrap();
+
+        let hook_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hooks/agent")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "session_id": created.id,
+                            "generation": created.facts.generation,
+                            "state": "working",
+                            "agent_session_id": "claude-sid-42"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hook_res.status(), StatusCode::NO_CONTENT);
+
+        let uuid = Uuid::parse_str(&created.id).unwrap();
+        assert_eq!(
+            state
+                .local_core
+                .session_summary(uuid)
+                .unwrap()
+                .agent_session_id
+                .as_deref(),
+            Some("claude-sid-42")
+        );
+        let stored = state
+            .get_stored_session(&created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.agent_session_id.as_deref(), Some("claude-sid-42"));
+
         state.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }

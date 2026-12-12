@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -10,8 +11,8 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
 
 use super::client::{
-    PtyChannel, RemoteNodeClient, RemotePtyEvent, SharedPtyHub, SharedSessionGenerations,
-    SharedSessionRoutes, normalize_endpoint,
+    PtyChannel, RemoteNodeClient, RemotePtyEvent, SharedLockedTitles, SharedPtyHub,
+    SharedSessionGenerations, SharedSessionRoutes, normalize_endpoint,
 };
 
 const DEFAULT_OUTBOUND_QUEUE_CAP: usize = 512;
@@ -27,6 +28,7 @@ struct QueuedRemoteFrame {
 /// Drop guard releasing the subscriber refcount on `NodeManager`'s shared `pty_hub`.
 pub struct PtyUnsubGuard {
     session_id: Uuid,
+    epoch: u64,
     manager: NodeManager,
 }
 
@@ -34,7 +36,9 @@ impl Drop for PtyUnsubGuard {
     fn drop(&mut self) {
         let unsub_ep = {
             let mut hub = self.manager.pty_hub.lock().expect("pty hub lock");
-            if let Some(ch) = hub.get_mut(&self.session_id) {
+            if let Some(ch) = hub.get_mut(&self.session_id)
+                && ch.epoch == self.epoch
+            {
                 ch.active_subscribers = ch.active_subscribers.saturating_sub(1);
                 if ch.active_subscribers == 0 {
                     let prev_ep = ch.subscribed_endpoint.take();
@@ -47,27 +51,38 @@ impl Drop for PtyUnsubGuard {
                 None
             }
         };
-        if let Some(ep) = unsub_ep {
+        if let Some(ep) = unsub_ep
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let mgr = self.manager.clone();
             let sid = self.session_id;
-            let client = mgr.client_for_session(sid).or_else(|| {
-                mgr.clients
+            let op_lock = mgr.pty_op_lock(sid);
+            handle.spawn(async move {
+                let _op = op_lock.lock().await;
+                let still_active = mgr
+                    .pty_hub
                     .lock()
-                    .expect("node clients lock")
-                    .get(&ep)
-                    .cloned()
-            });
-            if let Some(c) = client
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                handle.spawn(async move {
+                    .expect("pty hub lock")
+                    .get(&sid)
+                    .is_some_and(|ch| ch.active_subscribers > 0);
+                if still_active {
+                    return;
+                }
+                let client = mgr.client_for_session(sid).or_else(|| {
+                    mgr.clients
+                        .lock()
+                        .expect("node clients lock")
+                        .get(&ep)
+                        .cloned()
+                });
+                if let Some(c) = client {
                     let _ = c
                         .send_control_event(WsClientEvent::UnsubscribeSession {
                             session_id: sid.to_string(),
                         })
                         .await;
-                });
-            }
+                }
+            });
         }
     }
 }
@@ -89,6 +104,9 @@ pub struct NodeManager {
     session_routes: SharedSessionRoutes,
     session_generations: SharedSessionGenerations,
     pty_hub: SharedPtyHub,
+    next_pty_epoch: Arc<AtomicU64>,
+    pty_op_locks: Arc<StdMutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    locked_titles: SharedLockedTitles,
     remote_senders: Arc<StdMutex<HashMap<Uuid, mpsc::Sender<QueuedRemoteFrame>>>>,
     state_notify: Arc<Notify>,
     events_tx: broadcast::Sender<harbor_protocol::WsServerEvent>,
@@ -121,6 +139,9 @@ impl NodeManager {
             session_routes: Arc::new(StdMutex::new(HashMap::new())),
             session_generations: Arc::new(StdMutex::new(HashMap::new())),
             pty_hub: Arc::new(StdMutex::new(HashMap::new())),
+            next_pty_epoch: Arc::new(AtomicU64::new(1)),
+            pty_op_locks: Arc::new(StdMutex::new(HashMap::new())),
+            locked_titles: Arc::new(StdMutex::new(HashMap::new())),
             remote_senders: Arc::new(StdMutex::new(HashMap::new())),
             state_notify: Arc::new(Notify::new()),
             events_tx,
@@ -166,6 +187,7 @@ impl NodeManager {
                     Arc::clone(&self.pty_hub),
                     Arc::clone(&self.session_routes),
                     Arc::clone(&self.session_generations),
+                    Arc::clone(&self.locked_titles),
                     Arc::clone(&self.state_notify),
                     self.outbound_capacity,
                 ))
@@ -197,6 +219,7 @@ impl NodeManager {
                 Arc::clone(&self.pty_hub),
                 Arc::clone(&self.session_routes),
                 Arc::clone(&self.session_generations),
+                Arc::clone(&self.locked_titles),
                 Arc::clone(&self.state_notify),
                 self.outbound_capacity,
             ));
@@ -398,51 +421,181 @@ impl NodeManager {
         map.get(&endpoint).cloned()
     }
 
+    fn pty_op_lock(&self, session_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        self.pty_op_locks
+            .lock()
+            .expect("pty op locks")
+            .entry(session_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn set_locked_title(&self, session_id: &str, title: Option<String>) {
+        {
+            let mut map = self.locked_titles.lock().expect("locked titles lock");
+            match &title {
+                Some(t) => {
+                    map.insert(session_id.to_owned(), t.clone());
+                }
+                None => {
+                    map.remove(session_id);
+                }
+            }
+        }
+        if let Some(new_title) = title {
+            let clients: Vec<Arc<RemoteNodeClient>> = self
+                .clients
+                .lock()
+                .expect("node clients lock")
+                .values()
+                .cloned()
+                .collect();
+            for c in clients {
+                let mut cache = c.snapshots.lock().expect("node snapshots");
+                if let Some(s) = cache.sessions.get_mut(session_id) {
+                    s.title = new_title.clone();
+                }
+            }
+        }
+    }
+
+    pub fn cached_session(&self, session_id: &str) -> Option<SessionSummary> {
+        let clients: Vec<Arc<RemoteNodeClient>> = self
+            .clients
+            .lock()
+            .expect("node clients lock")
+            .values()
+            .cloned()
+            .collect();
+        for c in clients {
+            if let Some(s) = c.cached_session(session_id) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    pub fn all_cached_sessions(&self) -> Vec<SessionSummary> {
+        let clients: Vec<Arc<RemoteNodeClient>> = self
+            .clients
+            .lock()
+            .expect("node clients lock")
+            .values()
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for c in clients {
+            for s in c.cached_sessions() {
+                if seen.insert(s.id.clone()) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    pub async fn evict_dead_endpoint(&self, endpoint: &str) {
+        let norm = normalize_endpoint(endpoint);
+        if norm.is_empty() {
+            return;
+        }
+        {
+            let mut routes = self.session_routes.lock().expect("session routes lock");
+            routes.retain(|_, ep| ep != &norm);
+        }
+        {
+            let mut hub = self.pty_hub.lock().expect("pty hub lock");
+            for ch in hub.values_mut() {
+                if ch.subscribed_endpoint.as_deref() == Some(norm.as_str()) {
+                    ch.subscribed_endpoint = None;
+                }
+            }
+        }
+        let removed = self
+            .clients
+            .lock()
+            .expect("node clients lock")
+            .remove(&norm);
+        if let Some(c) = removed {
+            c.shutdown().await;
+        }
+        let _ = self
+            .events_tx
+            .send(harbor_protocol::WsServerEvent::NodesChanged);
+        self.state_notify.notify_waiters();
+    }
+
     /// Subscribes a browser tab to `session_id` on `NodeManager`'s shared channel.
-    /// `subscribed_endpoint` is updated ONLY after `SubscribeSession` is committed to `out_tx`.
+    /// Serialized per session and epoch-guarded against concurrent drop cleanups.
+    #[cfg(test)]
     pub async fn subscribe_remote_pty(
         &self,
         session_id: Uuid,
         client: &RemoteNodeClient,
     ) -> Result<RemotePtySubscription, String> {
+        self.subscribe_remote_pty_from(session_id, None, client)
+            .await
+    }
+
+    /// Subscribes a browser tab starting at optional `from_offset` cursor for incremental catch-up.
+    pub async fn subscribe_remote_pty_from(
+        &self,
+        session_id: Uuid,
+        from_offset: Option<u64>,
+        client: &RemoteNodeClient,
+    ) -> Result<RemotePtySubscription, String> {
+        let op_lock = self.pty_op_lock(session_id);
+        let _op_guard = op_lock.lock().await;
         self.register_session(session_id, &client.endpoint);
-        let (initial_sync, snapshot, is_first_subscriber, live_rx, need_sub_from) = {
+        let (initial_sync, snapshot, is_first_subscriber, live_rx, need_sub_from, guard_epoch) = {
             let mut hub = self.pty_hub.lock().expect("pty hub lock");
             let ch = hub.entry(session_id).or_insert_with(PtyChannel::new);
             let is_first_subscriber = ch.active_subscribers == 0;
+            if is_first_subscriber {
+                ch.epoch = self.next_pty_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            let guard_epoch = ch.epoch;
             ch.active_subscribers += 1;
             let live_rx = ch.output_tx.subscribe();
             let need = if ch.subscribed_endpoint.as_deref() != Some(client.endpoint.as_str()) {
-                Some(ch.synced_offset)
+                Some(ch.synced_offset.or(from_offset))
             } else {
                 None
             };
-            if let Some(synced_off) = ch.synced_offset {
-                let snapshot = ch.snapshot_bytes();
-                let start_offset = synced_off.saturating_sub(snapshot.len() as u64);
-                let end_offset = synced_off.max(ch.target_end_offset);
+            if let Some((snap, start_offset, end_offset, reset)) = ch.slice_from(from_offset) {
                 (
-                    Some((start_offset, end_offset, false, true)),
-                    snapshot,
+                    Some((start_offset, end_offset, reset, !is_first_subscriber)),
+                    snap,
                     is_first_subscriber,
                     live_rx,
                     need,
+                    guard_epoch,
                 )
             } else {
-                (None, Bytes::new(), is_first_subscriber, live_rx, need)
+                (
+                    None,
+                    Bytes::new(),
+                    is_first_subscriber,
+                    live_rx,
+                    need,
+                    guard_epoch,
+                )
             }
         };
 
-        if let Some(from_offset) = need_sub_from {
+        if let Some(sub_offset) = need_sub_from {
             if let Err(err) = client
                 .send_control_event(WsClientEvent::SubscribeSession {
                     session_id: session_id.to_string(),
-                    from_offset,
+                    from_offset: sub_offset,
                 })
                 .await
             {
                 let mut hub = self.pty_hub.lock().expect("pty hub lock");
-                if let Some(ch) = hub.get_mut(&session_id) {
+                if let Some(ch) = hub.get_mut(&session_id)
+                    && ch.epoch == guard_epoch
+                {
                     ch.active_subscribers = ch.active_subscribers.saturating_sub(1);
                     if ch.active_subscribers == 0 {
                         hub.remove(&session_id);
@@ -451,7 +604,9 @@ impl NodeManager {
                 return Err(err);
             }
             let mut hub = self.pty_hub.lock().expect("pty hub lock");
-            if let Some(ch) = hub.get_mut(&session_id) {
+            if let Some(ch) = hub.get_mut(&session_id)
+                && ch.epoch == guard_epoch
+            {
                 ch.subscribed_endpoint = Some(client.endpoint.clone());
             }
         }
@@ -463,6 +618,7 @@ impl NodeManager {
             live_rx,
             guard: PtyUnsubGuard {
                 session_id,
+                epoch: guard_epoch,
                 manager: self.clone(),
             },
         })
@@ -647,6 +803,8 @@ async fn wait_for_ready_client(
     let deadline = tokio::time::Instant::now() + REMOTE_RECONNECT_INPUT_TIMEOUT;
     loop {
         let notified = mgr.state_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !mgr.has_session_route(session_id) {
             return Err((
                 "remote_disconnected",
@@ -1663,5 +1821,222 @@ mod tests {
         mgr.shutdown_all().await;
         srv1.abort();
         srv2.abort();
+    }
+
+    #[test]
+    fn normalize_endpoint_returns_empty_for_blank_input() {
+        assert_eq!(normalize_endpoint(""), "");
+        assert_eq!(normalize_endpoint("   /  "), "");
+    }
+
+    #[tokio::test]
+    async fn drop_followed_by_immediate_resubscribe_preserves_stream_and_ignores_late_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let events_seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_clone = events_seen.clone();
+
+        let app = Router::new()
+            .route(
+                "/node/sessions",
+                get(|| async { Json(Vec::<SessionSummary>::new()) }),
+            )
+            .route(
+                "/node/ws",
+                get(move |ws: WebSocketUpgrade| {
+                    let seen_clone = seen_clone.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let hello = serde_json::to_string(&WsServerEvent::Hello {
+                                version: "test".into(),
+                                protocol_version: PROTOCOL_VERSION,
+                            })
+                            .unwrap();
+                            let _ = socket
+                                .send(axum::extract::ws::Message::Text(hello.into()))
+                                .await;
+                            while let Some(Ok(msg)) = socket.next().await {
+                                if let axum::extract::ws::Message::Text(txt) = msg
+                                    && let Ok(evt) = serde_json::from_str::<WsClientEvent>(&txt)
+                                {
+                                    match evt {
+                                        WsClientEvent::SubscribeSession { session_id, .. } => {
+                                            seen_clone.lock().unwrap().push("sub".into());
+                                            if let Ok(uuid) = Uuid::parse_str(&session_id) {
+                                                let sync = serde_json::to_string(
+                                                    &WsServerEvent::PtySync {
+                                                        session_id,
+                                                        start_offset: 0,
+                                                        end_offset: 5,
+                                                        reset: false,
+                                                        already_attached: false,
+                                                    },
+                                                )
+                                                .unwrap();
+                                                let _ = socket
+                                                    .send(axum::extract::ws::Message::Text(
+                                                        sync.into(),
+                                                    ))
+                                                    .await;
+                                                let frame = encode_pty_output_frame(uuid, b"HELLO");
+                                                let _ = socket
+                                                    .send(axum::extract::ws::Message::Binary(frame))
+                                                    .await;
+                                            }
+                                        }
+                                        WsClientEvent::UnsubscribeSession { session_id } => {
+                                            seen_clone.lock().unwrap().push("unsub".into());
+                                            if let Ok(uuid) = Uuid::parse_str(&session_id) {
+                                                // Emit late frames after unsub to ensure no zombie channel is created.
+                                                let late = encode_pty_output_frame(uuid, b"ZOMBIE");
+                                                let _ = socket
+                                                    .send(axum::extract::ws::Message::Binary(late))
+                                                    .await;
+                                            }
+                                        }
+                                        WsClientEvent::Ping { .. } => {}
+                                    }
+                                }
+                            }
+                        })
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (tx, _) = broadcast::channel(8);
+        let mgr = NodeManager::new(tx);
+        let client = mgr.client_for(&endpoint);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !client.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let sid = Uuid::new_v4();
+        let sub1 = mgr.subscribe_remote_pty(sid, &client).await.unwrap();
+        drop(sub1);
+        let mut sub2 = mgr.subscribe_remote_pty(sid, &client).await.unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match sub2.live_rx.recv().await.unwrap() {
+                    RemotePtyEvent::Chunk(b) => break b,
+                    RemotePtyEvent::Sync { .. } => continue,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.as_ref(), b"HELLO");
+
+        // Second subscriber arriving after initial output with from_offset slices only the delta.
+        let sub3 = mgr
+            .subscribe_remote_pty_from(sid, Some(2), &client)
+            .await
+            .unwrap();
+        assert_eq!(sub3.initial_sync, Some((2, 5, false, true)));
+        assert_eq!(sub3.snapshot.as_ref(), b"LLO");
+        drop(sub3);
+        drop(sub2);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !events_seen.lock().unwrap().iter().any(|s| s == "unsub") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(mgr.pty_hub.lock().unwrap().get(&sid).is_none());
+
+        mgr.shutdown_all().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_client_observes_immediate_readiness() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/node/sessions",
+                get(|| async { Json(Vec::<SessionSummary>::new()) }),
+            )
+            .route(
+                "/node/ws",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        let hello = serde_json::to_string(&WsServerEvent::Hello {
+                            version: "test".into(),
+                            protocol_version: PROTOCOL_VERSION,
+                        })
+                        .unwrap();
+                        let _ = socket
+                            .send(axum::extract::ws::Message::Text(hello.into()))
+                            .await;
+                        while let Some(Ok(_)) = socket.next().await {}
+                    })
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (tx, _) = broadcast::channel(8);
+        let mgr = NodeManager::new(tx);
+        let sid = Uuid::new_v4();
+        let _client = mgr.client_for(&endpoint);
+        mgr.register_session(sid, &endpoint);
+        let ready = tokio::time::timeout(Duration::from_secs(3), wait_for_ready_client(&mgr, sid))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ready.is_ready());
+
+        mgr.shutdown_all().await;
+        server.abort();
+    }
+
+    #[test]
+    fn remote_node_error_preserves_client_and_503_status_codes() {
+        use super::super::RemoteNodeError;
+        use axum::http::StatusCode;
+
+        let err400 = RemoteNodeError::Http {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            code: "invalid_path".into(),
+            message: "bad dir".into(),
+        };
+        let (st, body) = err400.into_api_err("fallback");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0.code, "invalid_path");
+
+        let err503 = RemoteNodeError::Http {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            code: "pty_queue_full".into(),
+            message: "full".into(),
+        };
+        assert_eq!(err503.clone().into_status_message(), (503, "full".into()));
+        assert_eq!(
+            err503.into_api_err("fallback").0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let err500 = RemoteNodeError::Http {
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            code: "".into(),
+            message: "boom".into(),
+        };
+        let (st500, b500) = err500.into_api_err("fallback");
+        assert_eq!(st500, StatusCode::BAD_GATEWAY);
+        assert_eq!(b500.0.code, "fallback");
+
+        let tr = RemoteNodeError::Transport("conn refused".into());
+        assert_eq!(tr.into_api_err("fallback").0, StatusCode::BAD_GATEWAY);
     }
 }

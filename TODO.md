@@ -26,19 +26,19 @@
 
 ### 阶段二 · 后端传输层、节点生命周期与 Git / Store 架构收口
 
-- [ ] **统一 Hub↔Browser / Hub↔Node 终端流协议与传输层解耦（架构 + P0/P1）**
+- [x] **统一 Hub↔Browser / Hub↔Node 终端流协议与传输层解耦（架构 + P0/P1）**
   - 消除 [transport/ws.rs](crates/harbor-daemon/src/transport/ws.rs) 对 `AppState` / `hub::remote_node` 的反向引用，抽离清晰的终端流调度协调层，恢复单向分层依赖；
   - 配合前端实现带 `from_offset` 的重连续传与显式 `reset` 边界语义，根治浏览器 WS 每次重连叠加整段 2 MiB scrollback 的重复输出（[pty.rs](crates/harbor-daemon/src/pty.rs)、[transport/ws.rs](crates/harbor-daemon/src/transport/ws.rs)）；
   - 重构 [manager.rs](crates/harbor-daemon/src/hub/remote_node/manager.rs) 的 `wait_for_ready_client`，在检查 `is_ready()` 前 `tokio::pin!(notified); notified.as_mut().enable()` 彻底消除 lost wakeup；
   - 重构远端 PTY 订阅生命周期，消除 `PtyUnsubGuard::drop` 异步退订与 `subscribe_remote_pty` 竞态、晚到帧重建 2 MiB 僵尸 `PtyChannel` 泄漏（[client.rs](crates/harbor-daemon/src/hub/remote_node/client.rs)、[manager.rs](crates/harbor-daemon/src/hub/remote_node/manager.rs)）以及 `forward_pty_chunks` 忽略 `Lagged` 引起的 `synced_offset` 漂移；
   - 将 WS 路径里的 SSH 引导移出主读取循环异步执行，避免慢速远端建连冻结心跳与其他会话。
-- [ ] **收敛远端 Node 生命周期、空闲回收与协议/边界收口（架构 + P0/P1）**
+- [x] **收敛远端 Node 生命周期、空闲回收与协议/边界收口（架构 + P0/P1）**
   - 修复 [node/server.rs](crates/harbor-daemon/src/node/server.rs) 空闲监控改用单调时钟（消除 NTP 回拨导致 `i64 -> u64` 下溢误杀），并正确区分“无活 PTY 空闲停机”与“真孤儿超时（含活 PTY 长期失联）”；
   - 解耦 `GET /api/runtime/status`（[routes/mod.rs](crates/harbor-daemon/src/routes/mod.rs)）与 `persisted_ssh_hosts_with_sessions()`（[store/sessions.rs](crates/harbor-daemon/src/store/sessions.rs)、[routes/sessions.rs](crates/harbor-daemon/src/routes/sessions.rs)）：列表与状态轮询只读内存节点快照与持久化元数据，不得隐式唤醒已停止/归档会话对应的 SSH 主机，保证空闲停机策略生效且离线主机不阻塞 4s；
   - 加固 [ssh_bootstrap.rs](crates/harbor-daemon/src/hub/ssh_bootstrap.rs)：隧道重建失败及时清理 `session_routes` 失效 endpoint；远端数据目录按版本隔离（`v<ver>`）；隔离非 POSIX 登录 Shell（`fish`/`csh`）与 `.bashrc` stdout 噪声并避免 PID 复用误判；
   - 修复短命远端会话及 [state.rs](crates/harbor-daemon/src/state.rs) 广播 `Lagged` 丢失 `Exited`/退出码，以及已锁定标题的远端会话被 OSC 覆盖；
   - 完成 `NodeCore` 与协议边界收口：[routes/fs.rs](crates/harbor-daemon/src/routes/fs.rs) raw 文件入口统一经 `NodeCore::resolve_root_dir`；为 Phase 2 预留 `AgentHookRequest.agent_session_id` 及 Node→Hub 同步（[harbor-protocol/src/lib.rs](crates/harbor-protocol/src/lib.rs)）；[export_ts.rs](crates/harbor-protocol/src/bin/export_ts.rs) 仅导出前端公开 DTO，移出 Hub↔Node 内部类型（`AgentHookRequest`、`NodeCreateSessionRequest`、`NodeDiscoverResponse`）。
-- [ ] **Git 执行器、SQLite 事务与控制面 / CLI 健壮性（P1/P2）**
+- [x] **Git 执行器、SQLite 事务与控制面 / CLI 健壮性（P1/P2）**
   - [git/diff.rs](crates/harbor-core/src/git/diff.rs)：`git diff-tree` 补 `-m --first-parent` 修复合并提交文件列表为空；`read_git_objects_batch` 超时先 `child.kill()` 再等 `write_task`；
   - [discovery.rs](crates/harbor-core/src/discovery.rs)：`discover_project_repos` 跳过越界符号链接，避免单条坏软链拖垮整个工作区 Git 状态；
   - [store/projects.rs](crates/harbor-daemon/src/store/projects.rs) 多语句写操作包裹进事务；[store/sessions.rs](crates/harbor-daemon/src/store/sessions.rs) 允许单独删除来自已下线远端主机的已退出会话；

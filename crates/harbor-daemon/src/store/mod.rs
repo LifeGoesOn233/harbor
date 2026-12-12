@@ -409,4 +409,106 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[tokio::test]
+    async fn persisted_active_ssh_hosts_and_exited_kill_owner_filter_correctly() {
+        let dir = std::env::temp_dir().join(format!("hb-store-ssh-active-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("test.db")).unwrap();
+        let p = store
+            .insert_project_with_locations("ssh-filter", Vec::new())
+            .await
+            .unwrap();
+
+        let make_ssh = |id: &str, host: &str, proc: ProcessState, archived: bool| SessionSummary {
+            facts: SessionFacts {
+                generation: format!("gen-{id}"),
+                seq: 1,
+                process: proc,
+                turn: TurnState::Unknown,
+                source: TurnSource::None,
+                exit_code: if proc == ProcessState::Exited {
+                    Some(0)
+                } else {
+                    None
+                },
+                turn_id: None,
+                request_id: None,
+                last_turn_outcome: None,
+                activity: None,
+            },
+            capabilities: SessionCapabilities::for_target(
+                &NodeRef::Ssh {
+                    ssh_host: host.into(),
+                },
+                None,
+            ),
+            id: id.into(),
+            project_id: p.id.clone(),
+            title: id.into(),
+            workload: SessionWorkload::Shell,
+            node: NodeRef::Ssh {
+                ssh_host: host.into(),
+            },
+            forward_ssh_host: None,
+            root_path: "/srv/app".into(),
+            preset_id: Some("shell".into()),
+            command: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: "/srv/app".into(),
+            repos: Vec::new(),
+            commands: Vec::new(),
+            forwards: Vec::new(),
+            archived,
+            agent_session_id: None,
+            parent_session_id: None,
+            role: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        store
+            .upsert_session(&make_ssh(
+                "s-run",
+                "host-running",
+                ProcessState::Running,
+                false,
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_session(&make_ssh(
+                "s-arch",
+                "host-archived",
+                ProcessState::Running,
+                true,
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_session(&make_ssh(
+                "s-exit",
+                "host-exited",
+                ProcessState::Exited,
+                false,
+            ))
+            .await
+            .unwrap();
+        store
+            .upsert_session(&make_ssh(
+                "s-stop",
+                "host-stopped",
+                ProcessState::Stopped,
+                false,
+            ))
+            .await
+            .unwrap();
+
+        let hosts = store.persisted_active_ssh_hosts().await;
+        assert_eq!(hosts, vec!["host-running".to_string()]);
+        assert!(store.remote_owner_for_kill("s-run").await.is_some());
+        assert!(store.remote_owner_for_kill("s-exit").await.is_none());
+        assert!(store.remote_owner_for_kill("s-stop").await.is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -125,7 +125,15 @@ pub async fn get_commit_diff(
     let repo_dir = resolve_repo_dir(project_root, repo_rel_path)?;
     let hash = validate_commit_hash(commit_hash)?;
     let mut cmd = git_cmd(&repo_dir);
-    cmd.args(["show", "--no-color", "--stat", "--patch", hash]);
+    cmd.args([
+        "show",
+        "--no-color",
+        "-m",
+        "--first-parent",
+        "--stat",
+        "--patch",
+        hash,
+    ]);
     let (success, stdout, stderr, truncated) =
         run_git_capped(cmd, MAX_DIFF_BYTES, DEFAULT_GIT_TIMEOUT).await?;
 
@@ -337,11 +345,15 @@ async fn read_git_objects_batch(
         };
 
         let res = tokio::time::timeout(DEFAULT_GIT_TIMEOUT, read_fut).await;
-        let _ = write_task.await;
         let batch_out = match res {
-            Ok(r) => r?,
+            Ok(r) => {
+                let _ = write_task.await;
+                r?
+            }
             Err(_) => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
+                write_task.abort();
                 return Err(CoreError::Git("git cat-file --batch timed out".into()));
             }
         };
@@ -454,6 +466,8 @@ pub async fn get_structured_diff(
         ns_cmd.args([
             "diff-tree",
             "--no-commit-id",
+            "-m",
+            "--first-parent",
             "-r",
             "--root",
             "-M",
@@ -470,6 +484,8 @@ pub async fn get_structured_diff(
         num_cmd.args([
             "diff-tree",
             "--no-commit-id",
+            "-m",
+            "--first-parent",
             "-r",
             "--root",
             "-M",

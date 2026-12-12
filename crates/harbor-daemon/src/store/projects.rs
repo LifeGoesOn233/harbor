@@ -124,25 +124,28 @@ impl Store {
         self.with_conn(move |conn| {
             let project_id = Uuid::new_v4().to_string();
             let created_at = Utc::now().to_rfc3339();
-            let next_sort_order: i64 = conn
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let next_sort_order: i64 = tx
                 .query_row(
                     "SELECT COALESCE(MIN(sort_order), 1) - 1 FROM projects",
                     [],
                     |row| row.get(0),
                 )
                 .unwrap_or(0);
-            conn.execute(
+            tx.execute(
                 "INSERT INTO projects (id, name, pinned, sort_order, created_at) VALUES (?1, ?2, 0, ?3, ?4)",
                 params![&project_id, &name, next_sort_order, &created_at],
             )
             .map_err(|e| e.to_string())?;
 
             for loc in &locations {
-                insert_or_update_location_conn(conn, &project_id, loc, &created_at)?;
+                insert_or_update_location_conn(&tx, &project_id, loc, &created_at)?;
             }
 
-            load_project_conn(conn, &project_id)?
-                .ok_or_else(|| "Failed to reload created project".to_string())
+            let created = load_project_conn(&tx, &project_id)?
+                .ok_or_else(|| "Failed to reload created project".to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(created)
         })
         .await?
     }
@@ -208,13 +211,15 @@ impl Store {
     pub async fn reorder_projects(&self, project_ids: &[String]) -> Result<(), String> {
         let ids = project_ids.to_vec();
         self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
             for (idx, pid) in ids.iter().enumerate() {
-                conn.execute(
+                tx.execute(
                     "UPDATE projects SET sort_order = ?1 WHERE id = ?2",
                     params![idx as i64, pid],
                 )
                 .map_err(|e| e.to_string())?;
             }
+            tx.commit().map_err(|e| e.to_string())?;
             Ok(())
         })
         .await?
@@ -223,16 +228,18 @@ impl Store {
     pub async fn delete_project_rows(&self, id: &str) -> Result<bool, String> {
         let id = id.to_string();
         self.with_conn(move |conn| {
-            conn.execute("DELETE FROM sessions WHERE project_id = ?1", params![&id])
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM sessions WHERE project_id = ?1", params![&id])
                 .map_err(|e| e.to_string())?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM project_locations WHERE project_id = ?1",
                 params![&id],
             )
             .map_err(|e| e.to_string())?;
-            let affected = conn
+            let affected = tx
                 .execute("DELETE FROM projects WHERE id = ?1", params![&id])
                 .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
             Ok(affected > 0)
         })
         .await?

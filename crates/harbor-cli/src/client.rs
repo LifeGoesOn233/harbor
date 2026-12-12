@@ -21,6 +21,15 @@ struct DiscoveredManifest {
     port: u16,
 }
 
+fn format_host_for_url(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Resolves the target Hub base URL with priority:
 /// explicit `--daemon-url` / `HARBOR_DAEMON_URL` -> `<data_dir>/daemon.json` -> default loopback.
 pub fn resolve_daemon_url(explicit: Option<&str>, data_dir: &Path) -> String {
@@ -39,7 +48,7 @@ pub fn resolve_daemon_url(explicit: Option<&str>, data_dir: &Path) -> String {
             .map(str::trim)
             .filter(|h| !h.is_empty() && *h != "0.0.0.0" && *h != "::")
             .unwrap_or("127.0.0.1");
-        return format!("http://{host}:{}", parsed.port);
+        return format!("http://{}:{}", format_host_for_url(host), parsed.port);
     }
 
     format!("http://{DEFAULT_DAEMON_HOST}:{DEFAULT_DAEMON_PORT}")
@@ -289,6 +298,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolve_daemon_url(None, &dir), "http://127.0.0.1:51234");
+        std::fs::write(dir.join("daemon.json"), r#"{"host":"::1","port":51235}"#).unwrap();
+        assert_eq!(resolve_daemon_url(None, &dir), "http://[::1]:51235");
         assert_eq!(
             resolve_daemon_url(Some("http://10.0.0.9:4747/"), &dir),
             "http://10.0.0.9:4747"

@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use axum::Json;
+use axum::http::StatusCode;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use harbor_protocol::{
@@ -30,6 +33,9 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn normalize_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
@@ -51,16 +57,7 @@ pub fn http_to_ws_url(endpoint: &str, path_suffix: &str) -> String {
 
 /// Multiplexed event pushed through `PtyChannel` so remote `PtySync` boundaries stay strictly
 /// ordered relative to `Chunk` bytes for every browser subscriber.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RemotePtyEvent {
-    Sync {
-        start_offset: u64,
-        end_offset: u64,
-        reset: bool,
-        already_attached: bool,
-    },
-    Chunk(Bytes),
-}
+pub(crate) use crate::transport::ws::WsPtyEvent as RemotePtyEvent;
 
 /// Shared session-keyed remote PTY stream state managed by `NodeManager` so SSH tunnel/client
 /// replacement never strands open browser subscribers or duplicates scrollback history.
@@ -68,6 +65,7 @@ pub(crate) struct PtyChannel {
     pub scrollback: VecDeque<u8>,
     pub output_tx: broadcast::Sender<RemotePtyEvent>,
     pub active_subscribers: usize,
+    pub epoch: u64,
     pub subscribed_endpoint: Option<String>,
     pub synced_offset: Option<u64>,
     pub target_end_offset: u64,
@@ -80,6 +78,7 @@ impl PtyChannel {
             scrollback: VecDeque::with_capacity(64 * 1024),
             output_tx,
             active_subscribers: 0,
+            epoch: 0,
             subscribed_endpoint: None,
             synced_offset: None,
             target_end_offset: 0,
@@ -103,6 +102,21 @@ impl PtyChannel {
         }
     }
 
+    pub fn apply_sync(&mut self, start_offset: u64, end_offset: u64, reset: bool) {
+        if reset {
+            self.scrollback.clear();
+            self.synced_offset = Some(start_offset);
+        } else if let Some(prev) = self.synced_offset {
+            if start_offset != prev {
+                self.scrollback.clear();
+                self.synced_offset = Some(start_offset);
+            }
+        } else {
+            self.synced_offset = Some(start_offset);
+        }
+        self.target_end_offset = end_offset;
+    }
+
     pub fn snapshot_bytes(&self) -> Bytes {
         let mut out = Vec::with_capacity(self.scrollback.len());
         let (a, b) = self.scrollback.as_slices();
@@ -110,11 +124,100 @@ impl PtyChannel {
         out.extend_from_slice(b);
         Bytes::from(out)
     }
+
+    /// Slices cached scrollback relative to `from_offset`, returning `(bytes, start, end, reset)`.
+    pub fn slice_from(&self, from_offset: Option<u64>) -> Option<(Bytes, u64, u64, bool)> {
+        let end_offset = self.synced_offset?;
+        let base_offset = end_offset.saturating_sub(self.scrollback.len() as u64);
+        let logical_end = end_offset.max(self.target_end_offset);
+        match from_offset {
+            None => Some((self.snapshot_bytes(), base_offset, logical_end, false)),
+            Some(off) if off >= base_offset && off <= end_offset => {
+                let skip = (off - base_offset) as usize;
+                let mut out = Vec::with_capacity(self.scrollback.len().saturating_sub(skip));
+                for &b in self.scrollback.iter().skip(skip) {
+                    out.push(b);
+                }
+                Some((Bytes::from(out), off, logical_end, false))
+            }
+            Some(_) => Some((self.snapshot_bytes(), base_offset, logical_end, true)),
+        }
+    }
 }
 
 pub(crate) type SharedPtyHub = Arc<StdMutex<HashMap<Uuid, PtyChannel>>>;
 pub(crate) type SharedSessionRoutes = Arc<StdMutex<HashMap<Uuid, String>>>;
 pub(crate) type SharedSessionGenerations = Arc<StdMutex<HashMap<Uuid, String>>>;
+pub(crate) type SharedLockedTitles = Arc<StdMutex<HashMap<String, String>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteNodeError {
+    Http {
+        status: StatusCode,
+        code: String,
+        message: String,
+    },
+    Transport(String),
+}
+
+impl RemoteNodeError {
+    pub fn into_api_err(self, fallback_code: &str) -> (StatusCode, Json<ApiError>) {
+        match self {
+            Self::Http {
+                status,
+                code,
+                message,
+            } => {
+                let exposed =
+                    if status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE {
+                        status
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                let c = if code.is_empty() {
+                    fallback_code.to_owned()
+                } else {
+                    code
+                };
+                (exposed, Json(ApiError { code: c, message }))
+            }
+            Self::Transport(message) => (
+                StatusCode::BAD_GATEWAY,
+                Json(ApiError {
+                    code: fallback_code.to_owned(),
+                    message,
+                }),
+            ),
+        }
+    }
+
+    pub fn into_status_message(self) -> (u16, String) {
+        match self {
+            Self::Http {
+                status, message, ..
+            } => {
+                let code = if status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE
+                {
+                    status.as_u16()
+                } else {
+                    502
+                };
+                (code, message)
+            }
+            Self::Transport(message) => (502, message),
+        }
+    }
+}
+
+impl fmt::Display for RemoteNodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http { message, .. } | Self::Transport(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for RemoteNodeError {}
 
 pub(crate) struct OutboundItem {
     pub msg: TungsteniteMsg,
@@ -207,6 +310,7 @@ pub struct RemoteNodeClient {
     control_task: Mutex<Option<JoinHandle<()>>>,
     pub(crate) snapshots: Arc<StdMutex<NodeSnapshots>>,
     session_generations: SharedSessionGenerations,
+    locked_titles: SharedLockedTitles,
     snapshot_requests: Arc<Mutex<()>>,
 }
 
@@ -220,8 +324,9 @@ impl RemoteNodeClient {
         auth_token: Option<&str>,
         snapshots_task: &StdMutex<NodeSnapshots>,
         generations_task: &StdMutex<HashMap<Uuid, String>>,
+        locked_titles: &SharedLockedTitles,
         events_tx: &broadcast::Sender<WsServerEvent>,
-    ) -> Result<(), String> {
+    ) -> Result<(), RemoteNodeError> {
         let _request = control_requests.lock().await;
         let old_projects: HashSet<_> = snapshots_task
             .lock()
@@ -237,6 +342,7 @@ impl RemoteNodeClient {
             auth_token,
             snapshots_task,
             generations_task,
+            locked_titles,
         )
         .await?;
         let mut projects = old_projects;
@@ -256,6 +362,7 @@ impl RemoteNodeClient {
         pty_hub: SharedPtyHub,
         session_routes: SharedSessionRoutes,
         session_generations: SharedSessionGenerations,
+        locked_titles: SharedLockedTitles,
         state_notify: Arc<Notify>,
         outbound_capacity: usize,
     ) -> Self {
@@ -286,6 +393,7 @@ impl RemoteNodeClient {
         let control_ssh = ssh_host.clone();
         let snapshots_task = snapshots.clone();
         let generations_task = Arc::clone(&session_generations);
+        let locked_titles_task = Arc::clone(&locked_titles);
         let connected_task = Arc::clone(&connected);
         let ready_task = Arc::clone(&ready_for_input);
         let notify_task = Arc::clone(&state_notify);
@@ -453,6 +561,7 @@ impl RemoteNodeClient {
                     control_auth.as_deref(),
                     &snapshots_task,
                     &generations_task,
+                    &locked_titles_task,
                     &events_tx,
                 )
                 .await
@@ -502,6 +611,7 @@ impl RemoteNodeClient {
                                 control_auth.as_deref(),
                                 &snapshots_task,
                                 &generations_task,
+                                &locked_titles_task,
                                 &events_tx,
                             )
                             .await
@@ -570,9 +680,12 @@ impl RemoteNodeClient {
                                     {
                                         let chunk = bin.slice(17..);
                                         let mut hub = pty_hub.lock().expect("pty hub lock");
-                                        let ch = hub.entry(uuid).or_insert_with(PtyChannel::new);
-                                        ch.append(&chunk);
-                                        let _ = ch.output_tx.send(RemotePtyEvent::Chunk(chunk));
+                                        if let Some(ch) = hub.get_mut(&uuid)
+                                            && ch.active_subscribers > 0
+                                        {
+                                            ch.append(&chunk);
+                                            let _ = ch.output_tx.send(RemotePtyEvent::Chunk(chunk));
+                                        }
                                     }
                                 }
                                 Some(Ok(TungsteniteMsg::Text(txt))) => {
@@ -587,18 +700,17 @@ impl RemoteNodeClient {
                                             && let Ok(uuid) = Uuid::parse_str(session_id)
                                         {
                                             let mut hub = pty_hub.lock().expect("pty hub lock");
-                                            let ch = hub.entry(uuid).or_insert_with(PtyChannel::new);
-                                            if reset {
-                                                ch.scrollback.clear();
+                                            if let Some(ch) = hub.get_mut(&uuid)
+                                                && ch.active_subscribers > 0
+                                            {
+                                                ch.apply_sync(start_offset, end_offset, reset);
+                                                let _ = ch.output_tx.send(RemotePtyEvent::Sync {
+                                                    start_offset,
+                                                    end_offset,
+                                                    reset,
+                                                    already_attached,
+                                                });
                                             }
-                                            ch.synced_offset = Some(start_offset);
-                                            ch.target_end_offset = end_offset;
-                                            let _ = ch.output_tx.send(RemotePtyEvent::Sync {
-                                                start_offset,
-                                                end_offset,
-                                                reset,
-                                                already_attached,
-                                            });
                                             continue;
                                         }
                                         if matches!(evt, WsServerEvent::ResyncRequired) {
@@ -610,6 +722,7 @@ impl RemoteNodeClient {
                                                 control_auth.as_deref(),
                                                 &snapshots_task,
                                                 &generations_task,
+                                                &locked_titles_task,
                                                 &events_tx,
                                             )
                                             .await
@@ -648,6 +761,13 @@ impl RemoteNodeClient {
                                             }
                                         }
                                         match evt {
+                                            WsServerEvent::SessionTitleChanged {
+                                                ref session_id,
+                                                ..
+                                            } if locked_titles_task
+                                                .lock()
+                                                .expect("locked titles lock")
+                                                .contains_key(session_id) => {}
                                             WsServerEvent::SessionStateChanged { .. }
                                             | WsServerEvent::SessionTitleChanged { .. }
                                             | WsServerEvent::SessionNotification { .. } => {
@@ -716,6 +836,7 @@ impl RemoteNodeClient {
             last_error,
             snapshots,
             session_generations,
+            locked_titles,
             snapshot_requests,
             control_task: Mutex::new(Some(task)),
         }
@@ -757,6 +878,15 @@ impl RemoteNodeClient {
         self.last_error.lock().expect("node error lock").clone()
     }
 
+    pub fn cached_session(&self, id: &str) -> Option<SessionSummary> {
+        self.snapshots
+            .lock()
+            .expect("node snapshots")
+            .sessions
+            .get(id)
+            .cloned()
+    }
+
     pub fn cached_sessions(&self) -> Vec<SessionSummary> {
         self.snapshots
             .lock()
@@ -781,36 +911,43 @@ impl RemoteNodeClient {
         }
     }
 
-    async fn decode_api_error(res: reqwest::Response) -> String {
-        let status = res.status();
+    async fn decode_api_error(res: reqwest::Response) -> RemoteNodeError {
+        let raw_status = res.status();
+        let status = StatusCode::from_u16(raw_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         if let Ok(err) = res.json::<ApiError>().await
             && !err.message.is_empty()
         {
-            return err.message;
+            return RemoteNodeError::Http {
+                status,
+                code: err.code,
+                message: err.message,
+            };
         }
-        format!("Remote node returned HTTP {status}")
+        RemoteNodeError::Http {
+            status,
+            code: String::new(),
+            message: format!("Remote node returned HTTP {raw_status}"),
+        }
     }
 
-    pub async fn discover(&self, root_path: &str) -> Result<NodeDiscoverResponse, String> {
+    pub async fn discover(&self, root_path: &str) -> Result<NodeDiscoverResponse, RemoteNodeError> {
         let req = self
             .http
             .get(format!("{}/node/discover", self.endpoint))
             .query(&[("root_path", root_path)])
             .timeout(Duration::from_secs(3));
-        let res = self
-            .apply_auth(req)
-            .send()
-            .await
-            .map_err(|e| format!("Node '{}' unreachable: {e}", self.endpoint))?;
+        let res = self.apply_auth(req).send().await.map_err(|e| {
+            RemoteNodeError::Transport(format!("Node '{}' unreachable: {e}", self.endpoint))
+        })?;
         if !res.status().is_success() {
             return Err(Self::decode_api_error(res).await);
         }
         res.json::<NodeDiscoverResponse>()
             .await
-            .map_err(|e| format!("Invalid discover payload: {e}"))
+            .map_err(|e| RemoteNodeError::Transport(format!("Invalid discover payload: {e}")))
     }
 
-    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String> {
+    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, RemoteNodeError> {
         let _request = self.snapshot_requests.lock().await;
         Self::fetch_sessions(
             &self.http,
@@ -819,6 +956,7 @@ impl RemoteNodeClient {
             self.auth_token.as_deref(),
             &self.snapshots,
             &self.session_generations,
+            &self.locked_titles,
         )
         .await
     }
@@ -841,7 +979,8 @@ impl RemoteNodeClient {
         auth_token: Option<&str>,
         snapshots: &StdMutex<NodeSnapshots>,
         session_generations: &StdMutex<HashMap<Uuid, String>>,
-    ) -> Result<Vec<SessionSummary>, String> {
+        locked_titles: &SharedLockedTitles,
+    ) -> Result<Vec<SessionSummary>, RemoteNodeError> {
         let mut req = http
             .get(format!("{endpoint}/node/sessions"))
             .timeout(Duration::from_secs(3));
@@ -851,23 +990,27 @@ impl RemoteNodeClient {
         let res = req
             .send()
             .await
-            .map_err(|e| format!("Node sessions failed: {e}"))?;
+            .map_err(|e| RemoteNodeError::Transport(format!("Node sessions failed: {e}")))?;
         if !res.status().is_success() {
             return Err(Self::decode_api_error(res).await);
         }
         let mut sessions = res
             .json::<Vec<SessionSummary>>()
             .await
-            .map_err(|e| format!("Invalid sessions response: {e}"))?;
+            .map_err(|e| RemoteNodeError::Transport(format!("Invalid sessions response: {e}")))?;
         let resolved_node = Self::resolved_node_ref(endpoint, ssh_host);
         for s in &mut sessions {
             s.node = resolved_node.clone();
             s.capabilities =
                 SessionCapabilities::for_target(&s.node, s.forward_ssh_host.as_deref());
         }
+        let locked = locked_titles.lock().expect("locked titles lock").clone();
         {
             let mut cache = snapshots.lock().expect("node snapshots");
             for s in &mut sessions {
+                if let Some(locked_title) = locked.get(&s.id) {
+                    s.title = locked_title.clone();
+                }
                 cache.reconcile(s);
             }
             cache.sessions = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
@@ -884,27 +1027,34 @@ impl RemoteNodeClient {
     pub async fn spawn_session(
         &self,
         req: NodeCreateSessionRequest,
-    ) -> Result<SessionSummary, String> {
+    ) -> Result<SessionSummary, RemoteNodeError> {
         let _request = self.snapshot_requests.lock().await;
         let http_req = self
             .http
             .post(format!("{}/node/sessions", self.endpoint))
             .json(&req);
-        let res = self
-            .apply_auth(http_req)
-            .send()
-            .await
-            .map_err(|e| format!("Node create session failed: {e}"))?;
+        let res =
+            self.apply_auth(http_req).send().await.map_err(|e| {
+                RemoteNodeError::Transport(format!("Node create session failed: {e}"))
+            })?;
         if !res.status().is_success() {
             return Err(Self::decode_api_error(res).await);
         }
-        let mut summary = res
-            .json::<SessionSummary>()
-            .await
-            .map_err(|e| format!("Invalid created session response: {e}"))?;
+        let mut summary = res.json::<SessionSummary>().await.map_err(|e| {
+            RemoteNodeError::Transport(format!("Invalid created session response: {e}"))
+        })?;
         summary.node = Self::resolved_node_ref(&self.endpoint, self.ssh_host.as_deref());
         summary.capabilities =
             SessionCapabilities::for_target(&summary.node, summary.forward_ssh_host.as_deref());
+        if let Some(locked_title) = self
+            .locked_titles
+            .lock()
+            .expect("locked titles lock")
+            .get(&summary.id)
+            .cloned()
+        {
+            summary.title = locked_title;
+        }
         {
             let mut cache = self.snapshots.lock().expect("node snapshots");
             cache.reconcile(&mut summary);
@@ -914,16 +1064,18 @@ impl RemoteNodeClient {
         Ok(summary)
     }
 
-    pub async fn kill_session(&self, id: Uuid) -> Result<(bool, Option<SessionSummary>), String> {
+    pub async fn kill_session(
+        &self,
+        id: Uuid,
+    ) -> Result<(bool, Option<SessionSummary>), RemoteNodeError> {
         let _request = self.snapshot_requests.lock().await;
         let http_req = self
             .http
             .delete(format!("{}/node/sessions/{id}", self.endpoint));
-        let res = self
-            .apply_auth(http_req)
-            .send()
-            .await
-            .map_err(|e| format!("Node delete session failed: {e}"))?;
+        let res =
+            self.apply_auth(http_req).send().await.map_err(|e| {
+                RemoteNodeError::Transport(format!("Node delete session failed: {e}"))
+            })?;
         if res.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok((false, None));
         }
@@ -938,11 +1090,15 @@ impl RemoteNodeClient {
         let summary = res
             .json()
             .await
-            .map_err(|e| format!("Invalid stopped session: {e}"))?;
+            .map_err(|e| RemoteNodeError::Transport(format!("Invalid stopped session: {e}")))?;
         Ok((true, Some(summary)))
     }
 
-    pub async fn paste_session(&self, id: Uuid, req: &PasteSessionRequest) -> Result<(), String> {
+    pub async fn paste_session(
+        &self,
+        id: Uuid,
+        req: &PasteSessionRequest,
+    ) -> Result<(), RemoteNodeError> {
         let http_req = self
             .http
             .post(format!("{}/node/sessions/{id}/paste", self.endpoint))
@@ -951,14 +1107,14 @@ impl RemoteNodeClient {
             .apply_auth(http_req)
             .send()
             .await
-            .map_err(|e| format!("Node paste failed: {e}"))?;
+            .map_err(|e| RemoteNodeError::Transport(format!("Node paste failed: {e}")))?;
         if !res.status().is_success() {
             return Err(Self::decode_api_error(res).await);
         }
         Ok(())
     }
 
-    pub async fn apply_hook(&self, req: &AgentHookRequest) -> Result<bool, String> {
+    pub async fn apply_hook(&self, req: &AgentHookRequest) -> Result<bool, RemoteNodeError> {
         let http_req = self
             .http
             .post(format!("{}/node/hooks/agent", self.endpoint))
@@ -967,7 +1123,7 @@ impl RemoteNodeClient {
             .apply_auth(http_req)
             .send()
             .await
-            .map_err(|e| format!("Node hook failed: {e}"))?;
+            .map_err(|e| RemoteNodeError::Transport(format!("Node hook failed: {e}")))?;
         if res.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(false);
         }

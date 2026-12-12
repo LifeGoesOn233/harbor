@@ -638,6 +638,14 @@ impl PtyManager {
         if req.state == TurnState::Unknown {
             return Ok(());
         }
+        if let Some(agent_sid) = req
+            .agent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            m.agent_session_id = Some(agent_sid.to_owned());
+        }
         if !m
             .tracker
             .accepts(req.state, req.turn_id.as_deref(), req.request_id.as_deref())
@@ -1364,6 +1372,7 @@ mod tests {
             turn_id: Some(tid.into()),
             request_id: None,
             result: None,
+            agent_session_id: None,
             session_id: id.to_string(),
             state: TurnState::Working,
             message: None,
@@ -1374,6 +1383,7 @@ mod tests {
             turn_id: Some(tid.into()),
             request_id: None,
             result: Some(TurnResult::Failed),
+            agent_session_id: None,
             session_id: id.to_string(),
             state: TurnState::Ended,
             message: None,

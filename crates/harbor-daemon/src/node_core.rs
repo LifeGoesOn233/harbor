@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use axum::Json;
+use axum::extract::ws::Message as WsMessage;
 use axum::http::StatusCode;
+use bytes::Bytes;
 use harbor_core::discovery::discover_project_repos;
 use harbor_core::fs::{LocalWorkspaceFs, save_pasted_image};
 use harbor_core::git::{
@@ -21,10 +23,13 @@ use harbor_protocol::{
     NodeDiscoverResponse, NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse,
     SessionSummary, SessionTailResponse, WsServerEvent,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::pty::{PtyManager, PtySubscription, PtyWriteError, SpawnSessionTarget};
+use crate::transport::ws::{
+    WsBoxFuture, WsPtyError, WsPtyStream, WsPtySubscription, WsSessionBackend,
+};
 use crate::turn::TurnTransition;
 
 pub type NodeCoreErr = (StatusCode, Json<ApiError>);
@@ -122,6 +127,17 @@ impl NodeCore {
             .read_file(rel_path)
             .await
             .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))
+    }
+
+    pub async fn fs_raw(
+        &self,
+        raw_root: &str,
+        rel_path: &str,
+        headers: &axum::http::HeaderMap,
+        gallery: bool,
+    ) -> Result<axum::response::Response, NodeCoreErr> {
+        let root = self.resolve_root_dir(raw_root)?;
+        crate::transport::raw::serve_local_raw_file(&root, rel_path, headers, gallery).await
     }
 
     pub async fn fs_files(
@@ -577,5 +593,74 @@ impl NodeCore {
 
     pub fn shutdown(&self) {
         self.pty.kill_all_sessions();
+    }
+}
+
+impl From<PtyWriteError> for WsPtyError {
+    fn from(err: PtyWriteError) -> Self {
+        match err {
+            PtyWriteError::NotFound => Self::NotFound,
+            PtyWriteError::QueueFull => Self::QueueFull,
+            PtyWriteError::Timeout => Self::Timeout,
+            PtyWriteError::Closed => Self::Closed,
+            PtyWriteError::Io(msg) => Self::Internal(msg),
+        }
+    }
+}
+
+impl WsSessionBackend for NodeCore {
+    fn subscribe_events(&self) -> broadcast::Receiver<WsServerEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn subscribe_pty(
+        &self,
+        session_id: Uuid,
+        from_offset: Option<u64>,
+    ) -> WsBoxFuture<'_, Result<WsPtySubscription, WsPtyError>> {
+        Box::pin(async move {
+            let sub = self
+                .subscribe_pty_from(session_id, from_offset)
+                .ok_or(WsPtyError::NotFound)?;
+            Ok(WsPtySubscription {
+                initial_sync: Some((
+                    sub.start_offset,
+                    sub.end_offset,
+                    sub.reset,
+                    sub.already_attached,
+                )),
+                snapshot: sub.snapshot,
+                is_first_subscriber: !sub.already_attached,
+                stream: WsPtyStream::Bytes(sub.live_rx),
+                guard: None,
+            })
+        })
+    }
+
+    fn write_pty(
+        &self,
+        session_id: Uuid,
+        _raw_frame: Bytes,
+        payload: Bytes,
+        _err_tx: mpsc::Sender<WsMessage>,
+    ) -> WsBoxFuture<'_, Result<(), WsPtyError>> {
+        Box::pin(async move {
+            self.try_write_pty_input(session_id, &payload)
+                .map_err(WsPtyError::from)
+        })
+    }
+
+    fn resize_pty(
+        &self,
+        session_id: Uuid,
+        cols: u16,
+        rows: u16,
+        _raw_frame: Bytes,
+        _err_tx: mpsc::Sender<WsMessage>,
+    ) -> WsBoxFuture<'_, Result<(), WsPtyError>> {
+        Box::pin(async move {
+            self.resize_pty(session_id, cols, rows)
+                .map_err(WsPtyError::from)
+        })
     }
 }

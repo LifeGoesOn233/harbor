@@ -13,9 +13,10 @@ use crate::CoreResult;
 /// - Multi-repo composite folders and bare-repo worktree collections such as
 ///   `~/ws/projects/proj-a/{repo-a-worktree, repo-b-worktree}`
 pub fn discover_project_repos(root: &Path) -> CoreResult<Vec<GitRepoRef>> {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut repos = Vec::new();
 
-    if let Some(root_repo) = inspect_git_dir(root, ".")? {
+    if let Some(root_repo) = inspect_git_dir(root, ".").ok().flatten() {
         repos.push(root_repo);
     }
 
@@ -29,7 +30,8 @@ pub fn discover_project_repos(root: &Path) -> CoreResult<Vec<GitRepoRef>> {
                     return None;
                 }
                 let path = e.path();
-                if path.is_dir() {
+                let canon = fs::canonicalize(&path).ok()?;
+                if canon.starts_with(&canonical_root) && canon.is_dir() {
                     Some((name, path))
                 } else {
                     None
@@ -40,7 +42,7 @@ pub fn discover_project_repos(root: &Path) -> CoreResult<Vec<GitRepoRef>> {
         child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (name, path) in child_dirs {
-            if let Some(child_repo) = inspect_git_dir(&path, &name)? {
+            if let Some(child_repo) = inspect_git_dir(&path, &name).ok().flatten() {
                 repos.push(child_repo);
             }
         }
@@ -77,7 +79,9 @@ fn inspect_git_dir(dir: &Path, rel_path: &str) -> CoreResult<Option<GitRepoRef>>
 
     if dot_git.is_file() {
         // Git worktree or submodule pointer file: `gitdir: <path>`
-        let pointer = fs::read_to_string(&dot_git)?;
+        let Ok(pointer) = fs::read_to_string(&dot_git) else {
+            return Ok(None);
+        };
         let git_dir = parse_gitdir_pointer(dir, &pointer);
         let branch = git_dir.as_deref().and_then(read_head_branch);
         let common_git_dir = git_dir
@@ -216,5 +220,28 @@ mod tests {
         assert_eq!(repos[1].rel_path, "repo-b-worktree");
         assert_eq!(repos[1].branch.as_deref(), Some("main"));
         assert!(repos[1].is_worktree);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_out_of_root_symlink_and_ignores_broken_git_pointer() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_repo = outside.path().join("outside-repo");
+        fs::create_dir_all(outside_repo.join(".git")).unwrap();
+
+        let proj = tempfile::tempdir().unwrap();
+        let valid_repo = proj.path().join("valid-repo");
+        fs::create_dir_all(valid_repo.join(".git")).unwrap();
+        fs::write(valid_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        std::os::unix::fs::symlink(&outside_repo, proj.path().join("linked-outside")).unwrap();
+
+        let broken_child = proj.path().join("broken-worktree");
+        fs::create_dir_all(&broken_child).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/git-target", broken_child.join(".git")).unwrap();
+
+        let repos = discover_project_repos(proj.path()).unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].rel_path, "valid-repo");
     }
 }

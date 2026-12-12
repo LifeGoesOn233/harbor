@@ -86,6 +86,8 @@ pub fn guess_mime_type(rel_path: &str) -> &'static str {
     }
 }
 
+static PASTE_IMAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Saves a pasted/dropped clipboard image under `/tmp/harbor-paste/<session_id>/`
 /// so temporary screenshots never pollute the user's Git repository.
 pub async fn save_pasted_image(
@@ -135,7 +137,8 @@ pub async fn save_pasted_image(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let file_path = dir.join(format!("paste-{stamp}.{ext}"));
+    let seq = PASTE_IMAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_path = dir.join(format!("paste-{stamp}-{seq}.{ext}"));
     tokio::fs::write(&file_path, bytes).await?;
     Ok(file_path.to_string_lossy().into_owned())
 }
@@ -481,9 +484,17 @@ mod tests {
         let saved = save_pasted_image("sess-123", "image/png", png_bytes)
             .await
             .unwrap();
+        let saved2 = save_pasted_image("sess-123", "image/png", png_bytes)
+            .await
+            .unwrap();
+        assert_ne!(
+            saved, saved2,
+            "concurrent/same-ms pastes must produce distinct files"
+        );
         assert!(saved.ends_with(".png"));
         assert_eq!(tokio::fs::read(&saved).await.unwrap(), png_bytes);
         let _ = tokio::fs::remove_file(&saved).await;
+        let _ = tokio::fs::remove_file(&saved2).await;
     }
 
     #[test]

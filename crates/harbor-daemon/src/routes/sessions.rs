@@ -125,8 +125,8 @@ pub(super) async fn collect_all_sessions(
             .or_insert(live);
     }
 
-    // Best-effort ensure persisted SSH nodes are tunneled without cancelling on timeout.
-    let ssh_hosts = state.store.persisted_ssh_hosts_with_sessions().await;
+    // Best-effort ensure persisted active SSH nodes are tunneled without waking stopped/archived ones.
+    let ssh_hosts = state.store.persisted_active_ssh_hosts().await;
     if !ssh_hosts.is_empty() {
         let _ = join_all(ssh_hosts.into_iter().map(|host| async move {
             let _ = state
@@ -364,6 +364,22 @@ pub(super) async fn spawn_resolved_session(
         }
     }
 
+    let custom_title_locked = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
+    let lock_remote_title = if !matches!(&node, NodeRef::Local) {
+        custom_title_locked
+            || if let Some(id) = forced_id {
+                state.is_session_title_locked(&id.to_string()).await
+            } else {
+                false
+            }
+    } else {
+        false
+    };
+
     let summary = match &node {
         NodeRef::Local => {
             let canonical = validate_local_dir(&raw_path).map_err(|(code, msg)| {
@@ -431,7 +447,7 @@ pub(super) async fn spawn_resolved_session(
                     rows: req.rows,
                 })
                 .await
-                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_spawn_error", msg))?;
+                .map_err(|e| e.into_api_err("node_spawn_error"))?;
             summary.commands = commands.clone();
             summary.forwards = forwards.clone();
             summary.node = NodeRef::Ssh { ssh_host: host };
@@ -470,7 +486,7 @@ pub(super) async fn spawn_resolved_session(
                     rows: req.rows,
                 })
                 .await
-                .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_spawn_error", msg))?;
+                .map_err(|e| e.into_api_err("node_spawn_error"))?;
             summary.commands = commands.clone();
             summary.forwards = forwards.clone();
             summary.node = NodeRef::RemoteDaemon {
@@ -526,11 +542,27 @@ pub(super) async fn spawn_resolved_session(
         return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg));
     }
 
-    if let Ok(id) = Uuid::parse_str(&summary.id)
-        && let Some(live) = state.local_core.session_summary(id)
+    if lock_remote_title && !matches!(summary.node, NodeRef::Local) {
+        state
+            .nodes
+            .set_locked_title(&summary.id, Some(summary.title.clone()));
+    }
+
+    let latest_live = match &summary.node {
+        NodeRef::Local => Uuid::parse_str(&summary.id)
+            .ok()
+            .and_then(|id| state.local_core.session_summary(id)),
+        NodeRef::RemoteDaemon { .. } | NodeRef::Ssh { .. } => {
+            state.nodes.cached_session(&summary.id)
+        }
+    };
+    let mut summary = summary;
+    if let Some(live) = latest_live
         && live.facts.process != ProcessState::Running
         && summary.facts.generation == live.facts.generation
+        && live.facts.seq >= summary.facts.seq
     {
+        summary.facts = live.facts.clone();
         state.persist_terminal_facts(&summary.id, &live.facts);
     }
 
@@ -595,7 +627,7 @@ async fn kill_live_session(
         let killed = client
             .kill_session(uuid)
             .await
-            .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_pty_error", msg))?;
+            .map_err(|e| e.into_api_err("node_pty_error"))?;
         state.nodes.unregister_session(uuid);
         return Ok(killed);
     }
@@ -700,7 +732,8 @@ pub(super) async fn restart_session(
     {
         (None, Some(resume_args.clone()))
     } else if matched_preset.is_some() {
-        (None, None)
+        let custom_args = (!prev.args.is_empty()).then(|| prev.args.clone());
+        (None, custom_args)
     } else {
         (Some(prev.command.clone()), Some(prev.args.clone()))
     };
@@ -759,6 +792,7 @@ pub(super) async fn update_session(
         if let Ok(uuid) = Uuid::parse_str(&id) {
             let _ = state.local_core.rename_session(uuid, title.clone(), true);
         }
+        state.nodes.set_locked_title(&id, Some(title.clone()));
         summary.title = title;
     }
 
@@ -866,7 +900,7 @@ pub(super) async fn paste_session(
         .paste_session(uuid, &req)
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|msg| api_err(StatusCode::BAD_GATEWAY, "node_paste_error", msg))
+        .map_err(|e| e.into_api_err("node_paste_error"))
 }
 
 pub(super) async fn tail_session(
@@ -940,13 +974,43 @@ pub(super) async fn agent_hook(
         )
     })?;
     if state.local_core.apply_hook_uuid(uuid, &req).is_ok() {
+        if let Some(agent_sid) = req
+            .agent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = state
+                .store
+                .update_agent_session_id(&req.session_id, agent_sid)
+                .await;
+        }
         return Ok(StatusCode::NO_CONTENT);
     }
     if let Some(client) = state.nodes.client_for_session(uuid) {
         match client.apply_hook(&req).await {
-            Ok(true) => return Ok(StatusCode::NO_CONTENT),
+            Ok(true) => {
+                if let Some(agent_sid) = req
+                    .agent_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    {
+                        let mut cache = client.snapshots.lock().expect("node snapshots");
+                        if let Some(s) = cache.sessions.get_mut(&req.session_id) {
+                            s.agent_session_id = Some(agent_sid.to_owned());
+                        }
+                    }
+                    let _ = state
+                        .store
+                        .update_agent_session_id(&req.session_id, agent_sid)
+                        .await;
+                }
+                return Ok(StatusCode::NO_CONTENT);
+            }
             Ok(false) => {}
-            Err(msg) => return Err(api_err(StatusCode::BAD_GATEWAY, "node_hook_error", msg)),
+            Err(err) => return Err(err.into_api_err("node_hook_error")),
         }
     }
     Err(api_err(
