@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { SessionFacts, SessionSummary } from "../generated";
-import { mergeMonotonicFacts, mergeSessionSnapshot } from "./sessionSync";
+import {
+  SupersededGenerationTracker,
+  mergeMonotonicFacts,
+  mergeSessionSnapshot,
+} from "./sessionSync";
 
 function makeFacts(overrides?: Partial<SessionFacts>): SessionFacts {
   return {
@@ -104,5 +108,20 @@ describe("sessionSync", () => {
 
     const newerGeneration = makeFacts({ generation: "g2", seq: 0, process: "running" });
     expect(mergeMonotonicFacts(exited, newerGeneration)).toEqual(newerGeneration);
+  });
+
+  it("rejects delayed stopped facts from superseded generations", () => {
+    const superseded = new SupersededGenerationTracker();
+    const g1Running = makeFacts({ generation: "g1", seq: 2, process: "running" });
+    const g2Running = makeFacts({ generation: "g2", seq: 0, process: "running" });
+    const merged = mergeMonotonicFacts(g1Running, g2Running, { sessionId: "s1", superseded });
+    expect(merged).toEqual(g2Running);
+    expect(superseded.isSuperseded("s1", "g1")).toBe(true);
+
+    // Delayed event or snapshot from superseded g1 must never revert g2 back to stopped.
+    const lateG1Stopped = makeFacts({ generation: "g1", seq: 99, process: "stopped" });
+    expect(mergeMonotonicFacts(g2Running, lateG1Stopped, { sessionId: "s1", superseded })).toEqual(
+      g2Running,
+    );
   });
 });

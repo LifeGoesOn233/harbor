@@ -142,8 +142,22 @@ export const RightSidebar = memo(function RightSidebar({
 
   const activeContextRef = useRef<string | null>(contextKey);
   activeContextRef.current = contextKey;
+  const contextAbortRef = useRef<AbortController | null>(null);
+  const repoLogsLoadingRef = useRef<Set<string>>(new Set());
   const lastRequestedTabSeqRef = useRef(0);
   const feedbackTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    contextAbortRef.current?.abort();
+    const controller = new AbortController();
+    contextAbortRef.current = controller;
+    return () => {
+      controller.abort();
+      if (contextAbortRef.current === controller) {
+        contextAbortRef.current = null;
+      }
+    };
+  }, [contextKey]);
 
   useEffect(() => {
     const timers = feedbackTimersRef.current;
@@ -175,21 +189,24 @@ export const RightSidebar = memo(function RightSidebar({
     async (relPath: string, opts?: { silent?: boolean }) => {
       if (!sessionId || !contextKey || !supportsFsList) return;
       const requestKey = contextKey;
+      const signal = contextAbortRef.current?.signal;
       if (relPath === "" && !opts?.silent) setLoadingRoot(true);
       setFsError(null);
       try {
-        const res = await harborApi.listSessionFiles(sessionId, relPath);
-        if (activeContextRef.current !== requestKey) return;
+        const res = await harborApi.listSessionFiles(sessionId, relPath, signal);
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setDirMap((prev) => {
           const next = { ...prev, [relPath]: res.entries };
           updateCache(requestKey, { dirMap: next });
           return next;
         });
       } catch (err) {
-        if (activeContextRef.current !== requestKey) return;
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setFsError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (relPath === "" && activeContextRef.current === requestKey) setLoadingRoot(false);
+        if (relPath === "" && !signal?.aborted && activeContextRef.current === requestKey) {
+          setLoadingRoot(false);
+        }
       }
     },
     [sessionId, contextKey, supportsFsList, updateCache],
@@ -202,18 +219,19 @@ export const RightSidebar = memo(function RightSidebar({
         return;
       }
       const requestKey = contextKey;
+      const signal = contextAbortRef.current?.signal;
       if (!opts?.silent) setGitLoading(true);
       setGitError(null);
       try {
-        const res = await harborApi.getSessionGitStatus(sessionId);
-        if (activeContextRef.current !== requestKey) return;
+        const res = await harborApi.getSessionGitStatus(sessionId, signal);
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setGitRepos(res.repos);
         updateCache(requestKey, { gitRepos: res.repos, hasLoadedGit: true });
       } catch (err) {
-        if (activeContextRef.current !== requestKey) return;
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setGitError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (activeContextRef.current === requestKey) setGitLoading(false);
+        if (!signal?.aborted && activeContextRef.current === requestKey) setGitLoading(false);
       }
     },
     [sessionId, contextKey, supportsGit, updateCache],
@@ -223,7 +241,10 @@ export const RightSidebar = memo(function RightSidebar({
     async (repoRelPath: string, opts?: { force?: boolean }) => {
       if (!sessionId || !contextKey || !supportsGit) return;
       const requestKey = contextKey;
-      if (!opts?.force && repoLogs[repoRelPath]?.loading) return;
+      const loadingKey = repoStateKey(requestKey, repoRelPath);
+      if (!opts?.force && repoLogsLoadingRef.current.has(loadingKey)) return;
+      repoLogsLoadingRef.current.add(loadingKey);
+      const signal = contextAbortRef.current?.signal;
       setRepoLogs((prev) => ({
         ...prev,
         [repoRelPath]: {
@@ -234,14 +255,14 @@ export const RightSidebar = memo(function RightSidebar({
         },
       }));
       try {
-        const res = await harborApi.getSessionGitLog(sessionId, repoRelPath, 12);
-        if (activeContextRef.current !== requestKey) return;
+        const res = await harborApi.getSessionGitLog(sessionId, repoRelPath, 12, signal);
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setRepoLogs((prev) => ({
           ...prev,
           [repoRelPath]: { commits: res.commits, loading: false, loaded: true, error: null },
         }));
       } catch (err) {
-        if (activeContextRef.current !== requestKey) return;
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setRepoLogs((prev) => ({
           ...prev,
           [repoRelPath]: {
@@ -251,6 +272,8 @@ export const RightSidebar = memo(function RightSidebar({
             error: formatGitErr(err),
           },
         }));
+      } finally {
+        repoLogsLoadingRef.current.delete(loadingKey);
       }
     },
     [sessionId, contextKey, supportsGit],
@@ -260,6 +283,7 @@ export const RightSidebar = memo(function RightSidebar({
     async (repoRelPath: string) => {
       if (!sessionId || !contextKey || !supportsGit) return;
       const requestKey = contextKey;
+      const signal = contextAbortRef.current?.signal;
       setRepoBranches((prev) => ({
         ...prev,
         [repoRelPath]: {
@@ -269,14 +293,14 @@ export const RightSidebar = memo(function RightSidebar({
         },
       }));
       try {
-        const data = await harborApi.getSessionGitBranches(sessionId, repoRelPath);
-        if (activeContextRef.current !== requestKey) return;
+        const data = await harborApi.getSessionGitBranches(sessionId, repoRelPath, signal);
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setRepoBranches((prev) => ({
           ...prev,
           [repoRelPath]: { data, loading: false, error: null },
         }));
       } catch (err) {
-        if (activeContextRef.current !== requestKey) return;
+        if (signal?.aborted || activeContextRef.current !== requestKey) return;
         setRepoBranches((prev) => ({
           ...prev,
           [repoRelPath]: {

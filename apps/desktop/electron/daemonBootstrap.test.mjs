@@ -3,6 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   SUPPORTED_PROTOCOL_VERSION,
+  createDaemonBootstrapController,
   ensureDaemonRunning,
   findDaemonBinary,
 } from "./daemonBootstrap.mjs";
@@ -125,12 +126,71 @@ test("ensureDaemonRunning honors totalTimeoutMs when probing an unresponsive end
 });
 
 test("remote Hub mode reports a disconnected tunnel without starting a local daemon", async () => {
+  const started = Date.now();
   const result = await ensureDaemonRunning({
     host: "127.0.0.1",
     port: 14747,
+    remoteTimeoutMs: 120,
     env: { HARBOR_REMOTE_HUB: "1" },
-    fetchImpl: async () => { throw new Error("connection refused"); },
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      }),
     spawnImpl: () => assert.fail("unexpected local daemon"),
   });
+  const elapsed = Date.now() - started;
   assert.equal(result.kind, "unreachable");
+  assert.ok(elapsed < 800, `expected fast remote timeout under 800ms, got ${elapsed}ms`);
+});
+
+test("ensureDaemonRunning passes --mode hub and tracks early/unexpected daemon exits cleanly", async () => {
+  const spawnCalls = [];
+  let probeCount = 0;
+  let exitListener = null;
+
+  const controller = createDaemonBootstrapController(() => ({
+    host: "127.0.0.1",
+    port: 4747,
+    repoRoot: "/repo",
+    pollIntervalMs: 10,
+    fetchImpl: async () => {
+      probeCount += 1;
+      if (probeCount === 1) {
+        throw new Error("not running yet");
+      }
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          mode: "hub",
+          protocol_version: SUPPORTED_PROTOCOL_VERSION,
+          version: "0.2.1",
+        }),
+        { status: 200 },
+      );
+    },
+    spawnImpl: (bin, args) => {
+      spawnCalls.push({ bin, args });
+      return {
+        on() {},
+        once(event, cb) {
+          if (event === "exit") exitListener = cb;
+        },
+        unref() {},
+      };
+    },
+  }));
+
+  // Concurrent refreshes deduplicate into one ensureDaemonRunning run.
+  const [r1, r2] = await Promise.all([controller.refresh(), controller.refresh()]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(spawnCalls.length, 1);
+  assert.deepEqual(spawnCalls[0].args, ["--mode", "hub"]);
+
+  // Post-ready unexpected daemon exit updates controller status.
+  exitListener?.(1, null);
+  assert.equal(controller.getStatus()?.ok, false);
+  assert.equal(controller.getStatus()?.kind, "exited");
 });

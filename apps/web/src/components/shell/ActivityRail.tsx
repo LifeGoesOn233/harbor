@@ -1,18 +1,17 @@
-import { FileSearch, FolderTree, GitBranch, Plus, Search, Settings } from "lucide-react";
+import { FileSearch, FolderTree, GitBranch, Globe, Plus, Search, Settings } from "lucide-react";
 import { memo } from "react";
-import type { Project } from "../../generated";
 import { useOverlayStore } from "../../stores/overlayStore";
+import { useActiveProject } from "../../stores/workbenchSelectors";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
 import { formatShortcut } from "../../utils/shortcuts";
 
-interface ActivityRailProps {
-  activeProject: Project | null;
-}
-
-export const ActivityRail = memo(function ActivityRail({ activeProject }: ActivityRailProps) {
+export const ActivityRail = memo(function ActivityRail() {
+  const activeProject = useActiveProject();
+  const activeSurface = useWorkbenchStore((s) => s.activeSurface);
   const showLeft = useWorkbenchStore((s) => s.showLeft);
   const showRight = useWorkbenchStore((s) => s.showRight);
   const rightRequestedTab = useWorkbenchStore((s) => s.rightRequestedTab);
+  const setActiveSurface = useWorkbenchStore((s) => s.setActiveSurface);
   const toggleLeftSidebar = useWorkbenchStore((s) => s.toggleLeftSidebar);
   const openRightGitTab = useWorkbenchStore((s) => s.openRightGitTab);
 
@@ -37,6 +36,20 @@ export const ActivityRail = memo(function ActivityRail({ activeProject }: Activi
         }
       >
         <FolderTree size={16} />
+      </button>
+      <button
+        type="button"
+        className={`rail-btn ${activeSurface === "global" ? "active" : ""}`}
+        aria-pressed={activeSurface === "global"}
+        onClick={() => setActiveSurface(activeSurface === "global" ? "project" : "global")}
+        aria-label="Global Workspace Surface"
+        title={
+          activeSurface === "global"
+            ? "Return to Project Workspace"
+            : "Open Global Workspace (Cross-Project Surface)"
+        }
+      >
+        <Globe size={16} />
       </button>
       <button
         type="button"

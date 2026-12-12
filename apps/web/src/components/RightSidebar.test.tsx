@@ -211,4 +211,38 @@ describe("RightSidebar Git isolation across sessions and Hubs", () => {
     expect(inputAAfter.value).toBe("");
     expect(container.textContent).toContain("Committed A");
   });
+
+  it("aborts in-flight Git status/log fetches when switching sessions and allows reloading logs on retry", async () => {
+    const sessionA = makeSession("sess-abort-A");
+    const sessionB = makeSession("sess-abort-B");
+    const signals: Array<AbortSignal | undefined> = [];
+
+    apiMocks.getSessionGitLog
+      .mockImplementationOnce((_sid, _repo, _limit, signal?: AbortSignal) => {
+        signals.push(signal);
+        return new Promise(() => {});
+      })
+      .mockResolvedValueOnce({
+        commits: [
+          {
+            hash: "abc1234567",
+            short_hash: "abc1234",
+            subject: "fresh log commit",
+            author: "dev",
+            relative_date: "1m ago",
+          },
+        ],
+        truncated: false,
+      });
+
+    await renderSidebar(sessionA, 1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    await renderSidebar(sessionB, 1);
+    expect(signals[0]?.aborted).toBe(true);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(container.textContent).toContain("fresh log commit");
+  });
 });

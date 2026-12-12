@@ -408,10 +408,93 @@ describe("api client daemon profiles", () => {
         ),
       ).toBe(true);
 
+      // Live keystrokes typed after Hello but BEFORE flushOfflineInputs must stay ordered AFTER offline chunks.
+      client.disconnect(false);
+      client.sendPtyInput(sid, "off-1", "gen-3");
+      client.sendPtyInput(sid, "off-2", "gen-3");
+      client.ensureConnected();
+      const ws5 = FakeWs.instances[4]!;
+      ws5.readyState = FakeWs.OPEN;
+      ws5.onopen?.();
+      ws5.onmessage?.({
+        data: JSON.stringify({
+          type: "hello",
+          version: "0.2.1",
+          protocol_version: SUPPORTED_PROTOCOL_VERSION,
+        }),
+      });
+      client.sendPtyInput(sid, "live-3", "gen-3");
+      expect(ws5.sent.filter((item) => item instanceof ArrayBuffer)).toHaveLength(0);
+      client.flushOfflineInputs(new Map([[sid, "gen-3"]]));
+      const decoder = new TextDecoder();
+      const sentTexts = ws5.sent
+        .filter((item): item is ArrayBuffer => item instanceof ArrayBuffer)
+        .map((buf) => decoder.decode(new Uint8Array(buf).subarray(17)));
+      expect(sentTexts).toEqual(["off-1", "off-2", "live-3"]);
+
+      // PTY subscription tracks stream offsets and sends from_offset across transient reconnects.
+      const unsubPtyOffset = client.subscribeSession(sid, () => {});
+      ws5.onmessage?.({
+        data: JSON.stringify({
+          type: "pty_sync",
+          session_id: sid,
+          start_offset: 100,
+          end_offset: 105,
+          reset: false,
+          already_attached: true,
+        }),
+      });
+      const outA = new Uint8Array(17 + 8);
+      outA[0] = 0x01;
+      outA[16] = 0x77;
+      ws5.onmessage?.({ data: outA.buffer });
+      ws5.close();
+      await vi.advanceTimersByTimeAsync(500);
+      const ws6 = FakeWs.instances[5]!;
+      ws6.readyState = FakeWs.OPEN;
+      ws6.onopen?.();
+      ws6.onmessage?.({
+        data: JSON.stringify({
+          type: "hello",
+          version: "0.2.1",
+          protocol_version: SUPPORTED_PROTOCOL_VERSION,
+        }),
+      });
+      expect(ws6.sent).toContain(
+        JSON.stringify({ type: "subscribe_session", session_id: sid, from_offset: 108 }),
+      );
+      unsubPtyOffset();
+
       unsubWarn();
       client.disconnect(true);
     } finally {
       vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("omits Content-Type header on bodyless GET/DELETE requests while sending it on JSON POST bodies", async () => {
+    vi.resetModules();
+    const calls: Array<{ url: string; headers?: HeadersInit }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, headers: init?.headers });
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    try {
+      const { HubApiClient } = await import("./hubClient");
+      const api = new HubApiClient(() => "http://127.0.0.1:4321");
+      await api.listProjects();
+      expect(calls[0]?.headers).toBeUndefined();
+
+      await api.reorderProjects(["p1"]);
+      expect(calls[1]?.headers).toEqual({ "Content-Type": "application/json" });
+    } finally {
       vi.unstubAllGlobals();
     }
   });

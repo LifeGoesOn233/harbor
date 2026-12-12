@@ -1,7 +1,8 @@
 import { ExternalLink, Play, Square, Terminal, X } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { harborApi } from "../api/client";
 import type { CommandSpec, PortForwardStatus, SessionSummary } from "../generated";
+import { useHubStore } from "../stores/hubStore";
 
 interface StatusRunPopoverProps {
   open: boolean;
@@ -20,6 +21,7 @@ export function StatusRunPopover({
   onRunCommand,
   onTailLog,
 }: StatusRunPopoverProps) {
+  const workspaceEpoch = useHubStore((s) => s.workspaceEpoch);
   const [forwards, setForwards] = useState<PortForwardStatus[]>([]);
   const [forwardBusy, setForwardBusy] = useState<string | null>(null);
   const [forwardError, setForwardError] = useState<string | null>(null);
@@ -29,25 +31,74 @@ export function StatusRunPopover({
   const sshHost =
     session.node.kind === "ssh" ? session.node.ssh_host : (session.forward_ssh_host ?? "");
 
+  const sessionIdRef = useRef(session.id);
+  sessionIdRef.current = session.id;
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    reqSeqRef.current += 1;
+    setForwards([]);
+    setForwardBusy(null);
+    setForwardError(null);
+  }, [session.id, workspaceEpoch]);
+
   const loadForwards = useCallback(async () => {
+    abortRef.current?.abort();
     if (!supportsForwards) {
+      abortRef.current = null;
+      reqSeqRef.current += 1;
       setForwards([]);
       return;
     }
+    const targetSessionId = session.id;
+    const targetEpoch = useHubStore.getState().workspaceEpoch;
+    const seq = ++reqSeqRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setForwardError(null);
     try {
-      const list = await harborApi.listSessionForwards(session.id);
+      const list = await harborApi.listSessionForwards(targetSessionId, controller.signal);
+      if (
+        controller.signal.aborted ||
+        reqSeqRef.current !== seq ||
+        sessionIdRef.current !== targetSessionId ||
+        useHubStore.getState().workspaceEpoch !== targetEpoch
+      ) {
+        return;
+      }
       setForwards(list);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        reqSeqRef.current !== seq ||
+        sessionIdRef.current !== targetSessionId ||
+        useHubStore.getState().workspaceEpoch !== targetEpoch
+      ) {
+        return;
+      }
       setForwardError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
     }
   }, [session.id, supportsForwards]);
 
   useEffect(() => {
     if (open && supportsForwards) {
       void loadForwards();
+    } else {
+      abortRef.current?.abort();
+      abortRef.current = null;
     }
-  }, [open, supportsForwards, forwardsRevision, loadForwards]);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, [open, supportsForwards, forwardsRevision, workspaceEpoch, loadForwards]);
 
   useEffect(() => {
     if (!open) return;
@@ -61,19 +112,38 @@ export function StatusRunPopover({
   if (!open) return null;
 
   const handleToggleForward = async (spec: PortForwardStatus) => {
+    const targetSessionId = session.id;
+    const targetEpoch = workspaceEpoch;
     setForwardBusy(spec.name);
     setForwardError(null);
     try {
       if (spec.active) {
-        await harborApi.stopSessionForward(session.id, spec.name);
+        await harborApi.stopSessionForward(targetSessionId, spec.name);
       } else {
-        await harborApi.startSessionForward(session.id, spec.name);
+        await harborApi.startSessionForward(targetSessionId, spec.name);
+      }
+      if (
+        sessionIdRef.current !== targetSessionId ||
+        useHubStore.getState().workspaceEpoch !== targetEpoch
+      ) {
+        return;
       }
       await loadForwards();
     } catch (err) {
+      if (
+        sessionIdRef.current !== targetSessionId ||
+        useHubStore.getState().workspaceEpoch !== targetEpoch
+      ) {
+        return;
+      }
       setForwardError(err instanceof Error ? err.message : String(err));
     } finally {
-      setForwardBusy(null);
+      if (
+        sessionIdRef.current === targetSessionId &&
+        useHubStore.getState().workspaceEpoch === targetEpoch
+      ) {
+        setForwardBusy(null);
+      }
     }
   };
 

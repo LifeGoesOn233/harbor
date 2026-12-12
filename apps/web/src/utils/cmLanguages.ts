@@ -1,5 +1,8 @@
 import { StreamLanguage } from "@codemirror/language";
 import type { Extension } from "@codemirror/state";
+import { languageDisplayName, languageFenceName } from "./languageMeta";
+
+export { languageDisplayName, languageFenceName };
 
 interface LanguageSpec {
   key: string;
@@ -277,14 +280,4 @@ export async function loadLanguageExtension(relPath: string): Promise<Extension 
     languageCache.delete(spec.key);
     return null;
   }
-}
-
-/** Returns a human-friendly language label for a repository-relative path, if known. */
-export function languageDisplayName(relPath: string): string | null {
-  return resolveLanguageSpec(relPath)?.label ?? null;
-}
-
-/** Returns a markdown code fence language hint (e.g. `rust`, `ts`, `cpp`) for snippets. */
-export function languageFenceName(relPath: string): string {
-  return resolveLanguageSpec(relPath)?.key ?? "";
 }

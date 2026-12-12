@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { harborApi } from "../api/client";
 import { canOpenOwnedPath } from "../api/desktopPaths";
 import type { GitFileLineChangesResponse } from "../generated";
-import { languageFenceName } from "../utils/cmLanguages";
+import { languageFenceName } from "../utils/languageMeta";
 import {
   isAudioPath,
   isCsvPath,
@@ -45,6 +45,7 @@ export const PreviewStage = memo(function PreviewStage({
   viewMeta,
   initialScrollTop,
   scrollToLineReq,
+  onScrollToLineConsumed,
   onFileSaved,
   annotations: propAnnotations,
   onAddAnnotation,
@@ -76,13 +77,13 @@ export const PreviewStage = memo(function PreviewStage({
   const draftContent = isControlledDraft ? (propDraftContent ?? "") : localDraftContent;
 
   const setEditingState = useCallback(
-    (nextEditing: boolean, nextDraft?: string) => {
+    (nextEditing: boolean, nextDraft?: string | null) => {
       if (onDraftChange) {
-        onDraftChange(nextDraft ?? propDraftContent ?? null, nextEditing);
+        onDraftChange(nextDraft === undefined ? (propDraftContent ?? null) : nextDraft, nextEditing);
       } else {
         setLocalEditing(nextEditing);
         if (nextDraft !== undefined) {
-          setLocalDraftContent(nextDraft);
+          setLocalDraftContent(nextDraft ?? "");
         }
       }
     },
@@ -111,6 +112,10 @@ export const PreviewStage = memo(function PreviewStage({
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const restoringScrollRef = useRef(false);
   const lastScrolledSeqRef = useRef(0);
+  const viewKeyRef = useRef(viewKey);
+  viewKeyRef.current = viewKey;
+  const sessionIdRef = useRef(session?.id ?? null);
+  sessionIdRef.current = session?.id ?? null;
 
   const annotations = propAnnotations ?? [];
   const { selStart, selEnd } = viewMeta;
@@ -179,7 +184,11 @@ export const PreviewStage = memo(function PreviewStage({
     if (!isControlledDraft) {
       setLocalEditing(false);
     }
+    setSaving(false);
     setSaveError(null);
+    setAnnotatingRef(null);
+    setAnnotationDraft("");
+    setDeliveryError(null);
     setContextMenu(null);
   }, [viewKey, rawFileUrl, isControlledDraft]);
 
@@ -236,23 +245,33 @@ export const PreviewStage = memo(function PreviewStage({
 
   const handleSaveFile = useCallback(async () => {
     if (!session || target?.kind !== "file" || saving) return;
+    const initiatedViewKey = viewKey;
+    const initiatedSessionId = session.id;
+    const initiatedPath = target.data.rel_path;
+    const initiatedDraft = draftContent;
     setSaving(true);
     setSaveError(null);
     try {
-      const res = await harborApi.writeSessionFile(session.id, {
-        path: target.data.rel_path,
-        content: draftContent,
+      const res = await harborApi.writeSessionFile(initiatedSessionId, {
+        path: initiatedPath,
+        content: initiatedDraft,
       });
-      setEditingState(false, "");
-      setLineChangesRev((r) => r + 1);
-      onPinTab?.();
-      onFileSaved?.(res.rel_path, draftContent, res.size);
+      onFileSaved?.(res.rel_path, initiatedDraft, res.size, initiatedSessionId);
+      if (viewKeyRef.current === initiatedViewKey && sessionIdRef.current === initiatedSessionId) {
+        setEditingState(false, null);
+        setLineChangesRev((r) => r + 1);
+        onPinTab?.();
+      }
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : String(err));
+      if (viewKeyRef.current === initiatedViewKey && sessionIdRef.current === initiatedSessionId) {
+        setSaveError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSaving(false);
+      if (viewKeyRef.current === initiatedViewKey && sessionIdRef.current === initiatedSessionId) {
+        setSaving(false);
+      }
     }
-  }, [session, target, saving, draftContent, onPinTab, onFileSaved, setEditingState]);
+  }, [session, target, saving, draftContent, viewKey, onPinTab, onFileSaved, setEditingState]);
 
   const handleViewerScroll = useCallback(() => {
     if (restoringScrollRef.current || !viewerRef.current) return;
@@ -294,24 +313,32 @@ export const PreviewStage = memo(function PreviewStage({
 
   const deliver = useCallback(
     async (text: string, sessionId?: string) => {
+      const initiatedViewKey = viewKey;
       setDeliveryError(null);
       try {
         if (sessionId) await onSendToSession(sessionId, text);
         else await onSendToTui(text);
         return true;
       } catch (err) {
-        setDeliveryError(`Paste failed: ${err instanceof Error ? err.message : String(err)}`);
+        if (viewKeyRef.current === initiatedViewKey) {
+          setDeliveryError(`Paste failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
         return false;
       }
     },
-    [onSendToTui, onSendToSession],
+    [viewKey, onSendToTui, onSendToSession],
   );
 
   const sendRef = async (text: string, sessionId?: string) => {
+    const initiatedViewKey = viewKey;
     setSent(false);
     if (!(await deliver(text, sessionId))) return;
-    setSent(true);
-    window.setTimeout(() => setSent(false), 1200);
+    if (viewKeyRef.current === initiatedViewKey) {
+      setSent(true);
+      window.setTimeout(() => {
+        if (viewKeyRef.current === initiatedViewKey) setSent(false);
+      }, 1200);
+    }
   };
 
   const handleLineClick = useCallback(
@@ -472,7 +499,7 @@ export const PreviewStage = memo(function PreviewStage({
               }}
               onSaveEdit={() => void handleSaveFile()}
               onCancelEdit={() => {
-                setEditingState(false);
+                setEditingState(false, null);
                 setSaveError(null);
               }}
               onToggleAnnotate={() => {
@@ -515,6 +542,10 @@ export const PreviewStage = memo(function PreviewStage({
         viewerRef={viewerRef}
         initialScrollTop={initialScrollTop}
         scrollToLineReq={scrollToLineReq}
+        onScrollToLineConsumed={(seq) => {
+          lastScrolledSeqRef.current = Math.max(lastScrolledSeqRef.current, seq);
+          onScrollToLineConsumed?.(seq);
+        }}
         editing={editing}
         draftContent={draftContent}
         fileContent={fileContent}

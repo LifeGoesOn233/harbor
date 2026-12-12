@@ -65,7 +65,8 @@ test.describe("Harbor Preview, Editor, Search, and State Views", () => {
     await expect(preview.locator(".markdown-preview svg, .markdown-preview iframe")).toHaveCount(0);
     await expect(preview.locator("pre code")).toHaveText([invalid, unsupported, directive]);
     await preview.getByRole("button", { name: "Source", exact: true }).click();
-    expect((await preview.locator(".cm-line").allTextContents()).join("\n")).toBe(source);
+    await expect(preview.locator(".cm-line").first()).toBeVisible();
+    await expect.poll(async () => (await preview.locator(".cm-line").allTextContents()).join("\n")).toBe(source);
     await preview.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(image).toBeVisible();
   });

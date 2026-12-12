@@ -172,4 +172,43 @@ describe("previewStore", () => {
     expect(entries["s1::file::ephemeral-0.ts"]).toBeUndefined();
     expect(entries["s1::file::ephemeral-99.ts"]).toBeDefined();
   });
+
+  it("clears scrollToLineTarget on consume, cleans closed/scroll metadata on removeSessions, and skips viewMeta update on failed load", async () => {
+    const { usePreviewStore } = await import("./previewStore");
+    const { useWorkbenchStore } = await import("./workbenchStore");
+    useWorkbenchStore.getState().hydrateForScope("");
+
+    apiMocks.readSessionFile.mockRejectedValueOnce(new Error("read failed"));
+    const loadedFail = await usePreviewStore
+      .getState()
+      .loadPreview("s1", { kind: "file", relPath: "fail.ts" });
+    expect(loadedFail).toBe(false);
+
+    // openPreviewInWorkbench must NOT apply viewMeta/scrollToLineTarget if loadPreview failed.
+    apiMocks.readSessionFile.mockRejectedValueOnce(new Error("read failed"));
+    useWorkbenchStore
+      .getState()
+      .openPreviewInWorkbench("s1", "proj-1", { kind: "file", relPath: "fail.ts" }, [], {
+        startLine: 55,
+      });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(usePreviewStore.getState().scrollToLineTarget).toBeNull();
+
+    // Clear scrollToLineTarget once consumed.
+    usePreviewStore.getState().requestScrollToLine("s1", "file::ok.ts", 12);
+    const seq = usePreviewStore.getState().scrollToLineTarget!.seq;
+    usePreviewStore.getState().clearScrollToLine(seq);
+    expect(usePreviewStore.getState().scrollToLineTarget).toBeNull();
+
+    // removeSessions cleans lastClosedPreview & scrollToLineTarget belonging to removed session.
+    usePreviewStore.getState().setLastClosedPreview({
+      projectId: "proj-1",
+      sessionId: "s1",
+      descriptor: { kind: "file", relPath: "ok.ts" },
+    });
+    usePreviewStore.getState().requestScrollToLine("s1", "file::ok.ts", 9);
+    usePreviewStore.getState().removeSessions(["s1"]);
+    expect(usePreviewStore.getState().lastClosedPreview).toBeNull();
+    expect(usePreviewStore.getState().scrollToLineTarget).toBeNull();
+  });
 });

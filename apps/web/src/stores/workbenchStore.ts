@@ -5,6 +5,8 @@ import { previewDescriptorKey, previewEntryId, type PreviewDescriptor } from "..
 import {
   collapsedProjectPrefix,
   loadCollapsedProjects,
+  loadReadResults,
+  saveReadResults,
   setCollapsedProject as persistCollapsedProject,
 } from "../utils/storage";
 import {
@@ -67,8 +69,10 @@ export interface WorkbenchStoreState {
   preMaximizePanes: { showLeft: boolean; showRight: boolean };
   rightRequestedTab: RightRequestedTab | null;
   searchTrigger: SearchTrigger | null;
+  readResults: Record<string, string>;
 
   hydrateForScope: (scope: string, legacyOrigin?: string) => void;
+  markSessionResultRead: (sessionId: string, resultKey: string) => void;
   setActiveSurface: (surface: WorkbenchSurface) => void;
   setActiveProjectId: (id: string | null) => void;
   syncActiveProjectWithProjects: (projects: readonly Project[]) => void;
@@ -142,22 +146,39 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => ({
   preMaximizePanes: { showLeft: true, showRight: true },
   rightRequestedTab: null,
   searchTrigger: null,
+  readResults: loadReadResults(initialScope),
 
   hydrateForScope: (scope, legacyOrigin) => {
     if (layoutPersistTimer !== null) {
       window.clearTimeout(layoutPersistTimer);
       layoutPersistTimer = null;
     }
-    set({
+    set((s) => ({
       scope,
       activeSurface: "project",
       activeProjectId: null,
       layouts: loadPersistedWorkbenchLayouts(scope),
       collapsedProjects: loadCollapsedProjects(scope, legacyOrigin),
-      stageMaximized: false,
+      ...(s.stageMaximized
+        ? {
+            stageMaximized: false,
+            showLeft: s.preMaximizePanes.showLeft,
+            showRight: s.preMaximizePanes.showRight,
+          }
+        : { stageMaximized: false }),
       rightRequestedTab: null,
       searchTrigger: null,
-    });
+      readResults: loadReadResults(scope),
+    }));
+  },
+
+  markSessionResultRead: (sessionId, resultKey) => {
+    const scope = get().scope;
+    const prev = get().readResults;
+    if (prev[sessionId] === resultKey) return;
+    const next = { ...prev, [sessionId]: resultKey };
+    set({ readResults: next });
+    saveReadResults(scope, next);
   },
 
   setActiveSurface: (activeSurface) => set({ activeSurface }),
@@ -251,7 +272,8 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => ({
         silent: isSame && hasTarget,
         resetView: opts?.resetView ?? !isSame,
       })
-      .then(() => {
+      .then((loaded) => {
+        if (!loaded) return;
         if (
           useWorkbenchStore.getState().scope !== expectedScope ||
           usePreviewStore.getState().scope !== expectedScope
@@ -281,9 +303,10 @@ export const useWorkbenchStore = create<WorkbenchStoreState>((set, get) => ({
   togglePreviewStage: (projectId, focusedSession, sessions) => {
     if (!projectId) return;
     const base = get().layouts[projectId] ?? createEmptyLayout();
-    const activeProjSessions = sessions.filter(
-      (sess) => sess.project_id === projectId && !sess.archived,
-    );
+    const activeProjSessions =
+      projectId === GLOBAL_SURFACE_KEY
+        ? sessions.filter((sess) => !sess.archived)
+        : sessions.filter((sess) => sess.project_id === projectId && !sess.archived);
     const currentLayout = reconcileLayoutWithSessions(base, activeProjSessions);
     const panes = listPanes(currentLayout.root);
     const focusedPane =

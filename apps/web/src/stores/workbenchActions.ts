@@ -64,24 +64,28 @@ export const workbenchActions = {
   },
 
   selectSession: (pid: string, sid: string) => {
+    const sessions = useHubStore.getState().sessions;
+    if (sessions.find((s) => s.id === sid)?.archived) return;
     const wb = useWorkbenchStore.getState();
     wb.setActiveSurface("project");
     wb.setActiveProjectId(pid);
     wb.updateLayout(
       pid,
       (p) => focusOrOpenTerminalTab(p, sid, { preview: true }),
-      useHubStore.getState().sessions,
+      sessions,
     );
   },
 
   pinSession: (pid: string, sid: string) => {
+    const sessions = useHubStore.getState().sessions;
+    if (sessions.find((s) => s.id === sid)?.archived) return;
     const wb = useWorkbenchStore.getState();
     wb.setActiveSurface("project");
     wb.setActiveProjectId(pid);
     wb.updateLayout(
       pid,
       (p) => focusOrOpenTerminalTab(p, sid, { preview: false }),
-      useHubStore.getState().sessions,
+      sessions,
     );
   },
 
@@ -294,11 +298,13 @@ export const workbenchActions = {
     relPath: string,
     opts?: { startLine?: number; endLine?: number; pin?: boolean },
   ) => {
+    const ctx = getActiveContextSnapshot();
+    const layoutKey = ctx.activeLayoutKey ?? s.project_id;
     useWorkbenchStore
       .getState()
       .openPreviewInWorkbench(
         s.id,
-        s.project_id,
+        layoutKey,
         { kind: "file", relPath },
         useHubStore.getState().sessions,
         { ...opts, preview: !opts?.pin },
@@ -306,14 +312,16 @@ export const workbenchActions = {
   },
 
   toggleDiffStaged: (sid: string, repoRelPath: string, filePath: string | undefined, staged: boolean) => {
+    const ctx = getActiveContextSnapshot();
     const { sessions, focusedSession } = resolveActiveLayoutKey();
     const target = sessions.find((s) => s.id === sid) ?? focusedSession;
     if (!target) return;
+    const layoutKey = ctx.activeLayoutKey ?? target.project_id;
     useWorkbenchStore
       .getState()
       .openPreviewInWorkbench(
         target.id,
-        target.project_id,
+        layoutKey,
         { kind: "diff", repoRelPath, filePath, staged },
         sessions,
         { preview: true },
@@ -333,13 +341,13 @@ export const workbenchActions = {
     relPath: string,
     opts?: { startLine?: number; endLine?: number; pin?: boolean },
   ) => {
-    const { focusedSession } = getActiveContextSnapshot();
+    const { focusedSession, activeLayoutKey } = getActiveContextSnapshot();
     if (!focusedSession) return;
     useWorkbenchStore
       .getState()
       .openPreviewInWorkbench(
         focusedSession.id,
-        focusedSession.project_id,
+        activeLayoutKey ?? focusedSession.project_id,
         { kind: "file", relPath },
         useHubStore.getState().sessions,
         { ...opts, preview: !opts?.pin },
@@ -352,13 +360,13 @@ export const workbenchActions = {
     staged?: boolean,
     opts?: { pin?: boolean },
   ) => {
-    const { focusedSession } = getActiveContextSnapshot();
+    const { focusedSession, activeLayoutKey } = getActiveContextSnapshot();
     if (!focusedSession) return;
     useWorkbenchStore
       .getState()
       .openPreviewInWorkbench(
         focusedSession.id,
-        focusedSession.project_id,
+        activeLayoutKey ?? focusedSession.project_id,
         { kind: "diff", repoRelPath: repo, filePath, staged: Boolean(staged) },
         useHubStore.getState().sessions,
         { preview: !opts?.pin },
@@ -366,13 +374,13 @@ export const workbenchActions = {
   },
 
   selectCommitDiffFromSidebar: (repo: string, commit: string, opts?: { pin?: boolean }) => {
-    const { focusedSession } = getActiveContextSnapshot();
+    const { focusedSession, activeLayoutKey } = getActiveContextSnapshot();
     if (!focusedSession) return;
     useWorkbenchStore
       .getState()
       .openPreviewInWorkbench(
         focusedSession.id,
-        focusedSession.project_id,
+        activeLayoutKey ?? focusedSession.project_id,
         { kind: "diff", repoRelPath: repo, staged: false, commit },
         useHubStore.getState().sessions,
         { preview: !opts?.pin },

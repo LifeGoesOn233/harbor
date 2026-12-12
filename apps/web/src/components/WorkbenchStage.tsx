@@ -8,6 +8,12 @@ import {
   type MutableRefObject,
 } from "react";
 import { createPortal } from "react-dom";
+import { splitPaneOrLaunchShell } from "../hooks/useGlobalShortcuts";
+import { useAppearanceStore } from "../stores/appearanceStore";
+import { useHubStore } from "../stores/hubStore";
+import { useOverlayStore } from "../stores/overlayStore";
+import { workbenchActions } from "../stores/workbenchActions";
+import { deriveWorkbenchContext } from "../stores/workbenchSelectors";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { isSessionLive } from "../utils/sessionStatus";
 import { computeMountedTerminalIds } from "../utils/terminalPool";
@@ -22,9 +28,7 @@ import { TerminalPane } from "./TerminalPane";
 import { EmptyWorkbench } from "./workbench/EmptyWorkbench";
 import { PaneView, WorkbenchTabContextMenu } from "./workbench/PaneView";
 import { SplitTree } from "./workbench/SplitTree";
-import type { TabContextMenuState, WorkbenchStageProps } from "./workbench/types";
-
-export type { WorkbenchStageProps };
+import type { TabContextMenuState } from "./workbench/types";
 
 interface TerminalSlotProps {
   sessionId: string;
@@ -77,46 +81,35 @@ function TerminalSlot({ sessionId, hostMapRef, parkingRef }: TerminalSlotProps) 
   return <div ref={slotRef} className="wb-term-slot" data-term-slot={sessionId} />;
 }
 
-export function WorkbenchStage({
-  project,
-  sessions,
-  allSessions,
-  layout,
-  focusedSession,
-  effectivePasteSessionId,
-  stageMaximized,
-  searchTrigger,
-  appearance,
-  presets,
-  spawnError,
-  dragPayload,
-  onDragStartTab,
-  onDragEnd,
-  onDropPayloadOnPane,
-  onFocusPane,
-  onPinTab,
-  onPinSessionTab,
-  onSplitPane,
-  onCloseTab,
-  onCloseOtherTabs,
-  onUpdateSplitRatio,
-  onToggleMaximizeStage,
-  onTriggerTerminalSearch,
-  onRenameSession,
-  onArchiveSession,
-  onStopSession,
-  onRestartSession,
-  onDeleteSession,
-  onLaunchPresetAtLocation,
-  onLaunchShellInSession,
-  onOpenNewSessionModal,
-  onOpenAddProjectModal,
-  onOpenFileLink,
-  onToggleDiffStaged,
-  onSendToTui,
-  onSendToSession,
-}: WorkbenchStageProps) {
+export function WorkbenchStage() {
+  const projects = useHubStore((s) => s.projects);
+  const allSessions = useHubStore((s) => s.sessions);
+  const presets = useHubStore((s) => s.presets);
+  const spawnError = useHubStore((s) => s.spawnError);
+
+  const activeSurface = useWorkbenchStore((s) => s.activeSurface);
+  const activeProjectId = useWorkbenchStore((s) => s.activeProjectId);
   const allLayouts = useWorkbenchStore((s) => s.layouts);
+  const stageMaximized = useWorkbenchStore((s) => s.stageMaximized);
+  const searchTrigger = useWorkbenchStore((s) => s.searchTrigger);
+  const toggleMaximizeStage = useWorkbenchStore((s) => s.toggleMaximizeStage);
+  const setActiveSurface = useWorkbenchStore((s) => s.setActiveSurface);
+
+  const dragPayload = useOverlayStore((s) => s.dragPayload);
+  const appearance = useAppearanceStore((s) => s.appearance);
+
+  const ctx = useMemo(
+    () => deriveWorkbenchContext(projects, allSessions, activeProjectId, allLayouts, activeSurface),
+    [projects, allSessions, activeProjectId, allLayouts, activeSurface],
+  );
+  const {
+    activeLayoutKey,
+    activeProject: project,
+    activeProjectSessions: sessions,
+    currentLayout: layout,
+    focusedSession,
+    effectivePasteSessionId,
+  } = ctx;
 
   const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null);
   const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([]);
@@ -169,32 +162,25 @@ export function WorkbenchStage({
   const focusedPaneIdRef = useRef(layout.focusedPaneId);
   focusedPaneIdRef.current = layout.focusedPaneId;
 
-  const handleTerminalFocus = useCallback(
-    (sessionId: string) => {
-      const locPane = panesRef.current.find((p) => {
-        const act = activeTabInPane(p);
-        return act?.kind === "terminal" && act.sessionId === sessionId;
-      });
-      if (locPane) onFocusPane(locPane.id);
-    },
-    [onFocusPane],
-  );
+  const handleTerminalFocus = useCallback((sessionId: string) => {
+    const locPane = panesRef.current.find((p) => {
+      const act = activeTabInPane(p);
+      return act?.kind === "terminal" && act.sessionId === sessionId;
+    });
+    if (locPane) workbenchActions.focusPane(locPane.id);
+  }, []);
 
-  const handleTerminalUserInput = useCallback(
-    (sessionId: string) => onPinSessionTab(sessionId),
-    [onPinSessionTab],
-  );
+  const handleTerminalUserInput = useCallback((sessionId: string) => {
+    workbenchActions.pinSessionTab(sessionId);
+  }, []);
 
-  const handleTerminalSplit = useCallback(
-    (sessionId: string, dir: SplitDirection) => {
-      const locPane = panesRef.current.find((p) => {
-        const act = activeTabInPane(p);
-        return act?.kind === "terminal" && act.sessionId === sessionId;
-      });
-      onSplitPane(locPane?.id ?? focusedPaneIdRef.current, dir);
-    },
-    [onSplitPane],
-  );
+  const handleTerminalSplit = useCallback((sessionId: string, dir: SplitDirection) => {
+    const locPane = panesRef.current.find((p) => {
+      const act = activeTabInPane(p);
+      return act?.kind === "terminal" && act.sessionId === sessionId;
+    });
+    splitPaneOrLaunchShell(locPane?.id ?? focusedPaneIdRef.current, dir);
+  }, []);
 
   const visibleSessionIds = useMemo(() => {
     const set = new Set<string>();
@@ -215,6 +201,10 @@ export function WorkbenchStage({
   const focusedActiveTab = activeTabInPane(focusedPane);
   const focusedTerminalSessionId =
     focusedActiveTab?.kind === "terminal" ? focusedActiveTab.sessionId : null;
+
+  useEffect(() => {
+    useHubStore.getState().setFocusedTerminalId(focusedTerminalSessionId);
+  }, [focusedTerminalSessionId]);
 
   useEffect(() => {
     if (!project || project.locations.length === 0) {
@@ -288,7 +278,7 @@ export function WorkbenchStage({
     const { id } = editingTab;
     setEditingTab(null);
     if (!trimmed || trimmed === originalTitle) return;
-    onRenameSession(id, trimmed);
+    workbenchActions.renameSession(id, trimmed);
   };
 
   const hasAnyTabs = useMemo(() => panes.some((p) => p.tabs.length > 0), [panes]);
@@ -306,13 +296,15 @@ export function WorkbenchStage({
 
   const renderEmptyStage = () => (
     <EmptyWorkbench
+      activeSurface={activeSurface}
       project={project}
       activeLocation={activeLocation}
       presets={presets}
       onSelectLocation={setSelectedLocationId}
-      onLaunchPresetAtLocation={onLaunchPresetAtLocation}
-      onOpenNewSessionModal={onOpenNewSessionModal}
-      onOpenAddProjectModal={onOpenAddProjectModal}
+      onLaunchPresetAtLocation={workbenchActions.launchPresetAtLocation}
+      onOpenNewSessionModal={workbenchActions.openNewSessionForStage}
+      onOpenAddProjectModal={workbenchActions.openAddProjectModal}
+      onReturnToProjectSurface={() => setActiveSurface("project")}
     />
   );
 
@@ -322,7 +314,7 @@ export function WorkbenchStage({
       pane={pane}
       isFocused={pane.id === layout.focusedPaneId}
       isSinglePane={panes.length === 1}
-      projectId={project?.id ?? null}
+      projectId={activeLayoutKey}
       focusedSession={focusedSession}
       sessionMap={sessionMap}
       liveProjectSessions={liveProjectSessions}
@@ -359,25 +351,25 @@ export function WorkbenchStage({
         setTabBarHoverPaneId(null);
         setDropHover(null);
       }}
-      onDragStartTab={onDragStartTab}
-      onDragEnd={onDragEnd}
-      onDropPayloadOnPane={onDropPayloadOnPane}
-      onFocusPane={onFocusPane}
-      onPinTab={onPinTab}
-      onCloseTab={onCloseTab}
+      onDragStartTab={workbenchActions.dragStartTab}
+      onDragEnd={workbenchActions.dragEnd}
+      onDropPayloadOnPane={workbenchActions.dropPayloadOnPane}
+      onFocusPane={workbenchActions.focusPane}
+      onPinTab={workbenchActions.pinTab}
+      onCloseTab={workbenchActions.closeTab}
       onOpenContextMenu={(x, y, tab) => setTabContextMenu({ x, y, paneId: pane.id, tab })}
       onSetEditingTab={setEditingTab}
       onCommitTabRename={commitTabRename}
-      onStopSession={onStopSession}
-      onTriggerTerminalSearch={onTriggerTerminalSearch}
-      onLaunchShellInSession={onLaunchShellInSession}
-      onOpenNewSessionModal={onOpenNewSessionModal}
-      onSplitPane={onSplitPane}
-      onToggleMaximizeStage={onToggleMaximizeStage}
-      onToggleDiffStaged={onToggleDiffStaged}
-      onSendToTui={onSendToTui}
-      onSendToSession={onSendToSession}
-      onOpenFileLink={onOpenFileLink}
+      onStopSession={workbenchActions.stopSession}
+      onTriggerTerminalSearch={workbenchActions.triggerTerminalSearch}
+      onLaunchShellInSession={workbenchActions.launchShellInSession}
+      onOpenNewSessionModal={workbenchActions.openNewSessionForStage}
+      onSplitPane={splitPaneOrLaunchShell}
+      onToggleMaximizeStage={toggleMaximizeStage}
+      onToggleDiffStaged={workbenchActions.toggleDiffStaged}
+      onSendToTui={workbenchActions.sendToTui}
+      onSendToSession={workbenchActions.sendToSession}
+      onOpenFileLink={workbenchActions.openFileLink}
     />
   );
 
@@ -413,14 +405,14 @@ export function WorkbenchStage({
           e.preventDefault();
           const rootPaneId = panes[0]?.id ?? "pane-root";
           setDropHover(null);
-          onDropPayloadOnPane(dragPayload, rootPaneId, "center");
-          onDragEnd();
+          workbenchActions.dropPayloadOnPane(dragPayload, rootPaneId, "center");
+          workbenchActions.dragEnd();
         }}
       >
         {!hasAnyTabs ? (
           <div className="agent-stage-body" style={{ position: "relative" }}>
             {renderEmptyStage()}
-            {project && dragPayload && dropHover && (
+            {activeLayoutKey && dragPayload && dropHover && (
               <div className="wb-drop-catch-layer" data-drop-pane={panes[0]?.id ?? "pane-root"}>
                 <div className="wb-drop-preview wb-drop-preview-center">
                   <span className="wb-drop-badge">Open Here</span>
@@ -433,7 +425,7 @@ export function WorkbenchStage({
             node={layout.root}
             stageMaximized={stageMaximized}
             renderPane={renderPane}
-            onUpdateSplitRatio={onUpdateSplitRatio}
+            onUpdateSplitRatio={workbenchActions.updateSplitRatio}
           />
         )}
       </div>
@@ -450,10 +442,10 @@ export function WorkbenchStage({
             searchTriggerSeq={searchTrigger?.sessionId === s.id ? searchTrigger.seq : 0}
             onFocus={handleTerminalFocus}
             onUserInput={handleTerminalUserInput}
-            onRestart={onRestartSession}
-            onDelete={onDeleteSession}
+            onRestart={workbenchActions.restartSession}
+            onDelete={workbenchActions.deleteSession}
             onSplitWithDirection={handleTerminalSplit}
-            onOpenFileLink={onOpenFileLink}
+            onOpenFileLink={workbenchActions.openFileLink}
           />,
           getOrCreateHost(s.id),
           s.id,
@@ -465,14 +457,14 @@ export function WorkbenchStage({
           menu={tabContextMenu}
           sessionMap={sessionMap}
           onClose={() => setTabContextMenu(null)}
-          onPinTab={onPinTab}
-          onCloseTab={onCloseTab}
-          onCloseOtherTabs={onCloseOtherTabs}
-          onSplitPane={onSplitPane}
+          onPinTab={workbenchActions.pinTab}
+          onCloseTab={workbenchActions.closeTab}
+          onCloseOtherTabs={workbenchActions.closeOtherTabs}
+          onSplitPane={splitPaneOrLaunchShell}
           onStartRename={(id, title) => setEditingTab({ id, value: title })}
-          onStopSession={onStopSession}
-          onArchiveSession={onArchiveSession}
-          onDeleteSession={onDeleteSession}
+          onStopSession={workbenchActions.stopSession}
+          onArchiveSession={workbenchActions.archiveSession}
+          onDeleteSession={workbenchActions.deleteSession}
         />
       )}
     </main>

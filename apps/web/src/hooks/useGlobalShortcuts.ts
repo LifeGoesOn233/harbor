@@ -40,8 +40,9 @@ export function splitPaneOrLaunchShell(paneId: string, direction: SplitDirection
   }
 }
 
-export function jumpToNextAttentionSession(readResults: Record<string, string>): void {
+export function jumpToNextAttentionSession(): void {
   const { sessions, wsConnected, runtimeStatus } = useHubStore.getState();
+  const { readResults } = useWorkbenchStore.getState();
   const offlineNodes = buildOfflineNodesSet(runtimeStatus);
   const waiting = sessions.filter(
     (s) => !s.archived && needsAttention(computeSessionStatus(s, wsConnected, offlineNodes, readResults)),
@@ -51,6 +52,7 @@ export function jumpToNextAttentionSession(readResults: Record<string, string>):
   const currIdx = waiting.findIndex((s) => s.id === ctx.focusedSession?.id);
   const target = waiting[(currIdx + 1) % waiting.length];
   const wb = useWorkbenchStore.getState();
+  wb.setActiveSurface("project");
   wb.setActiveProjectId(target.project_id);
   wb.updateLayout(
     target.project_id,
@@ -59,7 +61,7 @@ export function jumpToNextAttentionSession(readResults: Record<string, string>):
   );
 }
 
-export function useGlobalShortcuts(readResults: Record<string, string>): void {
+export function useGlobalShortcuts(): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const shortcut = matchGlobalShortcut(e);
@@ -101,7 +103,7 @@ export function useGlobalShortcuts(readResults: Record<string, string>): void {
           break;
         case "nextApproval":
           e.preventDefault();
-          jumpToNextAttentionSession(readResults);
+          jumpToNextAttentionSession();
           break;
         case "settings":
           e.preventDefault();
@@ -131,12 +133,12 @@ export function useGlobalShortcuts(readResults: Record<string, string>): void {
           e.preventDefault();
           const { sessions } = useHubStore.getState();
           const ctx = getActiveContextSnapshot();
-          wb.togglePreviewStage(ctx.activeProject?.id ?? null, ctx.focusedSession, sessions);
+          wb.togglePreviewStage(ctx.activeLayoutKey, ctx.focusedSession, sessions);
           break;
         }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [readResults]);
+  }, []);
 }

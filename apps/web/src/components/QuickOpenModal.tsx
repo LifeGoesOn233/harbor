@@ -35,6 +35,7 @@ export function QuickOpenModal({
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -46,15 +47,23 @@ export function QuickOpenModal({
   }, [open, initialMode]);
 
   useEffect(() => {
-    if (!open || !session) return;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    const seq = ++reqSeqRef.current;
+
+    if (!open || !session) {
+      setLoading(false);
+      return;
+    }
     if (!session.capabilities.fs_search) {
       setFiles([]);
       setMatches([]);
+      setTruncated(false);
+      setLoading(false);
       setError("Workspace-wide search is not supported for this session.");
       return;
     }
 
-    const seq = ++reqSeqRef.current;
     const delay = mode === "files" && query.trim().length === 0 ? 0 : 120;
     const timer = window.setTimeout(() => {
       if (mode === "text" && query.trim().length === 0) {
@@ -65,22 +74,25 @@ export function QuickOpenModal({
         return;
       }
 
+      const controller = new AbortController();
+      abortRef.current = controller;
       setLoading(true);
       setError(null);
       if (mode === "files") {
         void harborApi
-          .quickOpenSessionFiles(session.id, query.trim(), 80)
+          .quickOpenSessionFiles(session.id, query.trim(), 80, controller.signal)
           .then((res) => {
-            if (reqSeqRef.current !== seq) return;
+            if (controller.signal.aborted || reqSeqRef.current !== seq) return;
             setFiles(res.files);
             setTruncated(res.truncated);
             setCursor(0);
           })
           .catch((err) => {
-            if (reqSeqRef.current !== seq) return;
+            if (controller.signal.aborted || reqSeqRef.current !== seq) return;
             setError(err instanceof Error ? err.message : String(err));
           })
           .finally(() => {
+            if (abortRef.current === controller) abortRef.current = null;
             if (reqSeqRef.current === seq) setLoading(false);
           });
       } else {
@@ -89,24 +101,31 @@ export function QuickOpenModal({
             caseSensitive,
             regex,
             limit: 100,
+            signal: controller.signal,
           })
           .then((res) => {
-            if (reqSeqRef.current !== seq) return;
+            if (controller.signal.aborted || reqSeqRef.current !== seq) return;
             setMatches(res.matches);
             setTruncated(res.truncated);
             setCursor(0);
           })
           .catch((err) => {
-            if (reqSeqRef.current !== seq) return;
+            if (controller.signal.aborted || reqSeqRef.current !== seq) return;
             setError(err instanceof Error ? err.message : String(err));
           })
           .finally(() => {
+            if (abortRef.current === controller) abortRef.current = null;
             if (reqSeqRef.current === seq) setLoading(false);
           });
       }
     }, delay);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      reqSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [open, session, mode, query, caseSensitive, regex]);
 
   if (!open) return null;

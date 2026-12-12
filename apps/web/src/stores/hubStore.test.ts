@@ -19,14 +19,18 @@ const mocks = vi.hoisted(() => {
 
   const harborApi = {
     health: vi.fn<() => Promise<HealthResponse>>(),
-    listProjects: vi.fn<() => Promise<Project[]>>(),
-    listPresets: vi.fn<() => Promise<AgentPreset[]>>(),
+    listProjects: vi.fn<(signal?: AbortSignal) => Promise<Project[]>>(),
+    listPresets: vi.fn<(signal?: AbortSignal) => Promise<AgentPreset[]>>(),
     listSessions: vi.fn<(projectId?: string, signal?: AbortSignal) => Promise<SessionSummary[]>>(),
-    runtimeStatus: vi.fn<() => Promise<RuntimeStatusResponse>>(),
-    listSshHosts: vi.fn<() => Promise<[]>>(),
+    runtimeStatus: vi.fn<(signal?: AbortSignal) => Promise<RuntimeStatusResponse>>(),
+    listSshHosts: vi.fn<(signal?: AbortSignal) => Promise<[]>>(),
+    updateProject: vi.fn<
+      (id: string, payload: unknown, signal?: AbortSignal) => Promise<Project>
+    >(),
     deleteProject: vi.fn<(id: string, signal?: AbortSignal) => Promise<void>>(async () => {}),
     createSession: vi.fn<(payload: unknown, signal?: AbortSignal) => Promise<SessionSummary>>(),
     restartSession: vi.fn<(id: string, resume?: boolean, signal?: AbortSignal) => Promise<SessionSummary>>(),
+    deleteSession: vi.fn<(id: string, signal?: AbortSignal) => Promise<void>>(async () => {}),
   };
 
   const harborWs = {
@@ -37,6 +41,7 @@ const mocks = vi.hoisted(() => {
     discardOfflineInputForSession: vi.fn(),
     discardStaleOfflineInput: vi.fn(),
     discardAllOfflineInputs: vi.fn(),
+    clearSessionOffset: vi.fn(),
     onProtocolError: vi.fn(() => () => {}),
     onStatus: vi.fn((cb: StatusCb) => {
       statusListeners.push(cb);
@@ -213,7 +218,7 @@ describe("hubStore", () => {
 
     mocks.harborWs.emitControl({ type: "sessions_changed", project_id: "p1" });
     await new Promise((r) => setTimeout(r, 0));
-    expect(mocks.harborApi.listSessions).toHaveBeenCalledWith("p1", undefined);
+    expect(mocks.harborApi.listSessions).toHaveBeenCalledWith("p1", expect.any(AbortSignal));
     expect(mocks.harborApi.runtimeStatus).toHaveBeenCalledTimes(1);
 
     disconnect();
@@ -473,6 +478,88 @@ describe("hubStore", () => {
     await pSpawn3;
     expect(useHubStore.getState().sessions.find((s) => s.id === "fast-3")?.facts.process).toBe("exited");
 
+    disconnect();
+  });
+
+  it("aborts in-flight workspace signals on profile switch and protects project/session mutations from stale refreshes", async () => {
+    const { useHubStore } = await import("./hubStore");
+    const proj = makeProject("p1");
+    const sess = makeSession("s1", "p1", { generation: "gen-1", seq: 2 });
+    mocks.harborApi.listProjects.mockResolvedValue([proj]);
+    mocks.harborApi.listSessions.mockResolvedValue([sess]);
+    await useHubStore.getState().refreshData();
+
+    // 1. In-flight refresh signal is aborted when switching Hub profiles.
+    const signals: Array<AbortSignal | undefined> = [];
+    mocks.harborApi.listProjects.mockImplementationOnce(
+      (signal?: AbortSignal) =>
+        new Promise<Project[]>(() => {
+          signals.push(signal);
+        }),
+    );
+    void useHubStore.getState().refreshProjects();
+    expect(signals[0]?.aborted).toBe(false);
+    useHubStore.getState().selectProfile({
+      id: "remote-1",
+      name: "Remote",
+      url: "http://remote:4321",
+    });
+    expect(signals[0]?.aborted).toBe(true);
+
+    // 2. Stale refreshProjects must not overwrite renameProject or resurrect deleteProject.
+    useHubStore.getState().resetForTesting({ id: "default", name: "Local Hub", url: "" });
+    mocks.harborApi.listProjects.mockResolvedValue([proj]);
+    mocks.harborApi.listSessions.mockResolvedValue([sess]);
+    await useHubStore.getState().refreshData();
+
+    let resolveSlowProjects!: (ps: Project[]) => void;
+    mocks.harborApi.listProjects.mockImplementationOnce(
+      () => new Promise<Project[]>((res) => { resolveSlowProjects = res; }),
+    );
+    mocks.harborApi.updateProject.mockResolvedValueOnce({ ...proj, name: "Renamed p1" });
+    const slowRefresh = useHubStore.getState().refreshProjects();
+    await useHubStore.getState().renameProject("p1", "Renamed p1");
+    resolveSlowProjects([proj]);
+    await slowRefresh;
+    expect(useHubStore.getState().projects[0]?.name).toBe("Renamed p1");
+
+    mocks.harborApi.listProjects.mockImplementationOnce(
+      () => new Promise<Project[]>((res) => { resolveSlowProjects = res; }),
+    );
+    const slowRefresh2 = useHubStore.getState().refreshProjects();
+    await useHubStore.getState().deleteProject("p1");
+    resolveSlowProjects([proj]);
+    await slowRefresh2;
+    expect(useHubStore.getState().projects).toEqual([]);
+
+    // 3. Restart marks old generation superseded and clears PTY offset; deleteSession watermark blocks stale full snapshot.
+    mocks.harborApi.listProjects.mockResolvedValue([proj]);
+    mocks.harborApi.listSessions.mockResolvedValue([sess]);
+    await useHubStore.getState().refreshData();
+    const disconnect = useHubStore.getState().connectSubscriptions();
+    mocks.harborApi.restartSession.mockResolvedValueOnce(
+      makeSession("s1", "p1", { generation: "gen-2", seq: 0, process: "running" }),
+    );
+    await useHubStore.getState().restartSession(sess, false);
+    expect(mocks.harborWs.clearSessionOffset).toHaveBeenCalledWith("s1");
+
+    mocks.harborWs.emitControl({
+      type: "session_state_changed",
+      session_id: "s1",
+      facts: makeFacts({ generation: "gen-1", seq: 99, process: "stopped" }),
+    });
+    expect(useHubStore.getState().sessions[0]?.facts.generation).toBe("gen-2");
+    expect(useHubStore.getState().sessions[0]?.facts.process).toBe("running");
+
+    let resolveStaleSnap!: (list: SessionSummary[]) => void;
+    mocks.harborApi.listSessions.mockImplementationOnce(
+      () => new Promise<SessionSummary[]>((res) => { resolveStaleSnap = res; }),
+    );
+    const staleFull = useHubStore.getState().refreshSessions();
+    await useHubStore.getState().deleteSession("s1");
+    resolveStaleSnap([sess]);
+    await staleFull;
+    expect(useHubStore.getState().sessions).toEqual([]);
     disconnect();
   });
 });

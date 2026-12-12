@@ -10,6 +10,7 @@ interface UseTerminalSizingArgs {
   termRef: MutableRefObject<Terminal | null>;
   fitRef: MutableRefObject<FitAddon | null>;
   visibleRef: MutableRefObject<boolean>;
+  canAcceptInputRef?: MutableRefObject<boolean>;
 }
 
 /**
@@ -22,6 +23,7 @@ export function useTerminalSizing({
   termRef,
   fitRef,
   visibleRef,
+  canAcceptInputRef,
 }: UseTerminalSizingArgs) {
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const ptyResizeTimerRef = useRef<number | null>(null);
@@ -42,20 +44,22 @@ export function useTerminalSizing({
         }
         const fitted = fitTerminalSafely(term, fit, el);
         if (!fitted) return;
+        const canSendResize = canAcceptInputRef ? canAcceptInputRef.current : true;
         const last = lastSentSizeRef.current;
         const sizeChanged = !last || last.cols !== fitted.cols || last.rows !== fitted.rows;
 
-        if (!last || immediateBackendResize) {
+        if (canSendResize && (!last || immediateBackendResize)) {
           if (immediateBackendResize || sizeChanged) {
             lastSentSizeRef.current = { cols: fitted.cols, rows: fitted.rows };
             harborWs.sendPtyResize(sessionId, fitted.cols, fitted.rows);
           }
-        } else if (sizeChanged) {
+        } else if (canSendResize && sizeChanged) {
           // Debounce backend SIGWINCH on continuous drag resizes and read live term size when firing.
           ptyResizeTimerRef.current = window.setTimeout(() => {
             ptyResizeTimerRef.current = null;
             const liveTerm = termRef.current;
             if (!liveTerm || !visibleRef.current) return;
+            if (canAcceptInputRef && !canAcceptInputRef.current) return;
             const targetCols = liveTerm.cols;
             const targetRows = liveTerm.rows;
             const prevSent = lastSentSizeRef.current;
@@ -73,7 +77,7 @@ export function useTerminalSizing({
         // ignore transient fit errors while container is hidden
       }
     },
-    [sessionId, containerRef, termRef, fitRef, visibleRef],
+    [sessionId, containerRef, termRef, fitRef, visibleRef, canAcceptInputRef],
   );
 
   const attachObservers = useCallback(

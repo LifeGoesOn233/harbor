@@ -1,28 +1,24 @@
-import { memo, useCallback } from "react";
+import { memo, useCallback, useMemo } from "react";
 import { harborApi } from "../../api/client";
-import type { SessionSummary } from "../../generated";
 import { jumpToNextAttentionSession } from "../../hooks/useGlobalShortcuts";
 import { useAppearanceStore } from "../../stores/appearanceStore";
 import { useHubStore } from "../../stores/hubStore";
 import { useOverlayStore } from "../../stores/overlayStore";
-import { buildOfflineNodesSet, isSessionOffline } from "../../stores/workbenchSelectors";
-import { isSessionLive } from "../../utils/sessionStatus";
+import {
+  buildOfflineNodesSet,
+  computeSessionStatus,
+  isSessionOffline,
+  useFocusedSession,
+} from "../../stores/workbenchSelectors";
+import { useWorkbenchStore } from "../../stores/workbenchStore";
+import { isSessionLive, needsAttention } from "../../utils/sessionStatus";
 import { formatShortcut } from "../../utils/shortcuts";
 import { DaemonSwitcherPopover } from "../DaemonSwitcherPopover";
 import { NodesStatusPopover } from "../NodesStatusPopover";
 import { StatusRunPopover } from "../StatusRunPopover";
 
-interface StatusbarProps {
-  focusedSession: SessionSummary | null;
-  waitingCount: number;
-  readResults: Record<string, string>;
-}
-
-export const Statusbar = memo(function Statusbar({
-  focusedSession,
-  waitingCount,
-  readResults,
-}: StatusbarProps) {
+export const Statusbar = memo(function Statusbar() {
+  const { focusedSession } = useFocusedSession();
   const activeProfile = useHubStore((s) => s.activeProfile);
   const health = useHubStore((s) => s.health);
   const daemonError = useHubStore((s) => s.daemonError);
@@ -35,13 +31,23 @@ export const Statusbar = memo(function Statusbar({
   const runCommand = useHubStore((s) => s.runCommand);
   const tailLog = useHubStore((s) => s.tailLog);
 
+  const readResults = useWorkbenchStore((s) => s.readResults);
   const activePopover = useOverlayStore((s) => s.activePopover);
   const togglePopover = useOverlayStore((s) => s.togglePopover);
   const closePopover = useOverlayStore((s) => s.closePopover);
   const openSettings = useOverlayStore((s) => s.openSettings);
   const uiZoom = useAppearanceStore((s) => s.appearance.uiZoom);
 
-  const offlineNodes = buildOfflineNodesSet(runtimeStatus);
+  const offlineNodes = useMemo(() => buildOfflineNodesSet(runtimeStatus), [runtimeStatus]);
+  const waitingCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          !s.archived &&
+          needsAttention(computeSessionStatus(s, wsConnected, offlineNodes, readResults)),
+      ).length,
+    [sessions, wsConnected, offlineNodes, readResults],
+  );
   const activeCount = sessions.filter((s) => !s.archived).length;
   const liveCount = sessions.filter(
     (s) => !s.archived && !isSessionOffline(s, wsConnected, offlineNodes) && isSessionLive(s),
@@ -139,7 +145,7 @@ export const Statusbar = memo(function Statusbar({
           <button
             type="button"
             className="status-btn status-approval"
-            onClick={() => jumpToNextAttentionSession(readResults)}
+            onClick={() => jumpToNextAttentionSession()}
             title={`Jump to next session needing attention (${formatShortcut("nextApproval")})`}
           >
             <span className="dot dot-warn" />

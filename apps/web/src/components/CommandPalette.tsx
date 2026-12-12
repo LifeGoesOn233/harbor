@@ -42,6 +42,8 @@ interface CommandPaletteProps {
   onOpenQuickOpen?: () => void;
   onOpenWorkspaceSearch?: () => void;
   onToggleMaximizeStage: () => void;
+  onToggleSurface?: () => void;
+  activeSurface?: "project" | "global";
   onOpenAddProject: () => void;
   onOpenNewSession: () => void;
   onOpenSettings: () => void;
@@ -66,6 +68,8 @@ export function CommandPalette({
   onOpenQuickOpen,
   onOpenWorkspaceSearch,
   onToggleMaximizeStage,
+  onToggleSurface,
+  activeSurface = "project",
   onOpenAddProject,
   onOpenNewSession,
   onOpenSettings,
@@ -188,6 +192,20 @@ export function CommandPalette({
         icon: <Maximize2 size={14} />,
         run: onToggleMaximizeStage,
       },
+      ...(onToggleSurface
+        ? [
+            {
+              id: "act:toggle-surface",
+              label:
+                activeSurface === "global"
+                  ? "Switch to Project Workspace"
+                  : "Switch to Global Workspace",
+              hint: "Toggle cross-project global surface and active project workbench",
+              icon: <Terminal size={14} />,
+              run: onToggleSurface,
+            },
+          ]
+        : []),
       {
         id: "act:settings",
         label: "Appearance, Font & Shortcuts Settings",
@@ -267,6 +285,8 @@ export function CommandPalette({
     onOpenQuickOpen,
     onOpenWorkspaceSearch,
     onToggleMaximizeStage,
+    onToggleSurface,
+    activeSurface,
     onOpenNewSession,
     onOpenAddProject,
     onOpenSettings,

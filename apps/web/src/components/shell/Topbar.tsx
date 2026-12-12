@@ -1,22 +1,24 @@
 import { Minus, PanelLeft, PanelRight, Search, Square, X } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 import { getDesktopPlatform, getDesktopRuntime, getDesktopWindowControls } from "../../api/client";
-import type { Project, SessionSummary } from "../../generated";
+import { useHubStore } from "../../stores/hubStore";
 import { useOverlayStore } from "../../stores/overlayStore";
+import { useActiveProject, useFocusedSession } from "../../stores/workbenchSelectors";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
 import { formatShortcut } from "../../utils/shortcuts";
 
-interface TopbarProps {
-  activeProject: Project | null;
-  focusedSession: SessionSummary | null;
-  activeSessionCount: number;
-}
+export const Topbar = memo(function Topbar() {
+  const activeSurface = useWorkbenchStore((s) => s.activeSurface);
+  const activeProject = useActiveProject();
+  const { focusedSession } = useFocusedSession();
+  const activeSessionCount = useHubStore((s) => {
+    if (activeSurface === "global") {
+      return s.sessions.filter((sess) => !sess.archived).length;
+    }
+    if (!activeProject) return 0;
+    return s.sessions.filter((sess) => sess.project_id === activeProject.id && !sess.archived).length;
+  });
 
-export const Topbar = memo(function Topbar({
-  activeProject,
-  focusedSession,
-  activeSessionCount,
-}: TopbarProps) {
   const showLeft = useWorkbenchStore((s) => s.showLeft);
   const showRight = useWorkbenchStore((s) => s.showRight);
   const toggleLeftSidebar = useWorkbenchStore((s) => s.toggleLeftSidebar);
@@ -34,6 +36,22 @@ export const Topbar = memo(function Topbar({
     return windowControls.onMaximizedChange(setWinMaximized);
   }, [windowControls]);
 
+  const sessionTag = focusedSession ? (
+    <span className="tag">
+      {focusedSession.node.kind === "remote_daemon"
+        ? `node · ${focusedSession.title}`
+        : focusedSession.node.kind === "ssh"
+          ? `ssh · ${focusedSession.node.ssh_host}`
+          : focusedSession.repos.length > 1
+            ? `multi-repo (${focusedSession.repos.length})`
+            : focusedSession.repos.length === 1
+              ? `git · ${focusedSession.repos[0]?.branch ?? "repo"}`
+              : focusedSession.title}
+    </span>
+  ) : (
+    <span className="tag">{activeSessionCount} sessions</span>
+  );
+
   return (
     <header
       className={`topbar ${isMacDesktop ? "mac-inset" : ""}`}
@@ -46,24 +64,15 @@ export const Topbar = memo(function Topbar({
         </div>
         <span className="divider-v" />
         <div className="breadcrumb">
-          {activeProject ? (
+          {activeSurface === "global" ? (
+            <>
+              <span className="breadcrumb-name">Global Workspace</span>
+              {sessionTag}
+            </>
+          ) : activeProject ? (
             <>
               <span className="breadcrumb-name">{activeProject.name}</span>
-              {focusedSession ? (
-                <span className="tag">
-                  {focusedSession.node.kind === "remote_daemon"
-                    ? `node · ${focusedSession.title}`
-                    : focusedSession.node.kind === "ssh"
-                      ? `ssh · ${focusedSession.node.ssh_host}`
-                      : focusedSession.repos.length > 1
-                        ? `multi-repo (${focusedSession.repos.length})`
-                        : focusedSession.repos.length === 1
-                          ? `git · ${focusedSession.repos[0]?.branch ?? "repo"}`
-                          : focusedSession.title}
-                </span>
-              ) : (
-                <span className="tag">{activeSessionCount} sessions</span>
-              )}
+              {sessionTag}
             </>
           ) : (
             <span>No project selected</span>

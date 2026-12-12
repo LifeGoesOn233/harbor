@@ -177,4 +177,51 @@ describe("PreviewStage diff fallback controls", () => {
     expect(buttons).toContain("Split");
     expect(headerHost.querySelector('[data-testid="diff-text-fallback-badge"]')).toBeNull();
   });
+
+  it("clears draftContent to null on Cancel edit so clean closed tabs stay LRU-evictable", async () => {
+    const onDraftChange = vi.fn();
+    await act(async () => {
+      root.render(
+        <PreviewStage
+          embeddedHeader
+          headerActionsHost={headerHost}
+          target={{
+            kind: "file",
+            data: {
+              rel_path: "notes.txt",
+              size: 8,
+              is_binary: false,
+              truncated: false,
+              content: "original",
+            },
+          }}
+          loading={false}
+          error={null}
+          hasActiveSession
+          session={makeSession()}
+          viewKey="sess-prev::file::notes.txt"
+          viewMeta={EMPTY_PREVIEW_VIEW}
+          initialScrollTop={0}
+          draftContent="dirty unsaved text"
+          editing
+          onDraftChange={onDraftChange}
+          onScrollChange={() => {}}
+          onUpdateViewMeta={() => {}}
+          onToggleDiffStaged={() => {}}
+          onSendToTui={async () => {}}
+          onSendToSession={async () => {}}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const cancelBtn = Array.from(headerHost.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Cancel",
+    );
+    expect(cancelBtn).toBeDefined();
+    await act(async () => {
+      cancelBtn!.click();
+    });
+    expect(onDraftChange).toHaveBeenCalledWith(null, false);
+  });
 });

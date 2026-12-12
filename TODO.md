@@ -47,21 +47,21 @@
 
 ### 阶段三 · 前端状态机、订阅边界下沉、按需分包与 Electron 壳加固
 
-- [ ] **统一前端异步生命周期、WS 缓冲保序与单调状态合并（架构 + P0/P1）**
+- [x] **统一前端异步生命周期、WS 缓冲保序与单调状态合并（架构 + P0/P1）**
   - 在 [hubStore.ts](apps/web/src/stores/hubStore.ts) 中落地真实 `AbortController` 生命周期（`captureWorkspace` 生成并在切 Hub 时中止 `signal`），为 `deleteProject` / `renameProject` 补齐 `projectsReqSeq` 版本守卫，并修复 `deleteSession` 在 `await` 后丢失 watermark 的竞态；
   - 在 [sessionSync.ts](apps/web/src/utils/sessionSync.ts) 维护已淘汰的 `supersededGenerations` 集合，防止旧进程迟到的 `session_state_changed` 把刚重启的新会话覆写回 `stopped`；
   - 在 [hubWs.ts](apps/web/src/api/hubWs.ts) 与 [useTerminalLifecycle.ts](apps/web/src/hooks/useTerminalLifecycle.ts) 严格串行化离线输入与实时按键（未完成 `hello` + generation 校验与缓冲冲刷前，新按键进入同一队列尾部保序），并在重连订阅时携带 `from_offset` 消除终端内容翻倍；
   - 为 [StatusRunPopover.tsx](apps/web/src/components/StatusRunPopover.tsx)、[TodoPanel.tsx](apps/web/src/components/TodoPanel.tsx)（排队写入在调用 `writeSessionFile` 前再次核对 `workspaceEpoch`）、[QuickOpenModal.tsx](apps/web/src/components/QuickOpenModal.tsx)（切到不可搜索会话递增 `reqSeqRef`）、[RightSidebar.tsx](apps/web/src/components/RightSidebar.tsx)（`loadRepoLog` 闭包）统一补齐上下文代次守卫。
-- [ ] **下沉根级订阅、打通 `activeSurface` 路由与按查看器真懒加载（架构收口）**
+- [x] **下沉根级订阅、打通 `activeSurface` 路由与按查看器真懒加载（架构收口）**
   - 收敛 [App.tsx](apps/web/src/App.tsx)（`HubWorkbench`）过宽的 19 项订阅与 34 个透传 Props：让 [WorkbenchStage.tsx](apps/web/src/components/WorkbenchStage.tsx)、两侧栏、状态栏与 [AppOverlays.tsx](apps/web/src/components/shell/AppOverlays.tsx) 按叶子状态独立订阅（`activeModal === null` 时不挂弹窗数据订阅），并拆分稳定的 `SessionStatusContext`，消除 `runtimeStatus` 轮询触发整树重渲染；
   - 打通 `activeSurface`（`"global"` / `"project"`）完整切换入口与布局键路由（[workbenchStore.ts](apps/web/src/stores/workbenchStore.ts)、[workbenchSelectors.ts](apps/web/src/stores/workbenchSelectors.ts)），修正 `spawnAndActivateSession`、`restartSession`、`tryConsumeNotification`、`jumpToNextAttentionSession`、文件预览与 `togglePreviewStage` 对 `project_id` 的隐式假设；
   - 拆分 [PreviewBodyRouter.tsx](apps/web/src/components/preview/PreviewBodyRouter.tsx) 中的重型查看器（CodeMirror、Markdown、Diff、Media）为独立动态分包，打开图片/PDF 不再拉取 CodeMirror 与 Markdown；
   - 重构 [ChunkErrorBoundary.tsx](apps/web/src/components/ChunkErrorBoundary.tsx) 与 [PreviewPaneHost.tsx](apps/web/src/components/PreviewPaneHost.tsx) / [AppOverlays.tsx](apps/web/src/components/shell/AppOverlays.tsx) 的懒加载工厂，消除模块级已 rejected `React.lazy()` 单例卡死，确保 chunk 短暂 404 后 Retry 或重开弹窗可真正恢复。
-- [ ] **预览、终端与工作台交互回归修复（P1/P2）**
+- [x] **预览、终端与工作台交互回归修复（P1/P2）**
   - [PreviewStage.tsx](apps/web/src/components/PreviewStage.tsx)、[previewStore.ts](apps/web/src/stores/previewStore.ts)、[workbenchStore.ts](apps/web/src/stores/workbenchStore.ts)：Cancel 编辑清掉脏 `draftContent` 恢复 LRU 回收；正确更新 `lastScrolledSeqRef` 并在消费后清空 `scrollToLineTarget`；切 Tab 清理 `annotatingRef` / `deliveryError` 并绑定目标路径；被取消或失败的 `loadPreview` 不再覆写 `viewMeta`；`removeSessions` 同步清理 `lastClosedPreview` 与 `scrollToLineTarget`；
   - [TerminalPane.tsx](apps/web/src/components/TerminalPane.tsx) 与 [useTerminalLifecycle.ts](apps/web/src/hooks/useTerminalLifecycle.ts)：将禁用输入判断由 `process === "stopped"` 改为 `process !== "running"`（已退出进程不可继续输入/粘贴）；
   - [workbenchStore.ts](apps/web/src/stores/workbenchStore.ts) 切 Hub 时退出 Stage 最大化避免两侧栏卡死隐藏；[ArchivedView.tsx](apps/web/src/components/sidebar/ArchivedView.tsx) 点击归档会话不再持久化幽灵 Tab；[hubClient.ts](apps/web/src/api/hubClient.ts) 去掉 `GET` 多余头避免无谓 CORS preflight。
-- [ ] **Electron 桌面壳与开发脚本加固（P1/P2）**
+- [x] **Electron 桌面壳与开发脚本加固（P1/P2）**
   - [main.mjs](apps/desktop/electron/main.mjs) 与 [daemonBootstrap.mjs](apps/desktop/electron/daemonBootstrap.mjs)：为 `refreshDaemonBootstrap` 增加并发去重；启动内嵌 daemon 显式传 `--mode hub` 并监听异常退出更新状态；`HARBOR_REMOTE_HUB=1` 不再阻塞首个窗口 8 秒；macOS 无窗口时点击原生通知重新打开主窗口；
   - [dev.mjs](apps/desktop/electron/dev.mjs)：启动失败时可靠清理子 Vite 进程。
 

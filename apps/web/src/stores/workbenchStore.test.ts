@@ -60,4 +60,63 @@ describe("workbenchStore global vs project surfaces", () => {
       "surface:inbox",
     ]);
   });
+
+  it("restores pre-maximize sidebars when switching Hubs and prevents archived session ghost tabs", async () => {
+    const store = useWorkbenchStore.getState();
+    expect(store.showLeft).toBe(true);
+    expect(store.showRight).toBe(true);
+
+    store.toggleMaximizeStage();
+    expect(useWorkbenchStore.getState().stageMaximized).toBe(true);
+    expect(useWorkbenchStore.getState().showLeft).toBe(false);
+    expect(useWorkbenchStore.getState().showRight).toBe(false);
+
+    useWorkbenchStore.getState().hydrateForScope(":http://remote:4747");
+    expect(useWorkbenchStore.getState().stageMaximized).toBe(false);
+    expect(useWorkbenchStore.getState().showLeft).toBe(true);
+    expect(useWorkbenchStore.getState().showRight).toBe(true);
+
+    const { useHubStore } = await import("./hubStore");
+    const { workbenchActions } = await import("./workbenchActions");
+    useHubStore.setState({
+      sessions: [
+        {
+          id: "arch-1",
+          project_id: "proj-1",
+          title: "Archived",
+          workload: "shell",
+          node: { kind: "local" },
+          root_path: "/repo",
+          preset_id: null,
+          command: "bash",
+          args: [],
+          cwd: "/repo",
+          repos: [],
+          commands: [],
+          forwards: [],
+          archived: true,
+          created_at: "2026-01-01T00:00:00Z",
+          facts: {
+            generation: "g1",
+            seq: 1,
+            process: "stopped",
+            turn: "unknown",
+            source: "none",
+          },
+          capabilities: {
+            fs_list: true,
+            fs_read: true,
+            fs_write: true,
+            fs_raw: true,
+            fs_search: true,
+            paste_image: false,
+            git: false,
+            forwards: false,
+          },
+        },
+      ],
+    });
+    workbenchActions.selectSession("proj-1", "arch-1");
+    expect(useWorkbenchStore.getState().layouts["proj-1"]).toBeUndefined();
+  });
 });

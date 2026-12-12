@@ -43,6 +43,7 @@ export interface CodeMirrorDocumentViewProps {
   selStart: number | null;
   selEnd: number | null;
   scrollToLineReq?: { line: number; seq: number } | null;
+  onScrollToLineConsumed?: (seq: number) => void;
   initialScrollTop: number;
   onChange: (nextValue: string) => void;
   onSave: () => void;
@@ -338,6 +339,7 @@ export function CodeMirrorDocumentView({
   selStart,
   selEnd,
   scrollToLineReq,
+  onScrollToLineConsumed,
   initialScrollTop,
   onChange,
   onSave,
@@ -374,6 +376,8 @@ export function CodeMirrorDocumentView({
   onLineClickRef.current = onLineClick;
   const onScrollChangeRef = useRef(onScrollChange);
   onScrollChangeRef.current = onScrollChange;
+  const onScrollToLineConsumedRef = useRef(onScrollToLineConsumed);
+  onScrollToLineConsumedRef.current = onScrollToLineConsumed;
   const onContextMenuRef = useRef(onContextMenuSelection);
   onContextMenuRef.current = onContextMenuSelection;
 
@@ -558,6 +562,7 @@ export function CodeMirrorDocumentView({
     view.dispatch({
       effects: EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
     });
+    onScrollToLineConsumedRef.current?.(scrollToLineReq.seq);
   }, [scrollToLineReq, value]);
 
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {

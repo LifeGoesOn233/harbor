@@ -25,9 +25,10 @@ import type {
   SessionSummary,
   SshHostEntry,
 } from "../generated";
-import { mergeMonotonicFacts, mergeSessionSnapshot } from "../utils/sessionSync";
+import { SupersededGenerationTracker, mergeMonotonicFacts, mergeSessionSnapshot } from "../utils/sessionSync";
 import { cleanupProjectStorage } from "../utils/storage";
 import {
+  findTabLocation,
   focusOrOpenTerminalTab,
   pinTerminalTabBySession,
   splitPaneWithTab,
@@ -37,7 +38,7 @@ import {
 import { useDraftStore } from "./draftStore";
 import { useOverlayStore } from "./overlayStore";
 import { usePreviewStore } from "./previewStore";
-import { useWorkbenchStore } from "./workbenchStore";
+import { GLOBAL_SURFACE_KEY, useWorkbenchStore } from "./workbenchStore";
 
 export interface HubStoreState {
   activeProfile: DaemonProfile;
@@ -83,6 +84,7 @@ export interface HubStoreState {
   spawnAndActivateSession: (
     payload: CreateSessionRequest,
     splitTarget?: { paneId: string; direction: SplitDirection },
+    opts?: { layoutKey?: string },
   ) => Promise<SessionSummary>;
   launchPresetAtLocation: (
     project: Project,
@@ -109,6 +111,7 @@ export interface HubStoreState {
 
 // Non-reactive transport/concurrency watermarks isolated outside React subscriptions.
 let workspaceEpoch = 1;
+let workspaceAbortController = new AbortController();
 let projectsReqSeq = 0;
 let snapshotReqSeq = 0;
 let fullSnapshotApplied = 0;
@@ -121,11 +124,31 @@ let fullSyncInFlight: Promise<void> | null = null;
 let fullSyncPending = false;
 let wsProtocolError: string | null = null;
 const MAX_EARLY_SESSION_FACTS = 128;
+const MAX_DELETED_SESSION_WATERMARKS = 256;
 const earlySessionFacts = new Map<string, SessionFacts>();
+const deletedSessionWatermarks = new Map<string, number>();
+const supersededGenerations = new SupersededGenerationTracker();
+
+function recordDeletedSessionWatermark(sessionId: string, reqSeq: number): void {
+  if (deletedSessionWatermarks.has(sessionId)) {
+    deletedSessionWatermarks.delete(sessionId);
+  }
+  deletedSessionWatermarks.set(sessionId, reqSeq);
+  while (deletedSessionWatermarks.size > MAX_DELETED_SESSION_WATERMARKS) {
+    const oldest = deletedSessionWatermarks.keys().next().value;
+    if (oldest === undefined) break;
+    deletedSessionWatermarks.delete(oldest);
+  }
+}
 
 function bufferEarlySessionFacts(sessionId: string, incoming: SessionFacts): void {
+  if (supersededGenerations.isSuperseded(sessionId, incoming.generation)) {
+    return;
+  }
   const prev = earlySessionFacts.get(sessionId);
-  const merged = prev ? mergeMonotonicFacts(prev, incoming) : incoming;
+  const merged = prev
+    ? mergeMonotonicFacts(prev, incoming, { sessionId, superseded: supersededGenerations })
+    : incoming;
   if (earlySessionFacts.has(sessionId)) {
     earlySessionFacts.delete(sessionId);
   }
@@ -142,11 +165,16 @@ function consumeMergedFacts(
   incoming: SessionFacts,
   existing?: SessionFacts,
 ): SessionFacts {
-  let merged = existing ? mergeMonotonicFacts(existing, incoming) : incoming;
+  let merged = existing
+    ? mergeMonotonicFacts(existing, incoming, { sessionId, superseded: supersededGenerations })
+    : incoming;
   const early = earlySessionFacts.get(sessionId);
   if (early) {
-    merged = mergeMonotonicFacts(merged, early);
+    merged = mergeMonotonicFacts(merged, early, { sessionId, superseded: supersededGenerations });
     earlySessionFacts.delete(sessionId);
+  }
+  if (existing && merged.generation !== existing.generation) {
+    harborWs.clearSessionOffset(sessionId);
   }
   return merged;
 }
@@ -155,7 +183,7 @@ interface WorkspaceContext {
   epoch: number;
   profile: DaemonProfile;
   scope: string;
-  signal?: AbortSignal;
+  signal: AbortSignal;
 }
 
 function captureWorkspace(scope: string, activeProfile: DaemonProfile): WorkspaceContext {
@@ -163,12 +191,14 @@ function captureWorkspace(scope: string, activeProfile: DaemonProfile): Workspac
     epoch: workspaceEpoch,
     profile: activeProfile,
     scope,
+    signal: workspaceAbortController.signal,
   };
 }
 
 function isCurrentWorkspace(ctx: WorkspaceContext, activeProfile: DaemonProfile): boolean {
   return (
     ctx.epoch === workspaceEpoch &&
+    !ctx.signal.aborted &&
     activeProfile.id === ctx.profile.id &&
     activeProfile.url === ctx.profile.url
   );
@@ -181,6 +211,8 @@ function isAbortError(err: unknown): boolean {
 }
 
 function resetWorkspaceLifecycle(): number {
+  workspaceAbortController.abort(new DOMException("Workspace switched", "AbortError"));
+  workspaceAbortController = new AbortController();
   workspaceEpoch += 1;
   projectsReqSeq = 0;
   snapshotReqSeq = 0;
@@ -194,6 +226,8 @@ function resetWorkspaceLifecycle(): number {
   fullSyncPending = false;
   wsProtocolError = null;
   earlySessionFacts.clear();
+  deletedSessionWatermarks.clear();
+  supersededGenerations.clear();
   return workspaceEpoch;
 }
 
@@ -214,6 +248,7 @@ function tryConsumeNotification(
     return false;
   }
   const wb = useWorkbenchStore.getState();
+  wb.setActiveSurface("project");
   wb.setActiveProjectId(projectId);
   if (sessionId) {
     wb.updateLayout(
@@ -335,6 +370,9 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
       } else if (evt.type === "nodes_changed") {
         void get().refreshRuntimeStatus();
       } else if (evt.type === "session_state_changed") {
+        if (supersededGenerations.isSuperseded(evt.session_id, evt.facts.generation)) {
+          return;
+        }
         if (evt.facts.process !== "running") {
           harborWs.discardOfflineInputForSession(
             evt.session_id,
@@ -344,6 +382,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         } else {
           harborWs.discardStaleOfflineInput(evt.session_id, evt.facts.generation);
         }
+        let genChanged = false;
         set((s) => {
           const found = s.sessions.some((sess) => sess.id === evt.session_id);
           if (!found) {
@@ -352,13 +391,22 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
           }
           earlySessionFacts.delete(evt.session_id);
           return {
-            sessions: s.sessions.map((sess) =>
-              sess.id === evt.session_id
-                ? { ...sess, facts: mergeMonotonicFacts(sess.facts, evt.facts) }
-                : sess,
-            ),
+            sessions: s.sessions.map((sess) => {
+              if (sess.id !== evt.session_id) return sess;
+              const nextFacts = mergeMonotonicFacts(sess.facts, evt.facts, {
+                sessionId: evt.session_id,
+                superseded: supersededGenerations,
+              });
+              if (nextFacts.generation !== sess.facts.generation) {
+                genChanged = true;
+              }
+              return { ...sess, facts: nextFacts };
+            }),
           };
         });
+        if (genChanged) {
+          harborWs.clearSessionOffset(evt.session_id);
+        }
       } else if (evt.type === "session_title_changed") {
         set((s) => ({
           sessions: s.sessions.map((sess) =>
@@ -422,6 +470,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         if (request < fullSnapshotApplied) return;
         fullSnapshotApplied = request;
       }
+      const prevById = new Map(get().sessions.map((s) => [s.id, s]));
       const mergedSnapshot = mergeSessionSnapshot({
         current: get().sessions,
         snapshot,
@@ -429,10 +478,12 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         request,
         initialGenerations: initial,
         scopedWatermarks: scopedSnapshotApplied,
+        deletedSessionWatermarks,
+        superseded: supersededGenerations,
       });
       const nextSessions = mergedSnapshot.map((sess) => ({
         ...sess,
-        facts: consumeMergedFacts(sess.id, sess.facts),
+        facts: consumeMergedFacts(sess.id, sess.facts, prevById.get(sess.id)?.facts),
       }));
       const consumed = tryConsumeNotification(get().pendingNotification, get().projects, nextSessions);
       set({
@@ -616,6 +667,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
     try {
       await harborApi.updateProject(project.id, { name: null, pinned: !project.pinned }, ctx.signal);
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
+      projectsReqSeq += 1;
       await get().refreshProjects();
     } catch {
       // handled on next refresh
@@ -627,11 +679,13 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
     try {
       await harborApi.updateProject(projectId, { archived }, ctx.signal);
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
+      projectsReqSeq += 1;
       const wb = useWorkbenchStore.getState();
       if (archived && wb.activeProjectId === projectId) {
         const nextProj = get().projects.find((p) => p.id !== projectId && !p.archived) ?? null;
         wb.setActiveProjectId(nextProj?.id ?? null);
       } else if (!archived) {
+        wb.setActiveSurface("project");
         wb.setActiveProjectId(projectId);
       }
       await get().refreshProjects();
@@ -645,6 +699,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
     try {
       const updated = await harborApi.updateProject(projectId, { name, pinned: null }, ctx.signal);
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
+      projectsReqSeq += 1;
       set((s) => ({
         projects: s.projects.map((p) => (p.id === updated.id ? { ...p, name: updated.name } : p)),
       }));
@@ -655,6 +710,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
 
   applyProjectUpdate: (updated, expectedEpoch) => {
     if (expectedEpoch !== undefined && expectedEpoch !== workspaceEpoch) return;
+    projectsReqSeq += 1;
     set((s) => ({
       projects: s.projects.map((p) =>
         p.id === updated.id ? { ...p, icon_revision: updated.icon_revision } : p,
@@ -664,10 +720,13 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
 
   onProjectCreated: (created, expectedEpoch) => {
     if (expectedEpoch !== undefined && expectedEpoch !== workspaceEpoch) return;
+    projectsReqSeq += 1;
     set((s) => ({
       projects: [created, ...s.projects.filter((p) => p.id !== created.id)],
     }));
-    useWorkbenchStore.getState().setActiveProjectId(created.id);
+    const wb = useWorkbenchStore.getState();
+    wb.setActiveSurface("project");
+    wb.setActiveProjectId(created.id);
   },
 
   reorderProjects: async (orderedIds, pinSync) => {
@@ -697,6 +756,8 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
       }
       await harborApi.reorderProjects(orderedIds, ctx.signal);
+      if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
+      projectsReqSeq += 1;
     } catch {
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
       await get().refreshProjects().catch(() => {});
@@ -711,6 +772,13 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
     try {
       await harborApi.deleteProject(id, ctx.signal);
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
+      projectsReqSeq += 1;
+      const delSeq = ++snapshotReqSeq;
+      scopedSnapshotApplied[id] = Math.max(scopedSnapshotApplied[id] ?? 0, delSeq);
+      for (const sid of orphanedSessionIds) {
+        recordDeletedSessionWatermark(sid, delSeq);
+        harborWs.clearSessionOffset(sid);
+      }
       usePreviewStore.getState().removeSessions(orphanedSessionIds);
       const draft = useDraftStore.getState();
       for (const sid of orphanedSessionIds) {
@@ -731,7 +799,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
     }
   },
 
-  spawnAndActivateSession: async (payload, splitTarget) => {
+  spawnAndActivateSession: async (payload, splitTarget, opts) => {
     const ctx = captureWorkspace(get().scope, get().activeProfile);
     set({ spawnError: null });
     const spawnReqSeq = ++snapshotReqSeq;
@@ -750,9 +818,17 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
     set({ sessions: nextSessions });
 
     const wb = useWorkbenchStore.getState();
-    wb.setActiveProjectId(mergedCreated.project_id);
+    const targetSurfaceKey =
+      opts?.layoutKey ??
+      (splitTarget && wb.activeSurface === "global" ? GLOBAL_SURFACE_KEY : null);
+    const targetLayoutKey =
+      targetSurfaceKey === GLOBAL_SURFACE_KEY ? GLOBAL_SURFACE_KEY : mergedCreated.project_id;
+    if (targetLayoutKey !== GLOBAL_SURFACE_KEY) {
+      wb.setActiveSurface("project");
+      wb.setActiveProjectId(mergedCreated.project_id);
+    }
     wb.updateLayout(
-      mergedCreated.project_id,
+      targetLayoutKey,
       (prev) => {
         if (splitTarget) {
           return splitPaneWithTab(prev, splitTarget.paneId, splitTarget.direction, {
@@ -884,7 +960,13 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
       set((s) => ({
         sessions: s.sessions.map((sess) =>
           sess.id === id
-            ? { ...stopped, facts: mergeMonotonicFacts(sess.facts, stopped.facts) }
+            ? {
+                ...stopped,
+                facts: mergeMonotonicFacts(sess.facts, stopped.facts, {
+                  sessionId: id,
+                  superseded: supersededGenerations,
+                }),
+              }
             : sess,
         ),
       }));
@@ -899,6 +981,10 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
     try {
       const restarted = await harborApi.restartSession(session.id, resume, ctx.signal);
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
+      if (restarted.facts.generation !== session.facts.generation) {
+        supersededGenerations.markSuperseded(session.id, session.facts.generation);
+        harborWs.clearSessionOffset(session.id);
+      }
       const nextSessions = get().sessions.map((s) =>
         s.id === restarted.id
           ? { ...restarted, facts: consumeMergedFacts(restarted.id, restarted.facts, s.facts) }
@@ -906,9 +992,16 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
       );
       set({ sessions: nextSessions });
       const wb = useWorkbenchStore.getState();
-      wb.setActiveProjectId(restarted.project_id);
+      const onGlobal =
+        wb.activeSurface === "global" &&
+        Boolean(findTabLocation(wb.layouts[GLOBAL_SURFACE_KEY]?.root, terminalTabId(restarted.id)));
+      const targetLayoutKey = onGlobal ? GLOBAL_SURFACE_KEY : restarted.project_id;
+      if (!onGlobal) {
+        wb.setActiveSurface("project");
+        wb.setActiveProjectId(restarted.project_id);
+      }
       wb.updateLayout(
-        restarted.project_id,
+        targetLayoutKey,
         (prev) => focusOrOpenTerminalTab(prev, restarted.id, { preview: false }),
         nextSessions,
       );
@@ -925,7 +1018,13 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
       const nextSessions = get().sessions.map((s) =>
         s.id === id
-          ? { ...updated, facts: mergeMonotonicFacts(s.facts, updated.facts) }
+          ? {
+              ...updated,
+              facts: mergeMonotonicFacts(s.facts, updated.facts, {
+                sessionId: id,
+                superseded: supersededGenerations,
+              }),
+            }
           : s,
       );
       set({ sessions: nextSessions });
@@ -940,12 +1039,21 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
 
   deleteSession: async (id) => {
     const ctx = captureWorkspace(get().scope, get().activeProfile);
-    const deletedProjectId = get().sessions.find((s) => s.id === id)?.project_id;
+    let deletedProjectId = get().sessions.find((s) => s.id === id)?.project_id;
     try {
       await harborApi.deleteSession(id, ctx.signal);
       if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
+      deletedProjectId ??= get().sessions.find((s) => s.id === id)?.project_id;
+      const delSeq = ++snapshotReqSeq;
+      recordDeletedSessionWatermark(id, delSeq);
+      harborWs.clearSessionOffset(id);
       if (deletedProjectId) {
-        scopedSnapshotApplied[deletedProjectId] = ++snapshotReqSeq;
+        scopedSnapshotApplied[deletedProjectId] = Math.max(
+          scopedSnapshotApplied[deletedProjectId] ?? 0,
+          delSeq,
+        );
+      } else {
+        fullSnapshotApplied = Math.max(fullSnapshotApplied, delSeq);
       }
       const nextSessions = get().sessions.filter((s) => s.id !== id);
       set({ sessions: nextSessions });

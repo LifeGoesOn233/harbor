@@ -15,8 +15,6 @@ interface ArchivedViewProps {
   onCommitRename: (originalValue: string) => void;
   onArchiveProject: (projectId: string, archived: boolean) => void;
   onDeleteProject: (id: string) => void;
-  onSelectSession: (projectId: string, sessionId: string) => void;
-  onPinSession?: (projectId: string, sessionId: string) => void;
   onRestartSession: (session: SessionSummary) => void;
   onArchiveSession: (sessionId: string, archived: boolean) => void;
   onOpenNewSessionModal: (projectId: string, presetNode?: NodeRef, presetPath?: string) => void;
@@ -39,8 +37,6 @@ export function ArchivedView({
   onCommitRename,
   onArchiveProject,
   onDeleteProject,
-  onSelectSession,
-  onPinSession,
   onRestartSession,
   onArchiveSession,
   onOpenNewSessionModal,
@@ -149,8 +145,8 @@ export function ArchivedView({
                 editing={editing}
                 onSetEditing={onSetEditing}
                 onCommitRename={onCommitRename}
-                onSelectSession={onSelectSession}
-                onPinSession={onPinSession}
+                onSelectSession={() => {}}
+                onPinSession={undefined}
                 onRestartSession={onRestartSession}
                 onArchiveSession={onArchiveSession}
                 onOpenNewSessionModal={onOpenNewSessionModal}

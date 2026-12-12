@@ -11,7 +11,10 @@ import {
   Trash2,
 } from "lucide-react";
 import { memo, useMemo, useState } from "react";
-import type { NodeRef, Project, SessionSummary } from "../generated";
+import type { Project, SessionSummary } from "../generated";
+import { useHubStore } from "../stores/hubStore";
+import { workbenchActions } from "../stores/workbenchActions";
+import { useFocusedSession } from "../stores/workbenchSelectors";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { isSessionStopped } from "../utils/sessionStatus";
 import { ProjectIconDialog } from "./ProjectIcon";
@@ -22,56 +25,15 @@ import { StatesView } from "./sidebar/StatesView";
 
 type SidebarViewMode = "projects" | "states" | "archived";
 
-interface LeftSidebarProps {
-  projects: Project[];
-  sessions: SessionSummary[];
-  activeProjectId: string | null;
-  activeSessionId: string | null;
-  onSelectProject: (id: string) => void;
-  onTogglePinProject: (project: Project) => void;
-  onIconSaved: (updated: Project) => void;
-  onRenameProject: (projectId: string, name: string) => void;
-  onArchiveProject: (projectId: string, archived: boolean) => void;
-  onReorderProjects: (
-    orderedIds: string[],
-    pinSync?: { id: string; pinned: boolean },
-  ) => void;
-  onDeleteProject: (id: string) => void;
-  onSelectSession: (projectId: string, sessionId: string) => void;
-  onPinSession?: (projectId: string, sessionId: string) => void;
-  onRenameSession: (sessionId: string, title: string) => void;
-  onArchiveSession: (sessionId: string, archived: boolean) => void;
-  onRestartSession: (session: SessionSummary) => void;
-  onDeleteSession: (sessionId: string) => void;
-  onOpenAddProjectModal: () => void;
-  onOpenNewSessionModal: (projectId: string, presetNode?: NodeRef, presetPath?: string) => void;
-  onDragStartSession?: (sessionId: string) => void;
-  onDragEndWorkbench?: () => void;
-}
+export const LeftSidebar = memo(function LeftSidebar() {
+  const projects = useHubStore((s) => s.projects);
+  const sessions = useHubStore((s) => s.sessions);
+  const activeSurface = useWorkbenchStore((s) => s.activeSurface);
+  const storeActiveProjectId = useWorkbenchStore((s) => s.activeProjectId);
+  const { focusedSession } = useFocusedSession();
+  const activeProjectId = activeSurface === "project" ? storeActiveProjectId : null;
+  const activeSessionId = focusedSession?.id ?? null;
 
-export const LeftSidebar = memo(function LeftSidebar({
-  projects,
-  sessions,
-  activeProjectId,
-  activeSessionId,
-  onSelectProject,
-  onTogglePinProject,
-  onRenameProject,
-  onIconSaved,
-  onArchiveProject,
-  onReorderProjects,
-  onDeleteProject,
-  onSelectSession,
-  onPinSession,
-  onRenameSession,
-  onArchiveSession,
-  onRestartSession,
-  onDeleteSession,
-  onOpenAddProjectModal,
-  onOpenNewSessionModal,
-  onDragStartSession,
-  onDragEndWorkbench,
-}: LeftSidebarProps) {
   const [viewMode, setViewMode] = useState<SidebarViewMode>("projects");
   const collapsedProjects = useWorkbenchStore((s) => s.collapsedProjects);
   const toggleCollapse = useWorkbenchStore((s) => s.toggleProjectCollapsed);
@@ -108,9 +70,9 @@ export const LeftSidebar = memo(function LeftSidebar({
     setEditing(null);
     if (!trimmed || trimmed === originalValue) return;
     if (kind === "project") {
-      onRenameProject(id, trimmed);
+      workbenchActions.renameProject(id, trimmed);
     } else {
-      onRenameSession(id, trimmed);
+      workbenchActions.renameSession(id, trimmed);
     }
   };
 
@@ -118,7 +80,7 @@ export const LeftSidebar = memo(function LeftSidebar({
     <aside className="pane" aria-label="Projects and Sessions">
       <div className="pane-header">
         <span>Projects</span>
-        <button className="icon-btn" onClick={onOpenAddProjectModal} title="Create Project">
+        <button className="icon-btn" onClick={workbenchActions.openAddProjectModal} title="Create Project">
           <Plus size={14} />
           Add
         </button>
@@ -164,15 +126,15 @@ export const LeftSidebar = memo(function LeftSidebar({
             editing={editing}
             onSetEditing={setEditing}
             onCommitRename={commitRename}
-            onSelectSession={onSelectSession}
-            onPinSession={onPinSession}
-            onRestartSession={onRestartSession}
-            onArchiveSession={onArchiveSession}
-            onOpenNewSessionModal={onOpenNewSessionModal}
-            onDeleteSession={onDeleteSession}
+            onSelectSession={workbenchActions.selectSession}
+            onPinSession={workbenchActions.pinSession}
+            onRestartSession={workbenchActions.restartSession}
+            onArchiveSession={workbenchActions.archiveSession}
+            onOpenNewSessionModal={workbenchActions.openNewSessionForSidebar}
+            onDeleteSession={workbenchActions.deleteSession}
             onOpenSessionContextMenu={(session, x, y) => setCtxMenu({ kind: "session", session, x, y })}
-            onDragStartSession={onDragStartSession}
-            onDragEndWorkbench={onDragEndWorkbench}
+            onDragStartSession={workbenchActions.dragStartSession}
+            onDragEndWorkbench={workbenchActions.dragEnd}
           />
         ) : viewMode === "archived" ? (
           <ArchivedView
@@ -185,18 +147,16 @@ export const LeftSidebar = memo(function LeftSidebar({
             editing={editing}
             onSetEditing={setEditing}
             onCommitRename={commitRename}
-            onArchiveProject={onArchiveProject}
-            onDeleteProject={onDeleteProject}
-            onSelectSession={onSelectSession}
-            onPinSession={onPinSession}
-            onRestartSession={onRestartSession}
-            onArchiveSession={onArchiveSession}
-            onOpenNewSessionModal={onOpenNewSessionModal}
-            onDeleteSession={onDeleteSession}
+            onArchiveProject={workbenchActions.archiveProject}
+            onDeleteProject={workbenchActions.deleteProject}
+            onRestartSession={workbenchActions.restartSession}
+            onArchiveSession={workbenchActions.archiveSession}
+            onOpenNewSessionModal={workbenchActions.openNewSessionForSidebar}
+            onDeleteSession={workbenchActions.deleteSession}
             onOpenProjectContextMenu={(project, x, y) => setCtxMenu({ kind: "project", project, x, y })}
             onOpenSessionContextMenu={(session, x, y) => setCtxMenu({ kind: "session", session, x, y })}
-            onDragStartSession={onDragStartSession}
-            onDragEndWorkbench={onDragEndWorkbench}
+            onDragStartSession={workbenchActions.dragStartSession}
+            onDragEndWorkbench={workbenchActions.dragEnd}
           />
         ) : (
           <ProjectsTree
@@ -211,22 +171,22 @@ export const LeftSidebar = memo(function LeftSidebar({
             onSetEditing={setEditing}
             onCommitRename={commitRename}
             onToggleCollapse={toggleCollapse}
-            onSelectProject={onSelectProject}
-            onTogglePinProject={onTogglePinProject}
-            onArchiveProject={onArchiveProject}
-            onReorderProjects={onReorderProjects}
-            onDeleteProject={onDeleteProject}
-            onOpenAddProjectModal={onOpenAddProjectModal}
-            onOpenNewSessionModal={onOpenNewSessionModal}
-            onSelectSession={onSelectSession}
-            onPinSession={onPinSession}
-            onRestartSession={onRestartSession}
-            onArchiveSession={onArchiveSession}
-            onDeleteSession={onDeleteSession}
+            onSelectProject={workbenchActions.selectProject}
+            onTogglePinProject={workbenchActions.togglePinProject}
+            onArchiveProject={workbenchActions.archiveProject}
+            onReorderProjects={workbenchActions.reorderProjects}
+            onDeleteProject={workbenchActions.deleteProject}
+            onOpenAddProjectModal={workbenchActions.openAddProjectModal}
+            onOpenNewSessionModal={workbenchActions.openNewSessionForSidebar}
+            onSelectSession={workbenchActions.selectSession}
+            onPinSession={workbenchActions.pinSession}
+            onRestartSession={workbenchActions.restartSession}
+            onArchiveSession={workbenchActions.archiveSession}
+            onDeleteSession={workbenchActions.deleteSession}
             onOpenProjectContextMenu={(project, x, y) => setCtxMenu({ kind: "project", project, x, y })}
             onOpenSessionContextMenu={(session, x, y) => setCtxMenu({ kind: "session", session, x, y })}
-            onDragStartSession={onDragStartSession}
-            onDragEndWorkbench={onDragEndWorkbench}
+            onDragStartSession={workbenchActions.dragStartSession}
+            onDragEndWorkbench={workbenchActions.dragEnd}
           />
         )}
       </div>
@@ -235,7 +195,7 @@ export const LeftSidebar = memo(function LeftSidebar({
         <ProjectIconDialog
           key={iconProject.id}
           project={iconProject}
-          onSaved={onIconSaved}
+          onSaved={workbenchActions.iconSaved}
           onClose={() => setIconProjectId(null)}
         />
       )}
@@ -256,7 +216,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                     onClick={() => {
                       const pid = ctxMenu.project.id;
                       setCtxMenu(null);
-                      onOpenNewSessionModal(pid);
+                      workbenchActions.openNewSessionForSidebar(pid);
                     }}
                   >
                     New Session
@@ -266,7 +226,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                     onClick={() => {
                       const p = ctxMenu.project;
                       setCtxMenu(null);
-                      onTogglePinProject(p);
+                      workbenchActions.togglePinProject(p);
                     }}
                   >
                     {ctxMenu.project.pinned ? "Unpin Project" : "Pin Project"}
@@ -297,7 +257,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                 onClick={() => {
                   const p = ctxMenu.project;
                   setCtxMenu(null);
-                  onArchiveProject(p.id, !p.archived);
+                  workbenchActions.archiveProject(p.id, !p.archived);
                 }}
               >
                 {ctxMenu.project.archived ? "Unarchive Project" : "Archive Project"}
@@ -309,7 +269,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                 onClick={() => {
                   const pid = ctxMenu.project.id;
                   setCtxMenu(null);
-                  onDeleteProject(pid);
+                  workbenchActions.deleteProject(pid);
                 }}
               >
                 Delete Project
@@ -333,7 +293,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                   onClick={() => {
                     const s = ctxMenu.session;
                     setCtxMenu(null);
-                    onRestartSession(s);
+                    workbenchActions.restartSession(s);
                   }}
                 >
                   Restart Session
@@ -344,7 +304,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                 onClick={() => {
                   const s = ctxMenu.session;
                   setCtxMenu(null);
-                  onArchiveSession(s.id, !s.archived);
+                  workbenchActions.archiveSession(s.id, !s.archived);
                 }}
               >
                 {ctxMenu.session.archived ? "Unarchive Session" : "Archive Session"}
@@ -356,7 +316,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                 onClick={() => {
                   const sid = ctxMenu.session.id;
                   setCtxMenu(null);
-                  onDeleteSession(sid);
+                  workbenchActions.deleteSession(sid);
                 }}
               >
                 Delete Session

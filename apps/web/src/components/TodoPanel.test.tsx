@@ -14,7 +14,25 @@ const todoApiMocks = vi.hoisted(() => ({
 vi.mock("../api/client", () => ({
   getActiveDaemonProfile: () => ({ id: "default", name: "Local Hub", url: "" }),
   hubScopeKey: () => "",
+  getDesktopDaemonStatus: vi.fn(async () => null),
+  retryDesktopDaemon: vi.fn(async () => null),
+  sendDesktopNotification: vi.fn(),
+  selectNotificationHub: vi.fn(),
+  validateHubHealth: (h: unknown) => ({ ok: true as const, health: h }),
   harborApi: todoApiMocks,
+  harborWs: {
+    isConnected: () => false,
+    waitForReady: async () => false,
+    disconnect: () => {},
+    flushOfflineInputs: () => {},
+    discardOfflineInputForSession: () => {},
+    discardStaleOfflineInput: () => {},
+    discardAllOfflineInputs: () => {},
+    clearSessionOffset: () => {},
+    onProtocolError: () => () => {},
+    onStatus: () => () => {},
+    onControl: () => () => {},
+  },
 }));
 
 function makeTodoSession(): SessionSummary {
@@ -285,5 +303,55 @@ describe("TodoPanel file isolation", () => {
 
     expect(todoApiMocks.writeSessionFile).toHaveBeenCalledTimes(2);
     expect(diskContent).toBe("# Tasks\n- [x] Task A\n- [x] Task B\n");
+  });
+
+  it("aborts queued toggle before calling writeSessionFile if workspaceEpoch changes mid-queue", async () => {
+    todoApiMocks.quickOpenSessionFiles.mockResolvedValue({ files: ["TODO.md"] });
+    todoApiMocks.readSessionFile.mockResolvedValue({
+      rel_path: "TODO.md",
+      size: 32,
+      is_binary: false,
+      truncated: false,
+      content: "# Tasks\n- [ ] Task A\n- [ ] Task B\n",
+    });
+
+    let resolveWriteA!: () => void;
+    todoApiMocks.writeSessionFile.mockImplementationOnce(
+      () => new Promise<void>((res) => { resolveWriteA = res; }),
+    );
+
+    await act(async () => {
+      root.render(
+        <TodoPanel session={makeTodoSession()} onOpenFile={() => {}} onSendToTui={() => {}} />,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    const btnA = container.querySelector('button[aria-label*="Task A"]') as HTMLButtonElement;
+    const btnB = container.querySelector('button[aria-label*="Task B"]') as HTMLButtonElement;
+    await act(async () => {
+      btnA.click();
+      btnB.click();
+    });
+    expect(todoApiMocks.writeSessionFile).toHaveBeenCalledTimes(1);
+
+    const { useHubStore } = await import("../stores/hubStore");
+    await act(async () => {
+      useHubStore.getState().selectProfile({
+        id: "hub-b",
+        name: "Hub B",
+        url: "http://127.0.0.1:4999",
+      });
+    });
+
+    await act(async () => {
+      resolveWriteA();
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    // Second queued toggle must bail BEFORE invoking writeSessionFile against Hub B.
+    expect(todoApiMocks.writeSessionFile).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      useHubStore.getState().resetForTesting({ id: "default", name: "Local Hub", url: "" });
+    });
   });
 });

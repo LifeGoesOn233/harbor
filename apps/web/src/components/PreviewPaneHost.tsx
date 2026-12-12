@@ -1,13 +1,14 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useState, type ComponentType } from "react";
+import { Suspense, memo, useCallback, useEffect, useId, useState, type ComponentType } from "react";
 import type { SessionSummary } from "../generated";
 import { selectSessionDraftItems, useDraftStore } from "../stores/draftStore";
 import { usePreviewStore } from "../stores/previewStore";
 import { EMPTY_PREVIEW_VIEW, previewEntryId } from "../utils/previewState";
+import { createRetryableLazy } from "../utils/retryableLazy";
 import type { WorkbenchTab } from "../utils/workbenchLayout";
 import { ChunkErrorBoundary } from "./ChunkErrorBoundary";
 import type { PreviewStageProps } from "./preview/types";
 
-const LazyPreviewStage = lazy(() =>
+const lazyPreviewStage = createRetryableLazy(() =>
   import("./PreviewStage").then((m) => ({ default: m.PreviewStage })),
 );
 
@@ -51,7 +52,7 @@ export const PreviewPaneHost = memo(function PreviewPaneHost({
   onSendToTui,
   onSendToSession,
   onOpenFileLink,
-  PreviewComponent = LazyPreviewStage,
+  PreviewComponent,
 }: PreviewPaneHostProps) {
   const entryId = previewEntryId(tab.sessionId, tab.previewKey);
   const entry = usePreviewStore((s) => s.entries[entryId]);
@@ -127,9 +128,16 @@ export const PreviewPaneHost = memo(function PreviewPaneHost({
   );
 
   const handleFileSaved = useCallback(
-    (relPath: string, nextContent: string, newSize: number) =>
-      usePreviewStore.getState().markFileSaved(tab.sessionId, relPath, nextContent, newSize),
+    (relPath: string, nextContent: string, newSize: number, targetSessionId?: string) =>
+      usePreviewStore
+        .getState()
+        .markFileSaved(targetSessionId ?? tab.sessionId, relPath, nextContent, newSize),
     [tab.sessionId],
+  );
+
+  const handleScrollToLineConsumed = useCallback(
+    (seq: number) => usePreviewStore.getState().clearScrollToLine(seq),
+    [],
   );
 
   const handleOpenFileLink = useCallback(
@@ -141,7 +149,10 @@ export const PreviewPaneHost = memo(function PreviewPaneHost({
     [session, onOpenFileLink],
   );
 
+  const instanceId = useId();
   const [retrySeq, setRetrySeq] = useState(0);
+  const ResolvedPreviewComponent =
+    PreviewComponent ?? lazyPreviewStage.getComponent(`${instanceId}::${retrySeq}`);
 
   const initialScrollTop = entry
     ? usePreviewStore.getState().getScrollTop(tab.sessionId, tab.previewKey)
@@ -155,7 +166,7 @@ export const PreviewPaneHost = memo(function PreviewPaneHost({
       onRetry={() => setRetrySeq((n) => n + 1)}
     >
       <Suspense fallback={<div className="empty-state">Loading preview…</div>}>
-        <PreviewComponent
+        <ResolvedPreviewComponent
           embeddedHeader
           headerActionsHost={headerActionsHost}
           onPinTab={handlePinTab}
@@ -170,6 +181,7 @@ export const PreviewPaneHost = memo(function PreviewPaneHost({
           scrollToLineReq={
             scrollTarget ? { line: scrollTarget.line, seq: scrollTarget.seq } : null
           }
+          onScrollToLineConsumed={handleScrollToLineConsumed}
           annotations={annotations}
           draftContent={entry?.draftContent ?? null}
           editing={entry?.editing ?? false}

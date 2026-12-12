@@ -179,12 +179,24 @@ test("renders Mermaid sequence diagrams under production dist CSP and preserves 
   expect(cspErrors).toEqual([]);
 });
 
-test("isolates lazy modal and preview chunk 404 failures without blanking live terminal", async ({
+test("isolates lazy modal and preview chunk 404 failures without blanking live terminal and recovers on Retry", async ({
   page,
 }) => {
   await ensureProjectRegistered(daemon.url, fixtures.alphaPath, "proj-alpha");
   fs.writeFileSync(path.join(fixtures.alphaPath, "README.md"), "# Chunk Failure Test\n");
+  fs.copyFileSync(
+    path.join(repoRoot, "apps/desktop/icons/32x32.png"),
+    path.join(fixtures.alphaPath, "thumb.png"),
+  );
   await gotoHarbor(page, distServer.url);
+
+  const fetchedAssets: string[] = [];
+  page.on("request", (req) => {
+    const url = req.url();
+    if (url.includes("/assets/")) {
+      fetchedAssets.push(url);
+    }
+  });
 
   await page.locator(".project-card", { hasText: "proj-alpha" }).click();
   const sid = await launchSessionAndWait(page, () =>
@@ -193,6 +205,22 @@ test("isolates lazy modal and preview chunk 404 failures without blanking live t
   await typeInActiveTerminal(page, "echo BEFORE_CHUNK_404", sid);
   await waitForTerminalText(page, sid, "BEFORE_CHUNK_404");
 
+  // 1. Lazy PreviewStage 404 before any preview opens -> live terminal survives -> Retry recovers cleanly.
+  await page.route("**/assets/PreviewStage-*.js", (route) =>
+    route.fulfill({ status: 404, body: "not found" }),
+  );
+  await page.locator(".tree-row", { hasText: "thumb.png" }).first().click();
+  const previewErr = page.getByTestId("preview-chunk-error");
+  await expect(previewErr).toBeVisible();
+  await expect(page.locator(`.terminal-pane-wrap[data-session-id="${sid}"]`)).toBeVisible();
+
+  await page.unroute("**/assets/PreviewStage-*.js");
+  await previewErr.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.locator(".pane-preview img")).toBeVisible();
+  // Opening a lightweight PNG still must NOT pull CodeMirror or Markdown chunks.
+  expect(fetchedAssets.some((u) => /(^|\/)(codemirror|markdown)-/.test(u))).toBe(false);
+
+  // 2. Lazy SettingsModal 404 failure -> live terminal survives -> Retry recovers after unroute.
   await page.route("**/assets/SettingsModal-*.js", (route) =>
     route.fulfill({ status: 404, body: "not found" }),
   );
@@ -204,17 +232,27 @@ test("isolates lazy modal and preview chunk 404 failures without blanking live t
   );
   expect(rootChildrenAfterModalFail).toBeGreaterThan(0);
 
-  await modalErr.getByRole("button", { name: "Close", exact: true }).click();
-  await expect(modalErr).toBeHidden();
+  await page.unroute("**/assets/SettingsModal-*.js");
+  await modalErr.getByRole("button", { name: "Retry", exact: true }).click();
+  const settingsModal = page.locator(".modal", { hasText: "Settings" });
+  await expect(settingsModal).toBeVisible();
+  await settingsModal.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(settingsModal).toBeHidden();
+
   await typeInActiveTerminal(page, "echo AFTER_MODAL_CHUNK_FAIL", sid);
   await waitForTerminalText(page, sid, "AFTER_MODAL_CHUNK_FAIL");
 
-  await page.route("**/assets/PreviewStage-*.js", (route) =>
+  // 3. Lazy MarkdownPreviewBody 404 failure -> Retry recovers after unroute.
+  await page.route("**/assets/MarkdownPreviewBody-*.js", (route) =>
     route.fulfill({ status: 404, body: "not found" }),
   );
   await page.locator(".tree-row", { hasText: "README.md" }).first().click();
-  await expect(page.getByTestId("preview-chunk-error")).toBeVisible();
+  await expect(previewErr).toBeVisible();
   await expect(page.locator(`.terminal-pane-wrap[data-session-id="${sid}"]`)).toBeVisible();
+
+  await page.unroute("**/assets/MarkdownPreviewBody-*.js");
+  await previewErr.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(page.locator(".pane-preview")).toContainText("Chunk Failure Test");
 
   await typeInActiveTerminal(page, "echo STILL_ALIVE_AFTER_CHUNK_FAIL", sid);
   await waitForTerminalText(page, sid, "STILL_ALIVE_AFTER_CHUNK_FAIL");

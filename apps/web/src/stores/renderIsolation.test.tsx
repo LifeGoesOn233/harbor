@@ -1,17 +1,24 @@
-import { act, memo, useCallback, useMemo } from "react";
+import { act, memo, useCallback, useMemo, type ComponentType } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project, SessionSummary } from "../generated";
+import { ChunkErrorBoundary } from "../components/ChunkErrorBoundary";
 import { PreviewPaneHost } from "../components/PreviewPaneHost";
 import type { PreviewStageProps } from "../components/preview/types";
+import { AppOverlays } from "../components/shell/AppOverlays";
+import { SessionStatusProvider } from "../components/shell/SessionStatusProvider";
+import { useDisplayState } from "../utils/sessionStatus";
+import { createRetryableLazy } from "../utils/retryableLazy";
 import { workbenchActions } from "./workbenchActions";
 import { deriveWorkbenchContext } from "./workbenchSelectors";
 import { useHubStore } from "./hubStore";
+import { useOverlayStore } from "./overlayStore";
 import { usePreviewStore } from "./previewStore";
 import { useWorkbenchStore } from "./workbenchStore";
 import { createEmptyLayout, focusOrOpenTerminalTab } from "../utils/workbenchLayout";
 
 vi.mock("../api/client", () => ({
+  applyDesktopZoom: () => false,
   getActiveDaemonProfile: () => ({ id: "default", name: "Local Hub", url: "" }),
   hubScopeKey: () => "",
   getDesktopDaemonStatus: vi.fn(async () => null),
@@ -33,6 +40,7 @@ vi.mock("../api/client", () => ({
     discardOfflineInputForSession: () => {},
     discardStaleOfflineInput: () => {},
     discardAllOfflineInputs: () => {},
+    clearSessionOffset: () => {},
     onProtocolError: () => () => {},
     onStatus: () => () => {},
     onControl: () => () => {},
@@ -285,5 +293,145 @@ describe("store render isolation", () => {
     });
     expect(rendersA).toBe(2);
     expect(rendersB).toBe(1);
+  });
+
+  it("does not re-render SessionStatusProvider consumers on runtimeStatus polls with unchanged offline nodes", async () => {
+    const sess = makeSession("s1", "p1");
+    useHubStore.setState({ wsConnected: true, sessions: [sess], runtimeStatus: null });
+
+    let consumerRenders = 0;
+    const StatusConsumer = memo(function StatusConsumer() {
+      consumerRenders += 1;
+      const statusFor = useDisplayState();
+      return <span data-status={statusFor(sess)} />;
+    });
+
+    await act(async () => {
+      root.render(
+        <SessionStatusProvider>
+          <StatusConsumer />
+        </SessionStatusProvider>,
+      );
+    });
+    expect(consumerRenders).toBe(1);
+
+    await act(async () => {
+      useHubStore.setState({
+        runtimeStatus: {
+          version: "0.2.1",
+          live_session_count: 1,
+          total_session_count: 1,
+          active_forward_count: 0,
+          active_ssh_hosts: [],
+          nodes: [
+            {
+              endpoint: "http://node-1:4747",
+              connected: true,
+              session_count: 1,
+              live_session_count: 1,
+              last_error: null,
+            },
+          ],
+        },
+      });
+    });
+    expect(consumerRenders).toBe(1);
+
+    // Only when an endpoint flips disconnected should statusFor re-render consumers.
+    await act(async () => {
+      useHubStore.setState({
+        runtimeStatus: {
+          version: "0.2.1",
+          live_session_count: 1,
+          total_session_count: 1,
+          active_forward_count: 0,
+          active_ssh_hosts: [],
+          nodes: [
+            {
+              endpoint: "http://node-1:4747",
+              connected: false,
+              session_count: 1,
+              live_session_count: 0,
+              last_error: "offline",
+            },
+          ],
+        },
+      });
+    });
+    expect(consumerRenders).toBe(2);
+  });
+
+  it("keeps closed AppOverlays unsubscribed from workspace stores and recovers Retry on lazy chunk failure", async () => {
+    useOverlayStore.getState().resetOverlays();
+    await act(async () => {
+      root.render(<AppOverlays />);
+    });
+    expect(container.innerHTML).toBe("");
+
+    // Workspace state mutations while activeModal === null mount nothing in AppOverlays.
+    await act(async () => {
+      useHubStore.setState({ projects: [makeProject("p1")], sessions: [makeSession("s1", "p1")] });
+    });
+    expect(container.innerHTML).toBe("");
+
+    // Retryable lazy wrapper recovers cleanly after a transient rejection via Retry button.
+    let fail = true;
+    const lazySample = createRetryableLazy<ComponentType>(async () => {
+      if (fail) {
+        fail = false;
+        throw new Error("Simulated chunk 404");
+      }
+      return {
+        default: function RecoveredView() {
+          return <div data-testid="recovered-lazy">Recovered</div>;
+        },
+      };
+    });
+
+    const ReactMod = await import("react");
+    function LazyHarness({ attempt }: { attempt: string }) {
+      const Comp = lazySample.getComponent(attempt);
+      return <Comp />;
+    }
+
+    function RecoverableTest() {
+      const id = ReactMod.useId();
+      const [retrySeq, setRetrySeq] = ReactMod.useState(0);
+      const attemptKey = `${id}::${retrySeq}`;
+      return (
+        <ChunkErrorBoundary
+          variant="modal"
+          title="settings"
+          resetKey={attemptKey}
+          onRetry={() => setRetrySeq((n) => n + 1)}
+        >
+          <ReactMod.Suspense fallback={<div>Loading…</div>}>
+            <LazyHarness attempt={attemptKey} />
+          </ReactMod.Suspense>
+        </ChunkErrorBoundary>
+      );
+    }
+
+    const consoleErr = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        root.render(<RecoverableTest />);
+        await new Promise((r) => setTimeout(r, 15));
+      });
+      const retryBtn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent === "Retry",
+      );
+      expect(retryBtn).toBeDefined();
+
+      await act(async () => {
+        retryBtn!.click();
+        await new Promise((r) => setTimeout(r, 15));
+      });
+      expect(container.querySelector('[data-testid="recovered-lazy"]')?.textContent).toBe(
+        "Recovered",
+      );
+    } finally {
+      consoleErr.mockRestore();
+    }
   });
 });

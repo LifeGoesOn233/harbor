@@ -142,11 +142,11 @@ export const TerminalPane = memo(function TerminalPane({
     onShowTempToast: showTempToast,
   });
 
-  const isStopped = session.facts.process === "stopped";
+  const isInactive = session.facts.process !== "running";
   const exitCode = sessionExitCode(session);
 
   const handlePasteCapture = async (e: React.ClipboardEvent<HTMLDivElement>) => {
-    if (isStopped) return;
+    if (isInactive) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     const hasPlainText = Array.from(items).some(
@@ -177,7 +177,7 @@ export const TerminalPane = memo(function TerminalPane({
     e.preventDefault();
     e.stopPropagation();
     setDragOver(false);
-    if (isStopped) return;
+    if (isInactive) return;
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
     const injected: string[] = [];
@@ -230,7 +230,7 @@ export const TerminalPane = memo(function TerminalPane({
 
   const handleContextPaste = async () => {
     setContextMenu(null);
-    if (isStopped) return;
+    if (isInactive) return;
     try {
       const txt = await navigator.clipboard?.readText();
       if (txt) {
@@ -255,7 +255,7 @@ export const TerminalPane = memo(function TerminalPane({
       onMouseDown={() => onFocusRef.current(session.id)}
       onPasteCapture={(e) => void handlePasteCapture(e)}
       onDragOver={(e) => {
-        if (e.dataTransfer?.types.includes("Files")) {
+        if (!isInactive && e.dataTransfer?.types.includes("Files")) {
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
           setDragOver(true);
@@ -307,7 +307,7 @@ export const TerminalPane = memo(function TerminalPane({
           <MenuAction
             icon={ClipboardPaste}
             shortcut="Ctrl+Shift+V"
-            disabled={isStopped}
+            disabled={isInactive}
             onClick={() => void handleContextPaste()}
           >
             Paste

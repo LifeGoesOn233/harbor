@@ -94,6 +94,9 @@ export class ChunkErrorBoundary extends Component<
               {detail}
             </p>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="icon-btn" onClick={this.handleRetry}>
+                Retry
+              </button>
               {onDismiss && (
                 <button type="button" className="icon-btn" onClick={onDismiss}>
                   Close

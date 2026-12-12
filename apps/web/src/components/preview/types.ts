@@ -22,7 +22,13 @@ export interface PreviewStageProps {
   viewMeta: PreviewViewMeta;
   initialScrollTop: number;
   scrollToLineReq?: { line: number; seq: number } | null;
-  onFileSaved?: (relPath: string, nextContent: string, newSize: number) => void;
+  onScrollToLineConsumed?: (seq: number) => void;
+  onFileSaved?: (
+    relPath: string,
+    nextContent: string,
+    newSize: number,
+    sessionId?: string,
+  ) => void;
   annotations?: PreviewAnnotation[];
   onAddAnnotation?: (annotation: PreviewAnnotation) => void;
   onRemoveAnnotation?: (id: string) => void;

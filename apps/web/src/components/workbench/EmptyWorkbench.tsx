@@ -1,8 +1,10 @@
-import { Cpu, FolderGit2, Plus, Server, Terminal } from "lucide-react";
+import { Cpu, FolderGit2, Globe, Plus, Server, Terminal } from "lucide-react";
 import type { AgentPreset, Project, SessionLocation } from "../../generated";
+import type { WorkbenchSurface } from "../../stores/workbenchStore";
 import { AgentPresetIcon } from "../icons/AgentPresetIcon";
 
 interface EmptyWorkbenchProps {
+  activeSurface?: WorkbenchSurface;
   project: Project | null;
   activeLocation: SessionLocation | null;
   presets: AgentPreset[];
@@ -14,9 +16,11 @@ interface EmptyWorkbenchProps {
   ) => void;
   onOpenNewSessionModal: (projectId: string) => void;
   onOpenAddProjectModal: () => void;
+  onReturnToProjectSurface?: () => void;
 }
 
 export function EmptyWorkbench({
+  activeSurface = "project",
   project,
   activeLocation,
   presets,
@@ -24,7 +28,27 @@ export function EmptyWorkbench({
   onLaunchPresetAtLocation,
   onOpenNewSessionModal,
   onOpenAddProjectModal,
+  onReturnToProjectSurface,
 }: EmptyWorkbenchProps) {
+  if (activeSurface === "global") {
+    return (
+      <div className="empty-state" data-testid="global-surface-empty">
+        <Globe size={24} color="var(--accent)" />
+        <div style={{ color: "var(--text-primary)", fontWeight: 500 }}>
+          Global Workspace
+        </div>
+        <div style={{ fontSize: "var(--ui-text-12)", color: "var(--text-muted)", maxWidth: 360, textAlign: "center" }}>
+          Arrange cross-project terminals and file previews here without changing individual project layouts.
+        </div>
+        {onReturnToProjectSurface && (
+          <button type="button" className="btn-ghost" onClick={onReturnToProjectSurface}>
+            Return to Project Workspace
+          </button>
+        )}
+      </div>
+    );
+  }
+
   if (!project) {
     return (
       <div className="empty-state">

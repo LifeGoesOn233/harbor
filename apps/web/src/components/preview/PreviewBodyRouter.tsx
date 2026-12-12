@@ -1,18 +1,58 @@
 import { ExternalLink, FileCode2, GitCompareArrows } from "lucide-react";
-import type { RefObject } from "react";
+import { Suspense, useId, useState, type ReactNode, type RefObject } from "react";
 import { openOwnedPath } from "../../api/desktopPaths";
 import type { GitFileLineChangesResponse, SessionSummary } from "../../generated";
-import { CodeMirrorDiffView, type DiffSelectionContext } from "../CodeMirrorDiffView";
-import { JsonTreeView } from "../JsonTreeView";
-import {
-  CodeMirrorDocumentView,
-  type CodeMirrorSelectionContext,
-} from "./CodeMirrorDocumentView";
-import { CsvTableView } from "./CsvTableView";
-import { HtmlGallery } from "./HtmlGallery";
-import { MarkdownPreviewBody } from "./MarkdownPreviewBody";
+import { createRetryableLazy } from "../../utils/retryableLazy";
+import type { DiffSelectionContext } from "../CodeMirrorDiffView";
+import { ChunkErrorBoundary } from "../ChunkErrorBoundary";
+import type { CodeMirrorSelectionContext } from "./CodeMirrorDocumentView";
 import { MediaPreview, type MediaPreviewKind } from "./MediaPreview";
 import type { PreviewTarget } from "./types";
+
+const lazyCodeMirrorDiff = createRetryableLazy(() =>
+  import("../CodeMirrorDiffView").then((m) => ({ default: m.CodeMirrorDiffView })),
+);
+const lazyCodeMirrorDoc = createRetryableLazy(() =>
+  import("./CodeMirrorDocumentView").then((m) => ({ default: m.CodeMirrorDocumentView })),
+);
+const lazyMarkdownBody = createRetryableLazy(() =>
+  import("./MarkdownPreviewBody").then((m) => ({ default: m.MarkdownPreviewBody })),
+);
+const lazyJsonTree = createRetryableLazy(() =>
+  import("../JsonTreeView").then((m) => ({ default: m.JsonTreeView })),
+);
+const lazyCsvTable = createRetryableLazy(() =>
+  import("./CsvTableView").then((m) => ({ default: m.CsvTableView })),
+);
+const lazyHtmlGallery = createRetryableLazy(() =>
+  import("./HtmlGallery").then((m) => ({ default: m.HtmlGallery })),
+);
+
+function LazyViewerSlot({
+  title,
+  resetKey,
+  render,
+}: {
+  title: string;
+  resetKey: string;
+  render: (attemptKey: string) => ReactNode;
+}) {
+  const instanceId = useId();
+  const [attempt, setAttempt] = useState(0);
+  const attemptKey = `${instanceId}::${resetKey}::${attempt}`;
+  return (
+    <ChunkErrorBoundary
+      variant="pane"
+      title={title}
+      resetKey={attemptKey}
+      onRetry={() => setAttempt((n) => n + 1)}
+    >
+      <Suspense fallback={<div className="empty-state">Loading {title}…</div>}>
+        {render(attemptKey)}
+      </Suspense>
+    </ChunkErrorBoundary>
+  );
+}
 
 interface PreviewBodyRouterProps {
   loading: boolean;
@@ -23,6 +63,7 @@ interface PreviewBodyRouterProps {
   viewerRef: RefObject<HTMLDivElement | null>;
   initialScrollTop: number;
   scrollToLineReq: { line: number; seq: number } | null | undefined;
+  onScrollToLineConsumed?: (seq: number) => void;
   editing: boolean;
   draftContent: string;
   fileContent: string;
@@ -67,6 +108,7 @@ export function PreviewBodyRouter({
   viewerRef,
   initialScrollTop,
   scrollToLineReq,
+  onScrollToLineConsumed,
   editing,
   draftContent,
   fileContent,
@@ -154,28 +196,46 @@ export function PreviewBodyRouter({
       );
     } else if (!editing && isHtml && session && htmlMode === "rendered") {
       body = (
-        <HtmlGallery
-          key={`${session.id}:${fileRelPath}`}
-          sessionId={session.id}
-          path={fileRelPath}
-          content={fileContent}
+        <LazyViewerSlot
+          title="HTML preview"
+          resetKey={`${viewKey ?? "html"}::html`}
+          render={(attempt) => {
+            const HtmlGallery = lazyHtmlGallery.getComponent(attempt);
+            return (
+              <HtmlGallery
+                key={`${session.id}:${fileRelPath}`}
+                sessionId={session.id}
+                path={fileRelPath}
+                content={fileContent}
+              />
+            );
+          }}
         />
       );
     } else if (!editing && isMarkdown && markdownMode === "rendered") {
       body = (
-        <MarkdownPreviewBody
-          viewKey={viewKey}
-          fileContent={fileContent}
-          fileRelPath={fileRelPath}
-          session={session}
-          loading={loading}
-          editing={editing}
-          initialScrollTop={initialScrollTop}
-          viewerRef={viewerRef}
-          onScroll={onViewerScroll}
-          onOpenFileLink={onOpenFileLink}
-          onImageLightbox={onImageLightbox}
-          onContextMenu={onMarkdownContextMenu}
+        <LazyViewerSlot
+          title="markdown viewer"
+          resetKey={`${viewKey ?? "md"}::md`}
+          render={(attempt) => {
+            const MarkdownPreviewBody = lazyMarkdownBody.getComponent(attempt);
+            return (
+              <MarkdownPreviewBody
+                viewKey={viewKey}
+                fileContent={fileContent}
+                fileRelPath={fileRelPath}
+                session={session}
+                loading={loading}
+                editing={editing}
+                initialScrollTop={initialScrollTop}
+                viewerRef={viewerRef}
+                onScroll={onViewerScroll}
+                onOpenFileLink={onOpenFileLink}
+                onImageLightbox={onImageLightbox}
+                onContextMenu={onMarkdownContextMenu}
+              />
+            );
+          }}
         />
       );
     } else if (!editing && isJson && jsonMode === "tree") {
@@ -186,7 +246,14 @@ export function PreviewBodyRouter({
           className="code-viewer json-tree-scroll"
           onScroll={onViewerScroll}
         >
-          <JsonTreeView content={fileContent} />
+          <LazyViewerSlot
+            title="JSON viewer"
+            resetKey={`${viewKey ?? "json"}::json`}
+            render={(attempt) => {
+              const JsonTreeView = lazyJsonTree.getComponent(attempt);
+              return <JsonTreeView content={fileContent} />;
+            }}
+          />
         </div>
       );
     } else if (!editing && isCsv && csvMode === "table") {
@@ -197,29 +264,48 @@ export function PreviewBodyRouter({
           className="code-viewer csv-viewer-scroll"
           onScroll={onViewerScroll}
         >
-          <CsvTableView
-            content={fileContent}
-            delimiter={fileRelPath.toLowerCase().endsWith(".tsv") ? "\t" : ","}
+          <LazyViewerSlot
+            title="table viewer"
+            resetKey={`${viewKey ?? "csv"}::csv`}
+            render={(attempt) => {
+              const CsvTableView = lazyCsvTable.getComponent(attempt);
+              return (
+                <CsvTableView
+                  content={fileContent}
+                  delimiter={fileRelPath.toLowerCase().endsWith(".tsv") ? "\t" : ","}
+                />
+              );
+            }}
           />
         </div>
       );
     } else {
       body = (
-        <CodeMirrorDocumentView
-          relPath={fileRelPath}
-          value={editing ? draftContent : fileContent}
-          editable={editing}
-          lineChanges={lineChanges}
-          selStart={selStart}
-          selEnd={selEnd}
-          scrollToLineReq={scrollToLineReq}
-          initialScrollTop={initialScrollTop}
-          onChange={onDraftTextChange}
-          onSave={onSaveFile}
-          onTextSelection={onTextSelection}
-          onLineClick={onLineClick}
-          onScrollChange={onScrollChange}
-          onContextMenuSelection={onDocumentContextMenu}
+        <LazyViewerSlot
+          title="code editor"
+          resetKey={`${viewKey ?? "doc"}::cm`}
+          render={(attempt) => {
+            const CodeMirrorDocumentView = lazyCodeMirrorDoc.getComponent(attempt);
+            return (
+              <CodeMirrorDocumentView
+                relPath={fileRelPath}
+                value={editing ? draftContent : fileContent}
+                editable={editing}
+                lineChanges={lineChanges}
+                selStart={selStart}
+                selEnd={selEnd}
+                scrollToLineReq={scrollToLineReq}
+                onScrollToLineConsumed={onScrollToLineConsumed}
+                initialScrollTop={initialScrollTop}
+                onChange={onDraftTextChange}
+                onSave={onSaveFile}
+                onTextSelection={onTextSelection}
+                onLineClick={onLineClick}
+                onScrollChange={onScrollChange}
+                onContextMenuSelection={onDocumentContextMenu}
+              />
+            );
+          }}
         />
       );
     }
@@ -233,11 +319,20 @@ export function PreviewBodyRouter({
           className="code-viewer cm-diff-scroll"
           onScroll={onViewerScroll}
         >
-          <CodeMirrorDiffView
-            structured={structuredDiff}
-            mode={diffMode}
-            onOpenFile={(relPath) => onOpenFileLink?.(relPath)}
-            onContextMenuSelection={onDiffContextMenu}
+          <LazyViewerSlot
+            title="diff viewer"
+            resetKey={`${viewKey ?? "diff"}::${diffMode}`}
+            render={(attempt) => {
+              const CodeMirrorDiffView = lazyCodeMirrorDiff.getComponent(attempt);
+              return (
+                <CodeMirrorDiffView
+                  structured={structuredDiff}
+                  mode={diffMode}
+                  onOpenFile={(relPath) => onOpenFileLink?.(relPath)}
+                  onContextMenuSelection={onDiffContextMenu}
+                />
+              );
+            }}
           />
         </div>
       );

@@ -72,6 +72,9 @@ export function useTerminalLifecycle({
   const isStopped = session.facts.process === "stopped";
   const isStoppedRef = useRef(isStopped);
   isStoppedRef.current = isStopped;
+  const canAcceptInput = session.facts.process === "running";
+  const canAcceptInputRef = useRef(canAcceptInput);
+  canAcceptInputRef.current = canAcceptInput;
 
   const unsubRef = useRef<(() => void) | null>(null);
   const replayBytesRemainingRef = useRef(0);
@@ -84,6 +87,7 @@ export function useTerminalLifecycle({
     termRef,
     fitRef,
     visibleRef,
+    canAcceptInputRef,
   });
 
   const ensureSubscribed = useCallback(() => {
@@ -202,7 +206,7 @@ export function useTerminalLifecycle({
       }
       if (ev.key === "Enter" && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
         ev.preventDefault();
-        if (!isStoppedRef.current) {
+        if (canAcceptInputRef.current) {
           harborWs.sendPtyInput(session.id, "\x1b\r", sessionRef.current.facts.generation);
         }
         return false;
@@ -214,11 +218,11 @@ export function useTerminalLifecycle({
       }
       if (ev.ctrlKey && ev.shiftKey && lower === "v") {
         ev.preventDefault();
-        if (!isStoppedRef.current) {
+        if (canAcceptInputRef.current) {
           void navigator.clipboard
             ?.readText()
             .then((txt) => {
-              if (txt) {
+              if (txt && canAcceptInputRef.current) {
                 harborWs.sendPtyInput(
                   session.id,
                   `\x1b[200~${txt}\x1b[201~`,
@@ -265,7 +269,7 @@ export function useTerminalLifecycle({
     });
 
     const dataDisposable = term.onData((input) => {
-      if (isStoppedRef.current) return;
+      if (!canAcceptInputRef.current) return;
       // Only suppress query auto-replies while flushing historical scrollback snapshot bytes.
       if (replayWriteInFlightRef.current > 0 && TERMINAL_QUERY_REPLY_RE.test(input)) {
         return;

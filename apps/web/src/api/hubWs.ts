@@ -84,6 +84,7 @@ export class HubWsClient {
   private ptyListeners = new Map<string, Set<PtyOutputListener>>();
   private ptySyncListeners = new Map<string, Set<PtySyncListener>>();
   private lastPtySize = new Map<string, { cols: number; rows: number }>();
+  private ptyStreamOffsets = new Map<string, number>();
   private offlineInputBuffers = new Map<
     string,
     { generation: string; chunks: string[]; bytes: number }
@@ -155,13 +156,22 @@ export class HubWsClient {
     }
   }
 
+  clearSessionOffset(sessionId: string) {
+    this.ptyStreamOffsets.delete(sessionId);
+  }
+
   private replayPtySubscriptions() {
     for (const sessionId of this.ptyListeners.keys()) {
       const size = this.lastPtySize.get(sessionId);
       if (size) {
         this.sendPtyResizeFrame(sessionId, size.cols, size.rows);
       }
-      this.sendControl({ type: "subscribe_session", session_id: sessionId });
+      const fromOffset = this.ptyStreamOffsets.get(sessionId);
+      this.sendControl({
+        type: "subscribe_session",
+        session_id: sessionId,
+        ...(fromOffset !== undefined ? { from_offset: fromOffset } : {}),
+      });
     }
   }
 
@@ -325,6 +335,7 @@ export class HubWsClient {
             return;
           }
           if (parsed.type === "pty_sync") {
+            this.ptyStreamOffsets.set(parsed.session_id, parsed.start_offset);
             const syncListeners = this.ptySyncListeners.get(parsed.session_id);
             if (syncListeners) {
               const info: PtySyncEvent = {
@@ -349,6 +360,10 @@ export class HubWsClient {
         if (frameType === FRAME_PTY_OUTPUT) {
           const sessionId = bytesToUuid(view.subarray(1, 17));
           const payload = view.subarray(17);
+          const prevOffset = this.ptyStreamOffsets.get(sessionId);
+          if (prevOffset !== undefined) {
+            this.ptyStreamOffsets.set(sessionId, prevOffset + payload.byteLength);
+          }
           const listeners = this.ptyListeners.get(sessionId);
           if (listeners) {
             for (const cb of listeners) cb(payload);
@@ -383,6 +398,7 @@ export class HubWsClient {
       this.ptyListeners.clear();
       this.ptySyncListeners.clear();
       this.lastPtySize.clear();
+      this.ptyStreamOffsets.clear();
       this.offlineInputBuffers.clear();
       this.backoffMs = this.reconnectInitialMs;
     }
@@ -479,6 +495,7 @@ export class HubWsClient {
         this.ptyListeners.delete(sessionId);
         this.ptySyncListeners.delete(sessionId);
         this.lastPtySize.delete(sessionId);
+        this.ptyStreamOffsets.delete(sessionId);
         this.offlineInputBuffers.delete(sessionId);
         this.sendControl({ type: "unsubscribe_session", session_id: sessionId });
       }
@@ -504,7 +521,26 @@ export class HubWsClient {
   }
 
   sendPtyInput(sessionId: string, text: string, generation?: string) {
-    if (this.isConnected()) {
+    const existingEntry = this.offlineInputBuffers.get(sessionId);
+    if (existingEntry) {
+      if (generation && existingEntry.generation !== generation) {
+        this.offlineInputBuffers.delete(sessionId);
+        this.emitInputWarning(
+          sessionId,
+          "Discarded buffered offline input: terminal process restarted",
+        );
+        if (this.isConnected()) {
+          this.sendPtyInputFrame(sessionId, text);
+          return;
+        }
+      } else {
+        // Append even when connected if flushOfflineInputs has not yet drained the queue.
+        const byteLen = textEncoder.encode(text).length;
+        if (byteLen === 0) return;
+        this.appendOfflineChunk(sessionId, existingEntry, text, byteLen);
+        return;
+      }
+    } else if (this.isConnected()) {
       this.sendPtyInputFrame(sessionId, text);
       return;
     }
@@ -517,11 +553,17 @@ export class HubWsClient {
       );
       return;
     }
-    let entry = this.offlineInputBuffers.get(sessionId);
-    if (!entry || entry.generation !== generation) {
-      entry = { generation, chunks: [], bytes: 0 };
-      this.offlineInputBuffers.set(sessionId, entry);
-    }
+    const entry = { generation, chunks: [] as string[], bytes: 0 };
+    this.offlineInputBuffers.set(sessionId, entry);
+    this.appendOfflineChunk(sessionId, entry, text, byteLen);
+  }
+
+  private appendOfflineChunk(
+    sessionId: string,
+    entry: { generation: string; chunks: string[]; bytes: number },
+    text: string,
+    byteLen: number,
+  ) {
     let dropped = false;
     entry.chunks.push(text);
     entry.bytes += byteLen;

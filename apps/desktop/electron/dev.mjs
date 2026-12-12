@@ -29,24 +29,53 @@ function probePort(host, port, timeoutMs = 200) {
   });
 }
 
-async function waitForPort(host, port, timeoutMs = 15000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await probePort(host, port)) {
-      return;
+async function waitForPort(host, port, timeoutMs = 15000, proc = null) {
+  let exitedMsg = null;
+  const onExit = (code, signal) => {
+    exitedMsg = `Vite exited before opening ${host}:${port} (code ${code ?? signal ?? "unknown"})`;
+  };
+  const onErr = (err) => {
+    exitedMsg = `Failed to spawn Vite dev server: ${err.message}`;
+  };
+  proc?.once("exit", onExit);
+  proc?.once("error", onErr);
+  try {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (exitedMsg) {
+        throw new Error(exitedMsg);
+      }
+      if (await probePort(host, port)) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 150));
     }
-    await new Promise((r) => setTimeout(r, 150));
+    throw new Error(`Timed out waiting for Vite dev server at ${host}:${port}`);
+  } finally {
+    proc?.off("exit", onExit);
+    proc?.off("error", onErr);
   }
-  throw new Error(`Timed out waiting for Vite dev server at ${host}:${port}`);
 }
 
 let viteProc = null;
 let electronProc = null;
 
 function cleanup() {
-  if (viteProc && !viteProc.killed) {
-    viteProc.kill("SIGTERM");
-    viteProc = null;
+  const proc = viteProc;
+  viteProc = null;
+  if (!proc || proc.killed) return;
+  try {
+    if (process.platform !== "win32" && typeof proc.pid === "number") {
+      process.kill(-proc.pid, "SIGTERM");
+    } else {
+      proc.kill("SIGTERM");
+    }
+  } catch {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // already exited
+    }
   }
 }
 
@@ -62,24 +91,37 @@ process.on("SIGTERM", () => {
   process.exit(0);
 });
 
-if (!(await probePort(DEV_HOST, DEV_PORT))) {
-  viteProc = spawn("pnpm", ["--filter", "@harbor/web", "dev"], {
-    cwd: repoRoot,
+try {
+  if (!(await probePort(DEV_HOST, DEV_PORT))) {
+    viteProc = spawn("pnpm", ["--filter", "@harbor/web", "dev"], {
+      cwd: repoRoot,
+      stdio: "inherit",
+      detached: process.platform !== "win32",
+    });
+    await waitForPort(DEV_HOST, DEV_PORT, 15000, viteProc);
+  }
+
+  electronProc = spawn(electronBin, ["--class=Harbor", path.resolve(__dirname, "main.mjs")], {
+    cwd: path.resolve(__dirname, ".."),
     stdio: "inherit",
+    env: {
+      ...process.env,
+      HARBOR_DEV_URL: DEV_URL,
+    },
   });
-  await waitForPort(DEV_HOST, DEV_PORT);
-}
 
-electronProc = spawn(electronBin, ["--class=Harbor", path.resolve(__dirname, "main.mjs")], {
-  cwd: path.resolve(__dirname, ".."),
-  stdio: "inherit",
-  env: {
-    ...process.env,
-    HARBOR_DEV_URL: DEV_URL,
-  },
-});
+  electronProc.on("error", (err) => {
+    console.error("[harbor-desktop] failed to launch Electron:", err);
+    cleanup();
+    process.exit(1);
+  });
 
-electronProc.on("exit", (code) => {
+  electronProc.on("exit", (code) => {
+    cleanup();
+    process.exit(code ?? 0);
+  });
+} catch (err) {
+  console.error("[harbor-desktop] dev startup failed:", err);
   cleanup();
-  process.exit(code ?? 0);
-});
+  process.exit(1);
+}

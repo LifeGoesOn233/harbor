@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, session, shell } from "electron";
-import { ensureDaemonRunning } from "./daemonBootstrap.mjs";
+import { createDaemonBootstrapController } from "./daemonBootstrap.mjs";
 import {
   isAllowedMainWindowUrl,
   isAllowedPermissionCheck,
@@ -19,20 +19,21 @@ const DAEMON_HOST = process.env.HARBOR_HOST || "127.0.0.1";
 const DAEMON_PORT = Number(process.env.HARBOR_PORT || 4747);
 const DEV_URL = process.env.HARBOR_DEV_URL;
 
-let lastDaemonStatus = null;
+const bootstrapController = createDaemonBootstrapController(() => ({
+  host: DAEMON_HOST,
+  port: DAEMON_PORT,
+  devUrl: DEV_URL,
+  repoRoot,
+  resourcesPath: process.resourcesPath || "",
+  onStatusChange: (status) => {
+    if (!status.ok) {
+      console.warn(`[harbor-desktop] ${status.message}`);
+    }
+  },
+}));
 
 async function refreshDaemonBootstrap() {
-  lastDaemonStatus = await ensureDaemonRunning({
-    host: DAEMON_HOST,
-    port: DAEMON_PORT,
-    devUrl: DEV_URL,
-    repoRoot,
-    resourcesPath: process.resourcesPath || "",
-  });
-  if (!lastDaemonStatus.ok) {
-    console.warn(`[harbor-desktop] ${lastDaemonStatus.message}`);
-  }
-  return lastDaemonStatus;
+  return bootstrapController.refresh();
 }
 
 function configureMenu() {
@@ -50,6 +51,32 @@ function configureMenu() {
 }
 
 let mainWindow = null;
+
+function focusOrReopenForNotification(payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+  }
+  const win = mainWindow;
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  const focusPayload = {
+    hubId: payload.hubId,
+    hubUrl: payload.hubUrl,
+    projectId: payload.projectId,
+    sessionId: payload.sessionId,
+  };
+  if (!win.webContents.isLoading()) {
+    win.webContents.send("harbor:focus-session", focusPayload);
+  } else {
+    win.webContents.once("did-finish-load", () => {
+      if (!win.isDestroyed()) {
+        win.webContents.send("harbor:focus-session", focusPayload);
+      }
+    });
+  }
+}
 
 function isMainFrameEvent(event) {
   return Boolean(
@@ -276,17 +303,7 @@ if (!gotLock) {
         body: String(payload.body || ""),
       });
       notification.on("click", () => {
-        if (mainWindow) {
-          if (mainWindow.isMinimized()) mainWindow.restore();
-          mainWindow.show();
-          mainWindow.focus();
-          mainWindow.webContents.send("harbor:focus-session", {
-            hubId: payload.hubId,
-            hubUrl: payload.hubUrl,
-            projectId: payload.projectId,
-            sessionId: payload.sessionId,
-          });
-        }
+        focusOrReopenForNotification(payload);
       });
       notification.show();
     });
@@ -346,7 +363,7 @@ if (!gotLock) {
 
     ipcMain.handle("harbor:get-daemon-status", (event) => {
       if (!isMainFrameEvent(event)) return null;
-      return lastDaemonStatus;
+      return bootstrapController.getStatus();
     });
 
     ipcMain.handle("harbor:retry-daemon", async (event) => {
@@ -355,8 +372,13 @@ if (!gotLock) {
     });
 
     configureMenu();
-    await refreshDaemonBootstrap();
-    createWindow();
+    if (process.env.HARBOR_REMOTE_HUB === "1") {
+      void refreshDaemonBootstrap();
+      createWindow();
+    } else {
+      await refreshDaemonBootstrap();
+      createWindow();
+    }
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {

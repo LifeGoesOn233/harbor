@@ -39,7 +39,7 @@ export interface PreviewStoreState {
     sessionId: string,
     descriptor: PreviewDescriptor,
     opts?: { silent?: boolean; resetView?: boolean },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   updateViewMeta: (
     sessionId: string,
     previewKey: string,
@@ -60,6 +60,7 @@ export interface PreviewStoreState {
     newSize: number,
   ) => void;
   requestScrollToLine: (sessionId: string, previewKey: string, line: number) => void;
+  clearScrollToLine: (seq: number) => void;
   setLastClosedPreview: (last: LastClosedPreview | null) => void;
   removeSessions: (sessionIds: readonly string[]) => void;
   pruneClosedEntries: (openEntryIds: ReadonlySet<string>, maxClosedCache?: number) => void;
@@ -144,7 +145,7 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
 
   loadPreview: async (sessionId, descriptor, opts) => {
     const previewKey = previewDescriptorKey(descriptor);
-    if (!previewKey) return;
+    if (!previewKey) return false;
     const entryId = previewEntryId(sessionId, previewKey);
     const expectedScope = get().scope;
     touchAccess(entryId);
@@ -246,7 +247,7 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
         reqSeqByEntry.get(entryId) !== reqSeq ||
         get().scope !== expectedScope
       ) {
-        return;
+        return false;
       }
 
       set((s) => {
@@ -273,6 +274,7 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
         };
       });
       schedulePersist(get);
+      return true;
     } catch (err) {
       if (
         controller.signal.aborted ||
@@ -280,7 +282,7 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
         reqSeqByEntry.get(entryId) !== reqSeq ||
         get().scope !== expectedScope
       ) {
-        return;
+        return false;
       }
       const message = err instanceof Error ? err.message : String(err);
       set((s) => {
@@ -307,6 +309,7 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
         };
       });
       schedulePersist(get);
+      return false;
     } finally {
       if (inFlightControllers.get(entryId) === controller) {
         inFlightControllers.delete(entryId);
@@ -411,6 +414,9 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
     });
   },
 
+  clearScrollToLine: (seq) =>
+    set((s) => (s.scrollToLineTarget?.seq === seq ? { scrollToLineTarget: null } : s)),
+
   setLastClosedPreview: (lastClosedPreview) => set({ lastClosedPreview }),
 
   removeSessions: (sessionIds) => {
@@ -440,7 +446,16 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
           changed = true;
         }
       }
-      return changed ? { entries: next } : s;
+      const clearLastClosed =
+        s.lastClosedPreview !== null && doomed.has(s.lastClosedPreview.sessionId);
+      const clearScrollTarget =
+        s.scrollToLineTarget !== null && doomed.has(s.scrollToLineTarget.sessionId);
+      if (!changed && !clearLastClosed && !clearScrollTarget) return s;
+      return {
+        ...(changed ? { entries: next } : {}),
+        ...(clearLastClosed ? { lastClosedPreview: null } : {}),
+        ...(clearScrollTarget ? { scrollToLineTarget: null } : {}),
+      };
     });
     schedulePersist(get);
   },

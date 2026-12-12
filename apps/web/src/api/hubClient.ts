@@ -53,6 +53,15 @@ async function parseResponseError(res: Response): Promise<Error & { status?: num
   return errObj;
 }
 
+function hasContentTypeHeader(headers?: HeadersInit): boolean {
+  if (!headers) return false;
+  if (headers instanceof Headers) return headers.has("content-type");
+  if (Array.isArray(headers)) {
+    return headers.some(([key]) => key.toLowerCase() === "content-type");
+  }
+  return Object.keys(headers).some((key) => key.toLowerCase() === "content-type");
+}
+
 function mergeRequestSignal(
   callerSignal?: AbortSignal | null,
   timeoutMs?: number,
@@ -98,12 +107,24 @@ export class HubApiClient {
   }
 
   private async requestJson<T>(path: string, init?: ApiRequestInit): Promise<T> {
-    const { timeoutMs, signal: callerSignal, ...rest } = init ?? {};
+    const { timeoutMs, signal: callerSignal, headers: callerHeaders, ...rest } = init ?? {};
     const { signal, cleanup } = mergeRequestSignal(callerSignal, timeoutMs);
+    const headers: HeadersInit | undefined =
+      rest.body !== undefined && !hasContentTypeHeader(callerHeaders)
+        ? callerHeaders
+          ? callerHeaders instanceof Headers || Array.isArray(callerHeaders)
+            ? (() => {
+                const merged = new Headers(callerHeaders);
+                merged.set("Content-Type", "application/json");
+                return merged;
+              })()
+            : { "Content-Type": "application/json", ...callerHeaders }
+          : { "Content-Type": "application/json" }
+        : callerHeaders;
     try {
       const res = await fetch(`${this.baseUrl}${path}`, {
-        headers: { "Content-Type": "application/json", ...rest.headers },
         ...rest,
+        ...(headers ? { headers } : {}),
         signal,
       });
 

@@ -122,6 +122,7 @@ export async function ensureDaemonRunning({
   port,
   totalTimeoutMs = 2500,
   probeTimeoutMs = 350,
+  remoteTimeoutMs = 1500,
   pollIntervalMs = 50,
   devUrl,
   repoRoot,
@@ -133,9 +134,10 @@ export async function ensureDaemonRunning({
   fetchImpl = fetch,
   now = () => Date.now(),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  onSpawnedExit,
 }) {
   if (env.HARBOR_REMOTE_HUB === "1") {
-    return probeHubHealth(host, port, { timeoutMs: 8000, fetchImpl });
+    return probeHubHealth(host, port, { timeoutMs: remoteTimeoutMs, fetchImpl });
   }
 
   const startedAt = now();
@@ -149,8 +151,9 @@ export async function ensureDaemonRunning({
 
   const bin = findDaemonBinary({ devUrl, repoRoot, resourcesPath, platform, env, existsSync });
   let spawnFailure = null;
+  let readyDelivered = false;
   try {
-    const child = spawnImpl(bin, [], {
+    const child = spawnImpl(bin, ["--mode", "hub"], {
       detached: true,
       stdio: "ignore",
       env,
@@ -158,6 +161,21 @@ export async function ensureDaemonRunning({
     child?.on?.("error", (err) => {
       spawnFailure = err?.message || String(err);
       console.error("[harbor-desktop] failed to spawn harbor-daemon:", bin, spawnFailure);
+    });
+    child?.once?.("exit", (code, signal) => {
+      const exitDesc =
+        code !== null && code !== undefined ? `code ${code}` : `signal ${signal ?? "unknown"}`;
+      if (!spawnFailure) {
+        spawnFailure = `harbor-daemon exited unexpectedly (${exitDesc})`;
+      }
+      if (readyDelivered) {
+        onSpawnedExit?.({
+          ok: false,
+          kind: "exited",
+          portOccupied: false,
+          message: `Harbor Hub daemon exited unexpectedly (${exitDesc}).`,
+        });
+      }
     });
     child?.unref?.();
   } catch (err) {
@@ -200,6 +218,7 @@ export async function ensureDaemonRunning({
       fetchImpl,
     });
     if (probed.ok || probed.portOccupied) {
+      readyDelivered = true;
       return probed;
     }
   }
@@ -209,5 +228,46 @@ export async function ensureDaemonRunning({
     kind: "unreachable",
     portOccupied: false,
     message: `Harbor Hub at http://${host}:${port} did not become ready within ${totalTimeoutMs}ms.`,
+  };
+}
+
+/** Coordinates concurrent daemon bootstrap checks and monitors unexpected spawned exits. */
+export function createDaemonBootstrapController(getOptions, ensureDaemon = ensureDaemonRunning) {
+  let lastStatus = null;
+  let inFlight = null;
+  let seq = 0;
+
+  const refresh = () => {
+    if (inFlight) return inFlight;
+    const mySeq = ++seq;
+    const opts = typeof getOptions === "function" ? getOptions() : getOptions;
+    inFlight = Promise.resolve()
+      .then(() =>
+        ensureDaemon({
+          ...opts,
+          onSpawnedExit: (exitStatus) => {
+            if (seq === mySeq && !inFlight) {
+              lastStatus = exitStatus;
+              opts?.onStatusChange?.(exitStatus);
+            }
+          },
+        }),
+      )
+      .then((status) => {
+        if (seq === mySeq) {
+          lastStatus = status;
+          opts?.onStatusChange?.(status);
+        }
+        return status;
+      })
+      .finally(() => {
+        inFlight = null;
+      });
+    return inFlight;
+  };
+
+  return {
+    getStatus: () => lastStatus,
+    refresh,
   };
 }

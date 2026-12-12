@@ -114,10 +114,13 @@ for (const status of [200, 503]) {
       return true;
     });
     await expect.poll(() => pending).toBeGreaterThan(0);
+    const settled = Promise.race([
+      page.waitForEvent("requestfinished", (r) => r.url() === `${vite.url}/api/health`),
+      page.waitForEvent("requestfailed", (r) => r.url() === `${vite.url}/api/health`),
+    ]);
     await addB(page);
-    const finished = page.waitForEvent("requestfinished", r => r.url() === `${vite.url}/api/health`);
     release();
-    await finished;
+    await settled;
     await page.evaluate(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
     await expect(page.getByTestId("daemon-pill-btn")).toHaveText("Hub B vB");
   });

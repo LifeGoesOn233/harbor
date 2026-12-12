@@ -365,6 +365,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
     setError(null);
 
     const runToggle = queueEntry.chain.then(async () => {
+      if (useHubStore.getState().workspaceEpoch !== targetEpoch) return;
       const lines = queueEntry.latestContent.split("\n");
       const idx = item.lineNumber - 1;
       if (idx < 0 || idx >= lines.length) return;
@@ -375,6 +376,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
       const nextContent = lines.join("\n");
 
       try {
+        if (useHubStore.getState().workspaceEpoch !== targetEpoch) return;
         await harborApi.writeSessionFile(targetSessionId, {
           path: targetPath,
           content: nextContent,
