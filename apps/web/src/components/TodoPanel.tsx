@@ -567,7 +567,7 @@ export function TodoPanel({ session, refreshSeq = 0, onOpenFile, onSendToTui }: 
                           ? "Read-only: file was truncated at preview limit"
                           : canWrite
                             ? "Toggle checkbox in file"
-                            : "Read-only over SSH"
+                            : "Read-only workspace"
                       }
                     >
                       {item.checked ? (

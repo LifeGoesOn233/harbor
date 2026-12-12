@@ -22,7 +22,7 @@
   --bg-chrome: #1a1816;
   --bg-elevated: #23201d;
   --bg-hover: rgba(237, 233, 226, 0.055);
-  --bg-active: rgba(217, 138, 84, 0.14);
+  --bg-active: rgba(var(--accent-rgb), 0.14);
 
   --border-hairline: rgba(237, 233, 226, 0.06);
   --border-subtle: rgba(237, 233, 226, 0.065);
@@ -32,10 +32,11 @@
   --text-secondary: #a89f93;
   --text-muted: #8c8378;
 
+  --accent-rgb: 217, 138, 84;
   --accent: #d98a54;
   --accent-fg: #18130f;
-  --accent-soft: rgba(217, 138, 84, 0.15);
-  --accent-border: rgba(217, 138, 84, 0.36);
+  --accent-soft: rgba(var(--accent-rgb), 0.15);
+  --accent-border: rgba(var(--accent-rgb), 0.36);
 
   --status-ok: #66c289;
   --status-working: #5dbcd2;
@@ -67,7 +68,7 @@
 
 @layer base {
   ::selection {
-  background: rgba(217, 138, 84, 0.3);
+  background: rgba(var(--accent-rgb), 0.3);
   color: var(--text-primary);
 }
 

@@ -502,14 +502,6 @@ export class HubWsClient {
     };
   }
 
-  resubscribeSession(sessionId: string) {
-    this.ensureConnected();
-    const current = this.ptyListeners.get(sessionId);
-    if (current && current.size > 0 && this.connected) {
-      this.sendControl({ type: "subscribe_session", session_id: sessionId });
-    }
-  }
-
   private sendPtyInputFrame(sessionId: string, text: string) {
     if (!this.isConnected() || !this.socket) return;
     const payload = textEncoder.encode(text);

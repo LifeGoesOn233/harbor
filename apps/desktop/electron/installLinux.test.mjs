@@ -129,6 +129,15 @@ test("package-node-musl packages ssh_bootstrap-compatible binary and valid sha25
     const listed = execFileSync("tar", ["-tzf", tarPath], { encoding: "utf8" });
     assert.ok(listed.includes("harbor-node-v0.2.1-linux-x86_64-musl/harbor-daemon-linux-x86_64-musl"));
     verifySha256File(shaPath, outDir);
+
+    // Pre-release semver tags and macOS AppleDouble suppression are also supported.
+    execFileSync("bash", [PACKAGE_NODE_MUSL, "v0.3.0-rc.1", "x86_64", fakeBin, outDir], {
+      stdio: "pipe",
+    });
+    const rcTarPath = path.join(outDir, "harbor-node-v0.3.0-rc.1-linux-x86_64-musl.tar.gz");
+    assert.equal(fs.existsSync(rcTarPath), true);
+    verifySha256File(`${rcTarPath}.sha256`, outDir);
+    assert.ok(fs.readFileSync(PACKAGE_NODE_MUSL, "utf8").includes("COPYFILE_DISABLE=1"));
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
@@ -244,6 +253,17 @@ test("package-release bundles every local electron module imported by main.mjs a
       );
     }
     verifySha256File(shaPath, outDir);
+
+    // Direct execution validates 0755 bit, COPYFILE_DISABLE=1, and pre-release tag support.
+    assert.notEqual(fs.statSync(PACKAGE_RELEASE).mode & 0o111, 0, "package-release.sh must be executable");
+    assert.ok(fs.readFileSync(PACKAGE_RELEASE, "utf8").includes("COPYFILE_DISABLE=1"));
+    execFileSync(PACKAGE_RELEASE, ["v0.3.0-rc.1", "macos-arm64", outDir], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+    const rcTarPath = path.join(outDir, "harbor-v0.3.0-rc.1-macos-arm64.tar.gz");
+    assert.equal(fs.existsSync(rcTarPath), true);
+    verifySha256File(`${rcTarPath}.sha256`, outDir);
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

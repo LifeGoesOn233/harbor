@@ -55,7 +55,7 @@ export function FileTreePanel({
     return (
       <div style={{ padding: 10, color: "var(--text-muted)" }}>
         {session.node.kind === "ssh"
-          ? `Connecting SFTP (${session.node.ssh_host})…`
+          ? `Connecting Harbor Node (${session.node.ssh_host})…`
           : session.node.kind === "remote_daemon"
             ? "Connecting Harbor Node…"
             : "Scanning directory…"}

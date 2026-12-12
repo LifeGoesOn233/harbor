@@ -4,14 +4,14 @@
 
 | 用户承诺 / 出错会怎样 | 现有观测证据 | 尚不能证明什么 / 下一项 |
 |---|---|---|
-| 项目切换后仍能继续原终端，不向别的会话输入 | `workbench.spec.ts` 的 `preserves terminal keep-alive` 场景在独立会话里检查终端缓冲、布局和选区 | 额外建立带唯一标记的接收端断言：指定 PTY 收到一次，其他 PTY 没收到；切 Hub 后旧事件不串入 |
+| 项目切换后仍能继续原终端，不向别的会话输入 | `layout-and-sessions-workbench.spec.ts` 在独立夹具中检查终端缓冲、布局和选区保持；`daemon-profiles.spec.ts` 校验跨 Hub 异步取消与数据隔离 | 额外建立带唯一标记的接收端断言：指定 PTY 收到一次，其他 PTY 没收到 |
 | 文件、行区间和 Review 不送错 | `review-delivery-workbench.spec.ts` 从两个真实 PTY 的 stdin 验证拖选/键盘行区间、顶栏与指定目标隔离；首次 paste 拒绝保留批注，重试只收到一份 | 验证粘贴进入 PTY，不代表外部 Agent 已提交或已读 |
-| Ctrl+Click 打开一次正确文件，不留下拖选 | `workbench.spec.ts` 的 `deduplicates overlapping OSC 8` 检查打开行号及 `/fs/read` 次数，并在释放后移动指针验证无高亮，再主动拖选作正对照 | 此场景覆盖 Chromium DOM renderer，不代表原生系统焦点行为 |
-| 能看到文件、Git 修改和预览结果 | Web 用例读取夹具、检查实际 diff；Quick Open 打开真实的两秒 MP4，检查视频尺寸、播放进度和暂停后 seek | 本地通过不代表 Remote Node 流媒体、其他编码或静态 HTML 已验证 |
-| 远端 SSH 读文件、运行命令、转发后确实能访问服务 | `remote-ssh.spec.ts` 经 Docker sshd 浏览不同文件，通过转发端口检查 HTTP 响应正文 | 主动断线、重连再交互与手动停止转发不同，待补 |
-| Hub 重启不丢 Node 会话，本地会话则按设计停止 | `remote-node.spec.ts` 重启真实 Hub、沿用数据目录，检查原 session ID、旧输出和重启后输入；混合分屏验证远端文件与 diff | 要排除“新 shell + 旧回放”，可在重启前设不持久化的 shell 变量，重连后读取其随机值 |
-| 桌面生产包能连 daemon、操作 PTY、跳回指定会话 | `electron.spec.ts` 运行生产 BrowserWindow、检查 preload 和通知点击 IPC | IPC 不是系统通知弹窗实测；Linux 默认不接桌面显示，不用于原生 IME/合成器验收 |
-| 中文组词、默认终端画面可用 | 截图画廊只观测静态关键帧，不证明预编辑或上屏正确 | 单场景区分浏览器合成输入、PTY 实收字节与真机候选窗；不能复现必须如实记录 |
+| Ctrl+Click 打开一次正确文件，不留下拖选 | `terminal-and-hooks-workbench.spec.ts` 检查 OSC 8 `Ctrl+Click` 打开行号及 `/fs/read` 次数，并在释放后移动指针验证无高亮，再主动拖选作正对照；`terminal-resize-workbench.spec.ts` 覆盖首次附着探测与防抖 resize | 此场景覆盖 Chromium DOM renderer，不代表原生系统焦点行为 |
+| 能看到文件、Git 修改和预览结果 | `preview-and-editor-workbench.spec.ts`、`git-and-todo-workbench.spec.ts`、`git-diff-highlight-workbench.spec.ts` 与 `dist-csp-workbench.spec.ts` 检查结构化 Diff、TODO、Markdown 时序图、Quick Open `clip.mp4` 尺寸/seek 及懒加载错误恢复 | 本地通过不代表 Remote Node 流媒体、其他编码或真机字体全集已验证 |
+| 远端 SSH 读文件、运行命令、转发后确实能访问服务 | `remote-ssh.spec.ts` 经 Docker sshd 自动引导 Node、浏览不同文件、恢复控制隧道并校验无输入前缀丢失，同时覆盖 HTTP Node 转发与 CLI `--node ssh` | 真实公网慢链路与 GitHub Actions `musl` runner 实机引导需在 CI/发布环境中另行验证 |
+| Hub 重启不丢 Node 会话，本地会话则按设计停止 | `remote-node.spec.ts` 重启真实 Hub、沿用数据目录，检查原 session ID、非持久化 shell 变量随机值、旧输出与重启后输入 | 覆盖本机回环 Node 与受控认证生命周期 |
+| 桌面生产包能连 daemon、操作 PTY、跳回指定会话 | `electron.spec.ts` 运行生产 BrowserWindow、检查 preload、`mode === "hub"` / `protocol_version === 4` 探测及通知点击 IPC；`installLinux.test.mjs` 验证 `.desktop` 转义与卸载边界 | IPC 不是系统通知弹窗实测；Linux 默认无头 Ozone 不代替真机物理桌面 IME / 合成器验收 |
+| 中文组词、默认终端画面可用 | `ime-right-edge.spec.ts`、`adr0004-wave1-workbench.spec.ts` 与 `capture-ui.spec.ts` 覆盖右边界组词、本机字体探测及截图画廊 | 自动化用例显式标注 `nativeImeTested: false`；重构收官需另补物理桌面 Fcitx 5 IME 实机复核 |
 
 ## 首轮实跑（2026-12-07，本地 Linux）
 
@@ -53,3 +53,12 @@
 ## 重构前集成回归（2026-12-07）
 
 集成分支 `feat/workbench-ui-font-size` 已包含远端画廊和 MP4、TUI 鼠标上报、Claude Stop 与后台通知、Project 折叠、SSH 清单空状态、Mermaid 和独立字号。生产构建通过；`pnpm exec playwright test --project=web --project=remote --project=node --project=electron --project=ime-right-edge --workers=1` 完整通过 35 项。Rust 工作区 91 项和 Clippy 通过。Linux 原生 Fcitx 5 候选窗的独立证据见上文，用户随后确认 Linux 实际桌面验收通过。
+
+## Gate 4（Phase 2 前期架构重构）本地自动化基线（2026-12-12）
+
+完成 Waves 0–5 与 Stage 1–4 架构治理后（`PROTOCOL_VERSION = 4`、`NodeCore`、SSH 自动引导、6 Zustand Store 与按需分包）在本地 Linux 环境串行复核结果：
+
+- **Rust 工作区**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 共 **178** 项全部通过（`harbor-cli` 4 + `harbor-core` 30 + `harbor-daemon` 75 + `harbor-daemon` 集成测试 66 + `harbor-protocol` 3）。
+- **前端与桌面**：Vitest **23** 文件 **93** 项通过，`pnpm test:desktop` **15** 项通过，`pnpm check:e2e` 与 `scripts/check-versions.mjs`（`v0.2.1`）通过；`pnpm build:web` 生产首屏 HTML JS 合计 **930.82 kB**（阈值 `< 1100 kB`，零预览/编辑器/WebGL 预加载）。
+- **5 套 Playwright 基线 + UI 画廊（零跳过）**：`ime-right-edge` **1/1**、`electron` **6/6**、`node` **4/4**、`remote` **8/8**、`web` **54/54**（合计 **73/73**），`pnpm capture:ui` **2/2** 生成 8 张关键帧 PNG 与 `index.html`。
+- **范围声明**：以上无头自动化基线不包含且不替代重构后的 **Linux 物理桌面真机 Fcitx 5 IME 复核** 与 **GitHub Actions `ubuntu-latest` 真实 `musl` 构建+SSH 部署冒烟**，这两项保留为 Gate 4 外部最终签收条件。

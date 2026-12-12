@@ -47,29 +47,32 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 | **Secondary Text** | `--text-secondary` | `#a89f93` |
 | **Muted Text / Line Numbers (AA ≥ 4.7:1)** | `--text-muted` | `#8c8378` |
 | **Terracotta Amber Accent** | `--accent` | `#d98a54` |
+| **Accent RGB Triplet** | `--accent-rgb` | `217, 138, 84` |
 | **On-Accent Foreground** | `--accent-fg` | `#18130f` |
-| **Accent Soft Fill** | `--accent-soft` | `rgba(217, 138, 84, 0.15)` |
-| **Accent Border** | `--accent-border` | `rgba(217, 138, 84, 0.36)` |
+| **Accent Soft Fill** | `--accent-soft` | `rgba(var(--accent-rgb), 0.15)` |
+| **Accent Border** | `--accent-border` | `rgba(var(--accent-rgb), 0.36)` |
 | **Hairline Divider** | `--border-hairline` | `rgba(237, 233, 226, 0.06)` |
 | **Border (Subtle / Strong)** | `--border-subtle` / `--border-strong` | `rgba(237, 233, 226, 0.065)` / `rgba(237, 233, 226, 0.14)` |
-| **Working / OK** | `--status-ok` | `#6bc48c` |
-| **Waiting Approval / Modified** | `--status-warn` | `#e8b35a` |
-| **Error / Exited** | `--status-err` | `#e06c6c` |
+| **OK / Done** | `--status-ok` / `--status-done` | `#66c289` |
+| **Working** | `--status-working` | `#5dbcd2` |
+| **Waiting Approval / Needs Input** | `--status-warn` | `#f0b44c` |
+| **Error / Failed** | `--status-err` | `#e57373` |
+| **Exited / Stopped / Idle** | `--status-exited` / `--status-stopped` / `--status-idle` | `#8f9bb3` / `#726b63` / `#9b9286` |
 | **Concentric Radii** | `--radius-{modal,island,md,sm}` | `12px` modal · `10px` island · `6px` row/ctrl (`padding: 5px` inside island) · `4px` badge |
 
 ---
 
 ## 3. Typography, Nerd Fonts & Cross-Platform Crispness
 
-1. **Terminal & Code Monospace Stack** (`--font-mono`, user-customizable via `SettingsModal` & `/api/fonts`):
+1. **Terminal & Code Monospace Stack** (`--font-mono`, user-customizable via `SettingsModal` & `appearanceStore`):
    ```text
    "Maple Mono NF CN", "JetBrainsMono Nerd Font", "JetBrains Mono", "MesloLGS NF", "Symbols Nerd Font Mono", "Noto Sans Mono", "Noto Sans CJK SC", Menlo, Monaco, Consolas, monospace
    ```
 2. **Linux 1x (96 DPI) Subpixel Clarity**:
    - Do **not** apply `-webkit-font-smoothing: antialiased` globally on Linux 1x displays, which disables RGB subpixel hinting and blurs small dark-mode text.
    - Restrict `-webkit-font-smoothing: antialiased` strictly to `@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi)`.
-3. **First-Class User Customization** (`localStorage` persisted, accessible from bottom Status Bar & Activity Rail):
-   - Custom monospace / Nerd Font family (auto-discovered via `GET /api/fonts` with `fc-list`)
+3. **First-Class User Customization** (`appearanceStore` / `localStorage` persisted, accessible from bottom Status Bar & Activity Rail):
+   - Custom monospace / Nerd Font family (enumerated locally in browser/Chromium via `queryLocalFonts()` with built-in suggested family fallback; zero daemon font scanning per [ADR 0004](adr/0004-daemon-frontend-responsibilities.md))
    - Terminal font size (`11–20px`, default `13.5px`) & line height (`1.15–1.6`, default `1.35`)
    - UI Zoom (`80%–150%`, default `100%`, wired to Electron `webFrame.setZoomFactor` via `Ctrl/Cmd + = / - / 0`)
    - Terminal renderer mode (`Auto (Safe)` / `DOM` / `WebGL`) — `Auto` probes `WEBGL_debug_renderer_info` and automatically falls back to the DOM renderer when Mesa DRI permissions fail or SwiftShader software rendering is active.
@@ -88,7 +91,7 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 │◈│  ● Codex │ › Ask Codex to inspect…         │ @pty.rs#L422    │   ● pty.rs│
 │Aa│  ◐ Claude│                                 │                 │   · node  │
 ├─┴──────────┴─────────────────────────────────┴─────────────────┴───────────┤
-│ ● daemon v0.1.0 · Hub v3   local:main   Maple Mono NF CN · 13.5px    100%  │ 24px Status Bar
+│ ● daemon v0.2.1 · Hub v4   local:main   Maple Mono NF CN · 13.5px    100%  │ 24px Status Bar
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -97,19 +100,23 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 
 ---
 
-## 5. Alt-Screen Reattach Invariants & Global Shortcuts
+## 5. Terminal Reattach & Layout Invariants & Global Shortcuts
 
-### Full-Screen TUI Reattach (`codex` / `claude`)
-1. **Fit Before Subscribe**: Mount `@xterm/xterm` and compute real `cols × rows` via `FitAddon.fit()` before sending `subscribe_session`, avoiding 80×24 scrollback distortion.
-2. **Replay Query Guard**: Suppress automated terminal query responses (`ESC[6n` DSR / DA / OSC color replies) for 450 ms after subscribe so buffered scrollback never echoes escape sequences back into live PTYs.
-3. **Same-Size `SIGWINCH` Bounce**: `harbor-daemon` tracks `in_alt_screen` (`?1049h` / `?47h` / `?1047h`); if a client reattaches with unchanged dimensions, `PtyManager::resize` briefly steps `rows - 1 -> rows` so full-screen TUIs force-repaint.
+### Full-Screen TUI Reattach & Resize Stability (`agy` / `codex` / `claude`)
+1. **Fit Before Subscribe**: Mount `@xterm/xterm` and compute real `cols × rows` via `fitTerminalSafely` before sending `subscribe_session`, avoiding 80×24 scrollback distortion; host resize uses ~100 ms trailing-edge debounce for backend `PtyResize` while cancelling stale timers on dimension revert.
+2. **Cursor-Scoped Replay Query Guard**: `PtySync` suppresses automated terminal query responses (`DA` / `DSR` / `DECRPM` / `OSC 10/11`) strictly for non-empty history replay snapshots (and skips suppression on fresh zero-history sessions or trailing live frames) so live TUI capability probes succeed without echoing stale responses.
+3. **Layout-Preserving Hidden Terminal Dock**: Background kept-alive terminals hide with `visibility: hidden; pointer-events: none; position: absolute` while preserving dimensions and `scrollTop`, preventing `display: none` reflow glitches and tab-switch flicker.
 
 ### Standard Workbench Shortcuts
-| Shortcut | Action |
-| :--- | :--- |
-| `Cmd/Ctrl + K` | Open Command Palette |
-| `Cmd/Ctrl + ,` | Open Appearance, Nerd Font & Zoom Settings |
-| `Cmd/Ctrl + B` | Toggle Projects Sidebar |
-| `Cmd/Ctrl + E` | Toggle Preview Stage |
-| `Cmd/Ctrl + J` | Toggle Explorer Right Sidebar |
-| `Cmd/Ctrl + =` / `-` / `0` | UI Zoom In / Out / Reset `100%` |
+| Action | Linux / Windows | macOS |
+| :--- | :--- | :--- |
+| Command Palette | `Ctrl + Shift + K` | `Cmd + K` |
+| Quick Open File | `Ctrl + Shift + O` | `Cmd + P` |
+| Search in Workspace | `Ctrl + Shift + P` | `Cmd + Shift + P` |
+| Find in Terminal | `Ctrl + Shift + F` | `Cmd + F` |
+| Settings & Shortcuts | `Ctrl + ,` | `Cmd + ,` |
+| Toggle Projects Sidebar | — (unbound for `tmux`/`shell`) | `Cmd + B` |
+| Toggle Preview Stage | — (unbound for `readline`) | `Cmd + E` |
+| Toggle Explorer Sidebar | — (unbound for terminal) | `Cmd + J` |
+| Next Attention Session | `Alt + A` | `Alt + A` |
+| UI Zoom In / Out / Reset | `Ctrl + = / - / 0` | `Cmd + = / - / 0` |

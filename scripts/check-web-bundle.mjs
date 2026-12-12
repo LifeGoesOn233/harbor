@@ -44,7 +44,7 @@ for (const rawRef of refs) {
   const bytes = fs.statSync(fullPath).size;
   totalBytes += bytes;
   breakdown.push({ rel, bytes });
-  if (/(^|\/)(markdown|codemirror)-/i.test(rel)) {
+  if (/(^|\/)(markdown|codemirror|PreviewStage|addon-webgl)-/i.test(rel)) {
     forbidden.push(rel);
   }
 }
@@ -57,7 +57,7 @@ for (const item of breakdown) {
 console.log(`Total initial JS: ${(totalBytes / 1000).toFixed(2)} kB (${totalBytes} B) / limit ${(MAX_INITIAL_JS_BYTES / 1000).toFixed(0)} kB`);
 
 if (forbidden.length > 0) {
-  console.error(`Forbidden preview/editor chunks found in initial HTML preloads: ${forbidden.join(", ")}`);
+  console.error(`Forbidden lazy preview/editor/WebGL chunks found in initial HTML preloads: ${forbidden.join(", ")}`);
   process.exit(1);
 }
 if (totalBytes >= MAX_INITIAL_JS_BYTES) {

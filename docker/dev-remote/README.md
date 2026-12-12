@@ -26,4 +26,6 @@ just dev-remote-up
 #    - Remote SSH: paste `ssh -p 2222 harbor@127.0.0.1` and remote path `/home/harbor/workspace`
 #      (click "Save to ~/.ssh/config" if desired)
 #    - Harbor Node: endpoint `http://127.0.0.1:4748` and path `/home/harbor/workspace`
+#      (loopback-only container defaults to HARBOR_NODE_ALLOW_UNAUTHENTICATED=true;
+#       set HARBOR_NODE_AUTH_TOKEN in .env + HARBOR_NODE_AUTH_TOKENS on Hub to test Bearer auth)
 ```

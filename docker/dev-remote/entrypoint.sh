@@ -277,7 +277,17 @@ http.server.HTTPServer((\"127.0.0.1\", 8080), H).serve_forever()
 
 # Start harbor-daemon --mode node on :4748 when Linux binary is mounted
 if [[ -x /usr/local/bin/harbor-daemon ]]; then
-  su -s /bin/bash harbor -c '[ -f ~/.harbor-dev-env ] && . ~/.harbor-dev-env; nohup /usr/local/bin/harbor-daemon --mode node --host 0.0.0.0 --port 4748 --data-dir /tmp/harbor-node-data >/tmp/harbor-node.log 2>&1 &'
+  install -d -m 0700 -o harbor -g harbor /tmp/harbor-node-data
+  NODE_ARGS="--mode node --host 0.0.0.0 --port 4748 --data-dir /tmp/harbor-node-data"
+  if [[ -n "${HARBOR_NODE_AUTH_TOKEN:-}" ]]; then
+    install -m 0600 -o harbor -g harbor /dev/null /tmp/harbor-node-data/auth.token
+    printf '%s' "${HARBOR_NODE_AUTH_TOKEN}" > /tmp/harbor-node-data/auth.token
+    NODE_ARGS="${NODE_ARGS} --auth-token-file /tmp/harbor-node-data/auth.token"
+  elif [[ "${HARBOR_NODE_ALLOW_UNAUTHENTICATED:-true}" != "false" && "${HARBOR_NODE_ALLOW_UNAUTHENTICATED:-true}" != "0" ]]; then
+    # Default to unauthenticated inside this loopback-only (127.0.0.1:4748) dev container unless disabled.
+    NODE_ARGS="${NODE_ARGS} --allow-unauthenticated"
+  fi
+  su -s /bin/bash harbor -c "[ -f ~/.harbor-dev-env ] && . ~/.harbor-dev-env; nohup /usr/local/bin/harbor-daemon ${NODE_ARGS} >/tmp/harbor-node.log 2>&1 &"
 else
   echo "[dev-remote] /usr/local/bin/harbor-daemon not mounted; sshd-only mode active."
 fi

@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use cap_primitives::ambient_authority;
@@ -299,22 +299,10 @@ pub fn remove_safe_untracked_entry(root: &Path, rel_path: &str) -> CoreResult<()
     }
 }
 
-/// Reads an entire bounded file cleanly through `open_safe_file` (up to `max_bytes`).
-#[allow(dead_code)]
-pub fn read_safe_prefix(
-    root: &Path,
-    rel_path: &str,
-    max_bytes: usize,
-) -> CoreResult<(Vec<u8>, u64)> {
-    let (file, total_len, _) = open_safe_file(root, rel_path)?;
-    let mut buf = Vec::new();
-    file.take(max_bytes as u64).read_to_end(&mut buf)?;
-    Ok((buf, total_len))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use tempfile::tempdir;
 
     #[test]

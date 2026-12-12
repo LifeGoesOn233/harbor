@@ -221,14 +221,14 @@ flowchart TB
 - 客户端关闭重连或浏览器刷新时，订阅指定 `session_id` 的 Binary WebSocket 即可瞬间回放缓冲区并无缝接管交互。
 - **二进制 WebSocket 帧约定**：详见 [protocol.md](protocol.md)（`0x01` PtyOutput、`0x02` PtyInput、`0x03` PtyResize；控制与状态事件走 Text JSON 帧）。
 
-#### B. 三层 TUI Agent 状态感知（已在 `v0.1.0` 实现）
-为了在左侧边栏精准显示每个 Agent 的状态，采用三层递进策略：
-1. **L1（最精准，原生 Hook）**：`harbor-daemon` 启动受管本地 Agent PTY 时自动注入环境变量 `HARBOR_SESSION_ID` 与 `HARBOR_HOOK_URL`，CLI 或 Wrapper 调用 `harbor hook` / `POST /api/hooks/agent` 精准上报 `working`、`waiting_approval`、`idle`、`done`。
+#### B. 三层 TUI Agent 状态感知（`PROTOCOL_VERSION = 4`）
+为了在左侧边栏精准显示每个 Agent 的状态，采用三层递进策略并由执行拥有者维护强制 `SessionFacts`（含 `generation`、单调 `seq`、`ProcessState`、`TurnState`、`last_turn_outcome`）与 `TurnTransition` 事件流：
+1. **L1（最精准，原生 Hook）**：本地与 Harbor Node PTY 启动时注入 `HARBOR_SESSION_ID`、`HARBOR_GENERATION` 与 `HARBOR_HOOK_URL`，CLI 或 Wrapper 调用 `harbor hook` / `POST /api/hooks/agent`（强制校验当前 `generation`）精准上报 `working`、`approval`、`needs_input`、`blocked`、`idle`、`ended`。
 2. **L2（标准终端协议）**：在服务端通过 `vte::Parser` 旁路解析 PTY 输出流中的 `OSC` 序列（`OSC 9`、`OSC 777;notify` 与 `OSC 7501` 状态协议）。
-3. **L3（通用兜底）**：对任意未适配的 CLI，依据输出速率窗口（活跃输出 → `working`，静默超过 3 秒阈值 → `idle`）与进程退出码（`exited`）兜底。
+3. **L3（通用兜底）**：记录活跃输入/输出时间窗口用于活动指示；普通输出静默或 exit 不会伪造语义状态跃迁，未适配 Shell 的 `turn` 保持 `unknown` 直至进程 `exited(code)` 或显式 `stopped`。
 
 #### C. 统一 `NodeCore` 与零预装 SSH Auto-Bootstrapped Node
-后端以统一的 `NodeCore`（`crates/harbor-daemon/src/node/core.rs`）+ `SafePath` 根目录约束执行所有 Workspace 与 PTY 操作：
+后端以统一的 `NodeCore`（`crates/harbor-daemon/src/node_core.rs`）+ `SafePath` 根目录句柄约束执行所有 Workspace 与 PTY 操作：
 - **核心边界**：`LocalWorkspaceFs`（openat/根目录句柄防穿越）与并发多仓 Git 引擎由 Hub 本机和 headless `--mode node` 共同运行，确保文件读写、Quick Open、`rg` 搜索、结构化 Diff 与行级状态完全一致；
 - **SSH 自动引导 (`crates/harbor-daemon/src/hub/ssh_bootstrap.rs`)**：连接 `ssh:<ssh_host>` 时通过标准 OpenSSH 复用用户 `~/.ssh/config`（`ProxyJump`、`IdentityFile`、Agent），探测远端 OS/架构后按需上传兼容版本 `harbor-daemon`（优先静态 Linux `musl` 包），经 stdin 交付 `0600` Bearer Token 并在远端原子锁内拉起后台 `--mode node`（支持 `--idle-shutdown-secs` / `--orphan-timeout-secs` 自动退出与 Hub 重启保活），再通过 `ssh -N -L` 控制隧道连接 `/node/*`；
 - **解耦转发宿主**：`forward_ssh_host` 与执行 `node` 独立配置，使通过隧道或直连的 `RemoteDaemon` 也可按需绑定 SSH 宿主启动端口转发（裸 HTTP Node 保持 `capabilities.forwards = false`）。
@@ -243,14 +243,14 @@ flowchart TB
 | 层级 | 选型 | 理由 |
 | :--- | :--- | :--- |
 | **后端运行时** | Rust（Edition 2024）+ `tokio` + `axum` | 高并发、低内存、强类型、Linux/macOS 单二进制分发 |
-| **PTY & 终端解析** | `portable-pty` + `vte` | POSIX PTY 稳定控制（含 Alt-Screen `SIGWINCH` 重绘）+ 轻量 OSC 旁路解析 |
+| **PTY & 终端解析** | `portable-pty` + `vte` | POSIX PTY 稳定控制、2 MiB 游标回放（`PtySync`）+ `vte` OSC/CSI 状态旁路解析 |
 | **零预装 SSH Node** | OpenSSH (`ControlMaster` + `ssh -N -L`) + `harbor-daemon --mode node` | 完整继承用户 `ProxyJump`/Agent/密钥配置，自动引导 `NodeCore` 获得完整文件/Git/Hook/保活能力 |
 | **本地存储与搜索** | `rusqlite`（Dedicated Worker + WAL + FK）+ `toml` + `rg` 回退搜索 | 本地优先、零外部数据库依赖、线程隔离防锁争用 |
 | **跨语言类型桥** | `ts-rs` | Rust `#[derive(TS)]` 自动生成 TS 类型，前后端零漂移 |
 | **桌面壳** | 极薄无边框 Electron（Chromium + V8） | Linux/Windows 无边框自绘标题栏 + macOS `hiddenInset` + `webFrame` 缩放，规避 Linux WebKitGTK 渲染短板（见 [ADR 0002](adr/0002-electron-desktop-shell.md) 与 [ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)） |
 | **前端框架** | React 19 + TypeScript + Vite + Zustand Stores + CSS `@layer` | 遵循 [DESIGN.md](DESIGN.md) 与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)，首屏 JS `< 1.1 MB` |
 | **前端终端渲染** | `@xterm/xterm`（按需 `@xterm/addon-webgl` + DOM 降级 + 本机字体探测） | 按需加载 WebGL 并优先 Clear DOM 渲染；100ms 尾沿防抖 + `PtySync` 精准回放 |
-| **代码与 Diff 预览** | 按需 `CodeMirror 6`（`@codemirror/merge`）+ `highlight.js/lib/core` | 首屏零负载，按需加载结构化行内高亮 Diff、轻编辑、Markdown 时序图与富媒体预览 |
+| **代码与 Diff 预览** | 按需 `CodeMirror 6`（`@codemirror/merge`）+ `highlight.js/lib/core` | 首屏零负载，按视图动态分包 + `ChunkErrorBoundary` 局部恢复，承载结构化行内 Diff、轻编辑、隔离 Mermaid 时序图与富媒体预览 |
 
 ---
 
@@ -298,16 +298,15 @@ harbor/
 - **前端与桌面端**：极薄 Electron 桌面壳（支持原生桌面通知与点击聚焦）、Keep-Alive 终端池与 WebGL LRU 租约、四段式可拖拽布局、一键启动 Claude Code / Codex / Agy CLI / Shell / SSH、代码高亮预览与行选 `To TUI` 引用、多仓分组 Diff 查看（Unstaged / Staged 切换）；
 - **工程与测试**：Playwright 全栈 E2E（Web + Docker Fake SSH + Electron）与 `pnpm capture:ui` 视觉出图画廊。
 
-### 下一阶段（`v0.2.0`）：前端交互/视觉打磨 & Bare Repo Pool
-- **前端重塑与性能优化**：按需重构组件结构、优化大文件/Diff 阅读器与代码块体积、完善全分辨率响应式布局；
-- **Bare Repo Pool**：全局 `~/ws/git-repos/*.git` 管理面板与 API，支持 `clone --bare`、一键全局 `fetch --all --prune`、项目内 `+ Add Worktree from Pool` 与安全卸载清理。
+### v0.2.0 / v0.2.1 与 Gate 4 架构重构（Waves 0–5）
+- **前端交互与预览/Bare Repo Pool（`v0.2.0`/`v0.2.1`）**：多预览 Tab、CodeMirror 6 编辑与 `@codemirror/merge` 结构化 Diff、Diff 行级批注 → Bracketed Paste、`grep-searcher` 跨仓搜索、Markdown/SVG/JSON/CSV/多媒体 Range 预览、Bare Repo Pool 与项目自定义图标；
+- **全项目架构精简与解耦（Gate 4 Waves 0–5，见 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)）**：`PROTOCOL_VERSION = 4`、`NodeCore` + SSH 自动引导 `harbor-daemon --mode node`、解耦 `forward_ssh_host`、`WsRuntime` 传输层隔离、SQLite 独立 worker 与外键迁移、前端 6 Zustand Store + 首屏 JS `< 1.1 MB`、隔离 E2E 基线与静态 `musl` Node 发布链。
 
-### Phase 3（V0.3）：IDE 级审阅闭环与生产力增强
-- Diff 行级批注一键通过 Bracketed Paste 发回活跃 TUI Agent；
-- 远端日志选区快捷引用进本地 TUI；
-- 集成 `grep-searcher`（ripgrep 内核）跨仓全文搜索、Markdown/图片/端口转发 Web 预览、外部 IDE 打开逃生舱；
-- 完善 `harbor-cli`（支持让 Agent 在终端里调用 `harbor` 管理会话与打开预览）。
+### Phase 2（`v0.3`）：零侵入 Daemon 调度中枢与协同编排
+- 注意力分配（States 跨项目联系人视图与快速只读预览）、跨文件任务草稿与文件批注汇总、预览文件自动刷新与 Git Diff 导航增强；
+- 轻量 Agent CLI Hook 与 `agent_session_id` 动态追踪 / 精确 Resume；
+- `harbor` CLI / `harbor mcp` 互联总线与状态信箱安全唤醒、父子任务派发、Git Worktree 快捷派生。
 
-### Phase 4（远期扩展）
-- **可选 Remote Daemon 模式**：复用 `harbor-daemon` 二进制按需部署到远端开发机，平滑支持远端持久化会话与远端 Agent；
-- **协议与生态扩展**：接入 ACP（Agent Client Protocol）支持结构化会话视图、自定义主题与插件机制。
+### Phase 3（`v0.4+`）：协同体验跃迁
+- **统一协作群（Channel）**：跨项目/跨机器聚合多 Agent 会话协作；
+- **内置浏览器（Electron `WebContentsView`）** 与 **协议生态扩展（ACP）**。

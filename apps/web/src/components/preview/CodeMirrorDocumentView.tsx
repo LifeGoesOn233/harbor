@@ -308,7 +308,7 @@ const SHARED_DOC_THEME = EditorView.theme(
     },
     "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
       {
-        backgroundColor: "rgba(218, 160, 109, 0.22)",
+        backgroundColor: "rgba(var(--accent-rgb), 0.22)",
       },
     ".cm-line": {
       padding: "0 14px 0 8px",

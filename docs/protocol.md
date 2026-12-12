@@ -1,6 +1,6 @@
 # Harbor Daemon Protocol Specification
 
-`harbor-daemon` exposes a local control plane (HTTP/JSON) and a real-time data plane (WebSocket) bound strictly to `127.0.0.1` by default (default port `4747`, configurable via `HARBOR_PORT` or `--port`).
+`harbor-daemon` exposes a local control plane (HTTP/JSON) and a real-time data plane (WebSocket) bound strictly to `127.0.0.1` by default (default port `4747`, configurable via `HARBOR_PORT` or `--port`), enforcing Origin/CORS guards against untrusted cross-origin requests.
 
 All JSON DTOs are defined in `crates/harbor-protocol` and exported to `apps/web/src/generated/` via `ts-rs`.
 
@@ -42,7 +42,7 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `DELETE` | `/api/projects/{id}` | Delete a Project, stop its sessions and clean up SSH forwards (never deletes files on disk) |
 | `PUT` | `/api/projects/{id}/icon` | Set the custom icon (raw `image/png`, static PNG, ≤64 KiB, ≤128×128 pixels). Returns `200` with the updated `Project` and a new opaque `icon_revision`. |
 | `GET` | `/api/projects/{id}/icon?rev={icon_revision}` | Fetch `image/png` (`404` if unset); the optional revision enables private browser caching. Project lists contain only the revision, never image bytes. |
-| `DELETE` | `/api/projects/{id}/icon` | Restore the default icon. Returns `200` with the updated `Project` and `icon_revision: null`. Treat absent revisions from older Hubs as null. |
+| `DELETE` | `/api/projects/{id}/icon` | Restore the default icon. Returns `200` with the updated `Project` and `icon_revision: null` (also `null` when unset). |
 | `GET` | `/api/sessions?project_id=...` | List merged live (`local` + `remote_daemon`) and persisted `stopped` / `archived` sessions |
 | `POST` | `/api/sessions` | Spawn & persist a Session bound directly to `<node, root_path>` (Local, SSH, or Harbor Node) |
 | `PATCH` | `/api/sessions/{id}` | Rename (`title`) or archive/unarchive (`archived`) a persisted/live Session (`UpdateSessionRequest`; archiving stops live PTY) |
@@ -53,7 +53,8 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `GET` | `/api/sessions/{id}/tail` | Read plain-text sanitized terminal scrollback tail (`SessionTailResponse`) for headless CLI/MCP inspection |
 | `GET` | `/api/sessions/{id}/fs/list?path=...` | Browse files in the Session's `<node, root_path>` via `NodeCore` + `SafePath` (works even when `stopped`) |
 | `GET` | `/api/sessions/{id}/fs/read?path=...` | Preview file content (512 KiB cap & binary detection) in the Session's directory |
-| `GET` | `/api/sessions/{id}/fs/raw?path=...` | Stream raw workspace image/binary asset (10 MiB cap, safe relative path, Local or Harbor Node) |
+| `GET` | `/api/sessions/{id}/fs/raw?path=...` | Stream raw workspace media/binary asset with HTTP `Range` support (10 MiB buffered images via `MAX_RAW_FILE_BYTES`; up to 512 MiB `Range`-streamed PDF/video/audio via `MAX_STREAM_FILE_BYTES`, safe relative path, Local or Harbor Node) |
+| `GET` | `/api/sessions/{id}/fs/gallery-asset?path=...` | Stream HTML preview local image/media asset under the same workspace root confinement as `fs/raw` |
 | `GET` | `/api/sessions/{id}/fs/files?q=...&limit=80` | Fuzzy file listing for Quick Open across workspace directories (Local or Harbor Node) |
 | `GET` | `/api/sessions/{id}/fs/search?q=...&case_sensitive=false&regex=false&limit=100` | Full-text workspace search via `rg` with pure-Rust fallback (Local or Harbor Node) |
 | `POST` | `/api/sessions/{id}/fs/write` | Write modified text file content (`FsWriteRequest`, 1 MiB cap, rejects `.git`) in PreviewStage CodeMirror edit mode |
@@ -76,7 +77,7 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `POST` | `/api/sessions/{id}/forwards/{name}/stop` | Stop an active `ssh -N -L` tunnel for the Session's `(ssh_host, root_path)` |
 | `POST` | `/api/hooks/agent` | Receive L1 CLI lifecycle hooks (`AgentHookRequest`: required `session_id`, `generation`, `state`, plus optional `turn_id` / `request_id` / `result` / `message` / `title`) |
 | `POST` | `/node/shutdown` | Request graceful shutdown of a `--mode node` worker (Bearer-authenticated) |
-| `*` | `/node/{health,shutdown,discover,fs/*,git/*,sessions*,hooks/agent,ws}` | Internal Bearer-authenticated `NodeCore` endpoints used by Hub `RemoteNodeClient` (`Authorization: Bearer <token>`) |
+| `*` | `/node/{health,shutdown,discover,fs/{list,read,raw,gallery-asset,files,search,write,paste-image},git/*,sessions*,hooks/agent,ws}` | Internal Bearer-authenticated `NodeCore` endpoints used by Hub `RemoteNodeClient` (`Authorization: Bearer <token>`) |
 
 ## 3. Three-Layer Agent State & OSC Protocol
 
@@ -127,7 +128,7 @@ facts = { generation, seq, process: running | stopped | exited, exit_code?,
 ```
 - **OSC:** Standard OSC 0/2 updates eligible unlocked titles. OSC 7501 supports Harbor semicolon fields and native colon fields. Native message fields are not needed to classify a turn and are not forwarded. Local/Node agy preset processes receive `AGY_CLI_OSC7501=on`; the probe `7501;?` is not answered. OSC 9/777 emits a generic notification, not a semantic transition. OSC 8 and OSC 52 remain frontend concerns.
 - **Conflicts:** Claude prefers observed hooks for starts/ends; Codex/agy prefer observed structured OSC. A repeated identified end or outstanding request emits one notification. A new explicit start allows another completion notification. Without a reliable start or provider ID, repeated primary-source Stops remain ambiguous and retain their native notifications. Ordinary output, activity-only updates and process exit do not emit completion notifications.
-- **Node transport:** Hub forwards live state/notification events and reads owner snapshots via `/node/sessions`. A failed list preserves the last known remote snapshot in the live Hub; use `nodes_changed` and runtime status to mark connectivity, not a fabricated `stopped`/`exited` event. Refresh snapshots on WS connection or Node connectivity change; never replay desktop notifications from snapshots. A live Node retains its generation across reconnections. Bare SSH does not install remote hooks or force remote environment variables.
+- **Node transport:** Hub forwards live state/notification events and reads owner snapshots via `/node/sessions`. A failed list preserves the last known remote snapshot in the live Hub; use `nodes_changed` and runtime status to mark connectivity, not a fabricated `stopped`/`exited` event. Refresh snapshots on WS connection or Node connectivity change; never replay desktop notifications from snapshots. A live Node retains its generation across reconnections. SSH sessions run inside the auto-bootstrapped remote `harbor-daemon --mode node` and receive the same `HARBOR_SESSION_ID`, `HARBOR_GENERATION`, and `HARBOR_HOOK_URL` (pointing to the node's local hook endpoint) as direct Remote Nodes.
 
 ## 4. WebSocket Data Plane (`/ws`)
 

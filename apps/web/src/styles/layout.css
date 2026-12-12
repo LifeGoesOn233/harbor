@@ -433,7 +433,7 @@
 
 @media (hover: hover) {
   .icon-btn.accent-action:hover:not(:disabled) {
-    background: rgba(217, 138, 84, 0.22);
+    background: rgba(var(--accent-rgb), 0.22);
     color: var(--accent);
   }
 }
@@ -585,7 +585,7 @@
   width: 2.5px;
   border-radius: 0 2px 2px 0;
   background: var(--accent);
-  box-shadow: 0 0 8px rgba(217, 138, 84, 0.32);
+  box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.32);
 }
 
 .rail-spacer {

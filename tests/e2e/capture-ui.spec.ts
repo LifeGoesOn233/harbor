@@ -257,8 +257,8 @@ test.describe("Harbor UI Snapshot Gallery", () => {
       await snap(
         page,
         "06-remote-ssh-forwards.png",
-        "06 · Remote SSH + SFTP + Port Forward",
-        "Docker fake-ssh target with live SSH PTY, SFTP README preview, and active 127.0.0.1->:8080 tunnel.",
+        "06 · Remote SSH + Harbor Node + Port Forward",
+        "Docker fake-ssh target with live SSH PTY, NodeCore README preview, and active 127.0.0.1->:8080 tunnel.",
       );
 
       await fwdCard.getByRole("button", { name: "Stop" }).click();

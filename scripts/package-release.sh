@@ -4,7 +4,7 @@ set -euo pipefail
 tag=${1:?release tag required}
 platform=${2:?platform required}
 out=${3:?output directory required}
-[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $platform =~ ^(linux-x64|macos-arm64)$ ]]
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ && $platform =~ ^(linux-x64|macos-arm64)$ ]]
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 name=harbor-$tag-$platform
@@ -18,5 +18,5 @@ cp -R apps/desktop/icons "$root/apps/desktop/"
 cp apps/desktop/electron/{main.mjs,preload.cjs,daemonBootstrap.mjs,permissions.mjs} "$root/apps/desktop/electron/"
 cp apps/desktop/package.json "$root/apps/desktop/"
 cp LICENSE README.md CHANGELOG.md "$root/"
-tar -C "$tmp" -czf "$out/$name.tar.gz" "$name"
+COPYFILE_DISABLE=1 tar -C "$tmp" -czf "$out/$name.tar.gz" "$name"
 (cd "$out"; if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi) > "$out/$name.tar.gz.sha256"

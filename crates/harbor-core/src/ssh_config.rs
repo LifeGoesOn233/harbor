@@ -141,7 +141,6 @@ pub struct ParsedSshTarget {
     pub user: Option<String>,
     pub port: Option<u16>,
     pub identity_file: Option<String>,
-    pub suggested_alias: String,
 }
 
 fn host_part_is_ipv6(host: &str) -> bool {
@@ -342,30 +341,11 @@ pub fn parse_ssh_target(raw: &str) -> Result<ParsedSshTarget, String> {
         return Err(format!("Invalid SSH host: '{host}'"));
     }
 
-    let suggested_alias: String = host
-        .split('.')
-        .next()
-        .unwrap_or(&host)
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-
     Ok(ParsedSshTarget {
-        host: host.clone(),
+        host,
         user,
         port,
         identity_file,
-        suggested_alias: if suggested_alias.is_empty() {
-            host
-        } else {
-            suggested_alias
-        },
     })
 }
 

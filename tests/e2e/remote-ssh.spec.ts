@@ -10,6 +10,7 @@ import {
   gotoHarbor,
   launchSessionAndWait,
   readTerminalBuffer,
+  resolveBinary,
   startIsolatedDaemon,
   startIsolatedVite,
   type RunningDaemon,
@@ -557,7 +558,7 @@ test.describe("Harbor Docker fake-ssh remote workbench", () => {
     const proj = projects[0];
     expect(proj.locations[0].node.kind).toBe("local");
 
-    const harborBin = path.resolve(process.cwd(), "target/debug/harbor");
+    const harborBin = resolveBinary("harbor");
     const sessionsBefore = (await (
       await request.get(`${daemon.url}/api/sessions?project_id=${proj.id}`)
     ).json()) as Array<{ id: string }>;

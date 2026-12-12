@@ -19,6 +19,8 @@ services:
       GLM_OPUS_MODEL: "${GLM_OPUS_MODEL:-glm-5.3}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       AGY_CUSTOM_MODEL_URL: "${AGY_CUSTOM_MODEL_URL:-}"
+      HARBOR_NODE_AUTH_TOKEN: "${HARBOR_NODE_AUTH_TOKEN:-}"
+      HARBOR_NODE_ALLOW_UNAUTHENTICATED: "${HARBOR_NODE_ALLOW_UNAUTHENTICATED:-true}"
     volumes:
       - harbor-dev-remote-ws:/home/harbor/workspace
       - harbor-dev-remote-git:/home/harbor/git-repos

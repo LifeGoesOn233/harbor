@@ -61,7 +61,6 @@ struct SessionMeta {
     tracker: TurnTracker,
     primary_seen: bool,
     last_size: (u16, u16),
-    in_alt_screen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,7 +523,6 @@ impl PtyManager {
                 tracker: TurnTracker::new(generation),
                 primary_seen: false,
                 last_size: (cols, rows),
-                in_alt_screen: false,
             }),
             master: Mutex::new(pair.master),
             writer_tx: Mutex::new(Some(writer_tx)),
@@ -565,19 +563,11 @@ impl PtyManager {
 
                             let osc_events = osc_scanner.advance(&buf[..n]);
                             if !reader_session.killed_explicitly.load(Ordering::SeqCst) {
-                                let mut remaining = Vec::new();
                                 {
                                     let mut m = reader_session.meta.lock().expect("meta lock");
-                                    for evt in osc_events {
-                                        if let OscEvent::AltScreen(in_alt) = evt {
-                                            m.in_alt_screen = in_alt;
-                                        } else {
-                                            remaining.push(evt);
-                                        }
-                                    }
                                     activity(&mut m, false);
                                 }
-                                for osc_evt in remaining {
+                                for osc_evt in osc_events {
                                     dispatch_osc_event(
                                         &reader_session,
                                         &events_tx,
@@ -1059,7 +1049,7 @@ fn dispatch_osc_event(
                 );
             }
         }
-        OscEvent::Notify { title, body, .. } => {
+        OscEvent::Notify { title, body } => {
             let m = session.meta.lock().expect("meta lock");
             if m.tracker.facts.process == ProcessState::Running {
                 emit_session_notification(

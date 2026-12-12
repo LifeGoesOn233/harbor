@@ -18,7 +18,6 @@ pub enum OscEvent {
     Notify {
         title: Option<String>,
         body: String,
-        inferred_state: Option<SessionState>,
     },
     Title {
         title: String,
@@ -126,7 +125,6 @@ impl Perform for OscPerformer {
                 self.events.push(OscEvent::Notify {
                     title: None,
                     body: msg,
-                    inferred_state: None,
                 });
             }
         } else if *cmd == b"777" {
@@ -147,11 +145,7 @@ impl Perform for OscPerformer {
                     .trim()
                     .to_string();
                 if title.is_some() || !body.is_empty() {
-                    self.events.push(OscEvent::Notify {
-                        title,
-                        body,
-                        inferred_state: None,
-                    });
+                    self.events.push(OscEvent::Notify { title, body });
                 }
             }
         } else if *cmd == b"7501" {
@@ -457,7 +451,6 @@ mod tests {
             vec![OscEvent::Notify {
                 title: None,
                 body: "Waiting for permission to write;input incomplete".into(),
-                inferred_state: None,
             }]
         );
 
@@ -467,7 +460,6 @@ mod tests {
             vec![OscEvent::Notify {
                 title: Some("Claude Code".into()),
                 body: "Task completed".into(),
-                inferred_state: None,
             }]
         );
 

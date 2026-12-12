@@ -67,20 +67,20 @@
 
 ### 阶段四 · 边角清理、测试补强、文档同步与 Gate 4 最终签收
 
-- [ ] **开发容器、发布脚本与自动化测试补齐**
-  - 修复 [docker/dev-remote/entrypoint.sh](docker/dev-remote/entrypoint.sh) 启动 Node 缺少鉴权参数导致开箱 401；
-  - 修复 [package-release.sh](scripts/package-release.sh) 可执行权限（`0755`）、macOS `COPYFILE_DISABLE=1` 及预发布 tag 解析；
+- [x] **开发容器、发布脚本与自动化测试补齐**
+  - 修复 [docker/dev-remote/entrypoint.sh](docker/dev-remote/entrypoint.sh)（及 [compose.yml](docker/dev-remote/compose.yml)、[.env.example](docker/dev-remote/.env.example)、[dev-remote README](docker/dev-remote/README.md)）为回环开发容器补齐显式 `HARBOR_NODE_AUTH_TOKEN` / `HARBOR_NODE_ALLOW_UNAUTHENTICATED` 鉴权配置，消除开箱 401；
+  - 修复 [package-release.sh](scripts/package-release.sh)（及 [package-node-musl.sh](scripts/package-node-musl.sh)）可执行权限（`0755`）、macOS `COPYFILE_DISABLE=1` 及预发布 SemVer tag 解析，并在 [installLinux.test.mjs](apps/desktop/electron/installLinux.test.mjs) 补齐回归用例；
   - 增强 [check-web-bundle.mjs](scripts/check-web-bundle.mjs) 禁止 `PreviewStage` / `addon-webgl` 回流进首屏入口；
-  - 修复 [remote-ssh.spec.ts](tests/e2e/remote-ssh.spec.ts) 硬编码 `target/debug/harbor`；补 `@codemirror/merge` 补丁单测及本轮全部 P0/P1 修复的定向回归测试。
-- [ ] **死代码、CSS 债务与仓库卫生清理**
-  - 清理已废弃字段、函数与旧 SFTP 文案：`OscEvent::Notify.inferred_state`（[osc.rs](crates/harbor-daemon/src/osc.rs)）、`ParsedSshTarget.suggested_alias`（[ssh_config.rs](crates/harbor-core/src/ssh_config.rs)）、`SessionMeta.in_alt_screen`（[pty.rs](crates/harbor-daemon/src/pty.rs)）、`read_safe_prefix`（[path.rs](crates/harbor-core/src/path.rs)）、`hubWs.resubscribeSession()`（[hubWs.ts](apps/web/src/api/hubWs.ts)）、`"Connecting SFTP..."`（[FileTreePanel.tsx](apps/web/src/components/sidebar/FileTreePanel.tsx)）、`"Read-only over SSH"`（[TodoPanel.tsx](apps/web/src/components/TodoPanel.tsx)）；
-  - 清理重复 CSS 规则块（`.project-card`、`.project-title`、`.audio-preview-stage`）并统一 3 组冲突的铜色 RGB token；
-  - 清理本地残留的 `.claude/worktrees/`（约 7.9 GB）与无用 `artifacts/` 目录。
-- [ ] **架构与契约文档全量同步**
+  - 修复 [remote-ssh.spec.ts](tests/e2e/remote-ssh.spec.ts) 硬编码 `target/debug/harbor`（改用 `resolveBinary("harbor")`）并更新 [capture-ui.spec.ts](tests/e2e/capture-ui.spec.ts) 文案；新增 [codeMirrorMergePatch.test.ts](apps/web/src/components/codeMirrorMergePatch.test.ts) 验证 `@codemirror/merge` 补丁全部三项不变量。
+- [x] **死代码、CSS 债务与仓库卫生清理**
+  - 清理已废弃字段、函数与旧 SFTP 文案：`OscEvent::Notify.inferred_state`（[osc.rs](crates/harbor-daemon/src/osc.rs)）、`ParsedSshTarget.suggested_alias`（[ssh_config.rs](crates/harbor-core/src/ssh_config.rs)）、`SessionMeta.in_alt_screen`（[pty.rs](crates/harbor-daemon/src/pty.rs)）、`read_safe_prefix`（[path.rs](crates/harbor-core/src/path.rs)）、`hubWs.resubscribeSession()`（[hubWs.ts](apps/web/src/api/hubWs.ts)）、`"Connecting Harbor Node..."`（[FileTreePanel.tsx](apps/web/src/components/sidebar/FileTreePanel.tsx)）、`"Read-only workspace"`（[TodoPanel.tsx](apps/web/src/components/TodoPanel.tsx)）；
+  - 清理重复 CSS 规则块（`.project-card`、`.project-title`、`.audio-preview-stage`）并提取 `--accent-rgb: 217, 138, 84` 统一 3 组漂移铜色 RGB 值；
+  - 清理本地残留的 `.claude/worktrees/`（4 个已合入旧 worktree）与 `artifacts/` 目录。
+- [x] **架构与契约文档全量同步**
   - 同步更新 [README.md](README.md)、[protocol.md](docs/protocol.md)、[architecture.md](docs/architecture.md)、[ADR 0005](docs/adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)、[HANDOFF.md](docs/HANDOFF.md)、[roadmap.md](docs/roadmap.md)、[DESIGN.md](docs/DESIGN.md) 与 [e2e-baseline.md](docs/e2e-baseline.md)，消除 v3/SFTP、`/api/fonts`、不存在文件路径及协议默认值漂移。
 - [ ] **Gate 4 最终退出签收**
-  - 全套本地门禁全绿（`cargo fmt --check`、Clippy、Rust 单测、Vitest、桌面单测、包体预算、5 套 Playwright 基线 + UI 画廊）；
-  - 完成终端架构收口后的 **Linux 物理桌面真机 IME 复核**，以及 GitHub Actions `ubuntu-latest` 上真实 `x86_64-unknown-linux-musl` 构建与 SSH 部署冒烟验收。
+  - [x] 全套本地自动化门禁全绿（`cargo fmt --check`、Clippy `-D warnings`、Rust 单测 178 项、Vitest 23 文件 / 93 项、桌面单测 15 项、`check:e2e`、生产包体 `930.82 kB / 1100 kB`、`check-versions`、5 套 Playwright 基线共 73 项 + UI 画廊 2 项）；
+  - [ ] 完成终端架构收口后的 **Linux 物理桌面真机 IME 复核**，以及 GitHub Actions `ubuntu-latest` 上真实 `x86_64-unknown-linux-musl` 构建与 SSH 部署冒烟验收。
 
 ---
 

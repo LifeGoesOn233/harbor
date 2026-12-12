@@ -336,8 +336,7 @@
 /* Standalone Image, PDF, Video & Audio Native Preview */
 .image-preview-stage,
 .pdf-preview-stage,
-.video-preview-stage,
-.audio-preview-stage {
+.video-preview-stage {
   flex: 1;
   min-height: 0;
   display: flex;
@@ -442,6 +441,12 @@
 }
 
 .audio-preview-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
   align-items: center;
   justify-content: center;
   padding: 24px;
@@ -835,7 +840,7 @@
 }
 
 .cm-doc-host .cm-line.git-line-modified {
-  background: rgba(212, 160, 84, 0.05);
+  background: rgba(var(--accent-rgb), 0.05);
 }
 
 .cm-editor-host {
@@ -878,7 +883,7 @@
 }
 
 .cm-git-line-modified {
-  background: rgba(212, 160, 84, 0.06);
+  background: rgba(var(--accent-rgb), 0.06);
 }
 
 .cm-diff-scroll {
@@ -1068,6 +1073,6 @@
 }
 
 .cm-diff-merge-host .cm-collapsedLines:hover {
-  background: rgba(212, 160, 84, 0.08);
+  background: rgba(var(--accent-rgb), 0.08);
   color: var(--text-primary);
 }

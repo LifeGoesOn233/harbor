@@ -81,7 +81,7 @@ const SHARED_DIFF_THEME = EditorView.theme(
     },
     "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
       {
-        backgroundColor: "rgba(218, 160, 109, 0.22)",
+        backgroundColor: "rgba(var(--accent-rgb), 0.22)",
       },
   },
   { dark: true },

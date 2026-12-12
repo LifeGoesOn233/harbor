@@ -93,9 +93,9 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 
 ---
 
-### v0.2.x 收口已完成（准备进入 Phase 2）
+### Gate 4 收口（Waves 0–5 与 Stage 1–4；待真机/CI 最终签收后进入 Phase 2）
 
-已按[实施清单](../TODO.md)与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md) 完成 Waves 0–5 全项目架构精简与治理：`PROTOCOL_VERSION = 4`、统一 `NodeCore` 与 `SafePath`、SSH 自动引导 `harbor-node` 与控制隧道恢复、SQLite 独立 worker、前端 6 个 Zustand Store 与按需加载（首屏 JS `< 1.1 MB`）、组件与 CSS `@layer` 分层、隔离的 `*-workbench.spec.ts` 基线、完整 5 套 CI 基线与静态 Linux `musl` Node 发布产物。下一步可直接进入 Phase 2（`v0.3`）。
+已按[实施清单](../TODO.md)与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md) 完成 Waves 0–5 及 Stage 1–4 架构治理：`PROTOCOL_VERSION = 4`、统一 `NodeCore` 与 `SafePath`、`WsRuntime` 传输层隔离与 Origin/CORS 守卫、SSH 自动引导 `harbor-node` 与控制隧道恢复、SQLite 独立 worker、前端 6 个 Zustand Store 与按需加载（首屏 JS `< 1.1 MB` + `ChunkErrorBoundary`）、组件与 CSS `@layer` 分层、隔离的 `*-workbench.spec.ts` 基线、完整 5 套 CI 基线与静态 Linux `musl` Node 打包脚本。完成 Linux 物理桌面真机 IME 复核及 GitHub Actions `ubuntu-latest` `musl` 冒烟签收后，即可正式进入 Phase 2（`v0.3`）。
 
 ### Phase 2（v0.3）：零侵入 Daemon 调度中枢 · Agent Hook / 精确 Resume 与编排
 
@@ -105,7 +105,7 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
 - [ ] **易读的 Git Diff 与可持续阅读的文件预览**：改善查找、修改块导航和空白过滤，不做逐文件已阅、审阅基线或逐轮精细比对，不针对 PR 做优化。文件变化时自动刷新预览，保留阅读位置和批注，不覆盖未保存编辑；多方案、多图片比较复用现有 Tab 分屏。
 - [ ] **文件批注与跨 Agent 交接（Handoff）**：逐处标注怎么改，支持整份文件评论及一条可选的批次总评，汇总后一次发给选定的 Agent。复用可持久化的任务草稿收集源码、Diff、终端摘录；需交接时补充目标、进展和待办，不迁移 Agent 私有运行状态。验收细节见 [TODO](../TODO.md)。
 - [ ] **轻量 Agent CLI Hook 集成与 `agent_session_id` 动态追踪 / 精确 Resume**
-  - 区分 `shell` 与 `agent_cli` Session 类型，持久化外部 Agent CLI 自身的 `agent_session_id`。
+  - 基于 Gate 4 已落地的 `workload`（`shell` / `agent_cli`）与 `agent_session_id` 字段，持久化外部 Agent CLI 自身的 `agent_session_id`。
   - 提供一键 Hook 探测/模板向导与统一入口 `harbor hook --ingest`（优先会话级注入，结合 `/proc/<pid>/fd` 与 `OSC 7501` 感知 `/clear`、`/resume` 导致的会话切换），实现带 ID 的精确自动 Resume。
 - [ ] **零侵入 Agent 互联总线（CLI + MCP）**
   - 为 `harbor` CLI 新增通信与发现命令：`harbor sessions ls`、`harbor sessions tail <id>`、`harbor msg send <target_session_id> "..."`、`harbor task create/update`。
@@ -115,7 +115,7 @@ Harbor Daemon（单二进制按职责拆分为 Hub 与 Node）
   - 主 Agent 可通过 `harbor spawn --role <reviewer|implementer|...> --path <dir> --task "..."` 拉起协作子会话，支持设置完成回调。
   - 前端左侧/总览呈现父子会话层级树、任务卡片与全局调度状态面板（谁在运行、谁派给谁、阻塞在何处审批）。
 - [ ] **远端常驻 `harbor-node` 管理体验深化**
-  - 支持在远端机器自动探测/一键部署同版本 `harbor-daemon --mode node` 经 SSH 隧道接入 Hub，形成完整的零安装升级路径。
+  - 在 Gate 4 已落地的 SSH 自动探测/上传引导与控制隧道基础上，补充前端引导分阶段进度展示及已有常驻节点的一键版本检查/升级体验。
 - [ ] **隔离目录小工具（Git Worktree）**
   - 新建 Session 时按需快捷 `git worktree add` 派生隔离目录供并行 Agent 使用，审阅合并后安全清理。
 

@@ -7,7 +7,7 @@ arch=${2:?arch required (x86_64 or aarch64)}
 bin_path=${3:?path to built harbor-daemon binary required}
 out=${4:?output directory required}
 
-[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
 [[ $arch =~ ^(x86_64|aarch64)$ ]]
 [[ -x "$bin_path" ]]
 
@@ -28,7 +28,7 @@ cp "$bin_path" "$root/$inner_bin"
 chmod 755 "$root/$inner_bin"
 cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$root/"
 
-tar -C "$tmp" -czf "$out/$archive_name.tar.gz" "$archive_name"
+COPYFILE_DISABLE=1 tar -C "$tmp" -czf "$out/$archive_name.tar.gz" "$archive_name"
 (
   cd "$out"
   if command -v sha256sum >/dev/null; then
