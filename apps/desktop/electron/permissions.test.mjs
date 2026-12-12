@@ -6,6 +6,8 @@ import {
   isAllowedMainWindowUrl,
   isAllowedPermissionCheck,
   isAllowedPermissionRequest,
+  isAllowedSubframeNavigation,
+  shouldOpenExternalWindow,
 } from "./permissions.mjs";
 
 const prodHtmlPath = path.resolve("/workspace/harbor/apps/web/dist/index.html");
@@ -156,6 +158,110 @@ test("denies child frames, non-main windows, untrusted URLs, and disallowed perm
         devUrl: undefined,
         prodHtmlPath,
       }),
+      false,
+    );
+  }
+});
+
+test("restricts subframe navigation to sandboxed renderers and main-frame PDF raw previews", () => {
+  const rawPdfUrl = "http://127.0.0.1:4747/api/sessions/11111111-1111-4111-8111-111111111111/fs/raw?path=doc.pdf";
+
+  assert.equal(
+    isAllowedSubframeNavigation({
+      url: "harbor-renderer://sequence/index.html",
+      isMainFrame: false,
+      initiatorUrl: prodFileUrl,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
+  assert.equal(
+    isAllowedSubframeNavigation({
+      url: "about:srcdoc",
+      isMainFrame: false,
+      initiatorUrl: prodFileUrl,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
+  assert.equal(
+    isAllowedSubframeNavigation({
+      url: rawPdfUrl,
+      isMainFrame: false,
+      initiatorUrl: prodFileUrl,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
+  assert.equal(
+    isAllowedSubframeNavigation({
+      url: "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html",
+      isMainFrame: false,
+      initiatorUrl: rawPdfUrl,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
+
+  // Untrusted subframe destinations and subframe-initiated redirects must be blocked.
+  for (const [url, initiatorUrl] of [
+    ["https://evil.example/", prodFileUrl],
+    ["file:///etc/passwd", prodFileUrl],
+    ["javascript:alert(1)", prodFileUrl],
+    ["http://127.0.0.1:4747/api/projects", prodFileUrl],
+    [rawPdfUrl, "https://evil.example/"],
+    [rawPdfUrl, rawPdfUrl],
+  ]) {
+    assert.equal(
+      isAllowedSubframeNavigation({
+        url,
+        isMainFrame: false,
+        initiatorUrl,
+        devUrl: undefined,
+        prodHtmlPath,
+      }),
+      false,
+      `expected subframe navigation to deny url=${url} initiator=${initiatorUrl}`,
+    );
+  }
+});
+
+test("gates window.open external opening by protocol, disposition, referrer, and POST body", () => {
+  assert.equal(
+    shouldOpenExternalWindow({
+      url: "https://example.com/docs",
+      disposition: "new-window",
+      referrerUrl: prodFileUrl,
+      hasPostBody: false,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldOpenExternalWindow({
+      url: "http://127.0.0.1:8080/",
+      disposition: "foreground-tab",
+      referrerUrl: "",
+      hasPostBody: false,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
+
+  for (const opts of [
+    { url: "https://example.com/", disposition: "background-tab", referrerUrl: prodFileUrl, hasPostBody: false },
+    { url: "https://example.com/", disposition: "new-window", referrerUrl: "https://evil.example/", hasPostBody: false },
+    { url: "https://example.com/", disposition: "new-window", referrerUrl: prodFileUrl, hasPostBody: true },
+    { url: "file:///etc/passwd", disposition: "new-window", referrerUrl: prodFileUrl, hasPostBody: false },
+  ]) {
+    assert.equal(
+      shouldOpenExternalWindow({ ...opts, devUrl: undefined, prodHtmlPath }),
       false,
     );
   }

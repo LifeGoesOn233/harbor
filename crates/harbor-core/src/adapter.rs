@@ -118,11 +118,20 @@ mod tests {
         assert_eq!(claude.workload, SessionWorkload::AgentCli);
         assert_eq!(claude.primary_turn_source, TurnSource::Hook);
         let settings_idx = claude.args.iter().position(|a| a == "--settings").unwrap();
-        let settings: serde_json::Value = serde_json::from_str(&claude.args[settings_idx + 1]).unwrap();
-        let stop_cmd = settings["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&claude.args[settings_idx + 1]).unwrap();
+        let stop_cmd = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
         assert!(stop_cmd.contains(r#"\"generation\":\"$HARBOR_GENERATION\""#));
         assert!(stop_cmd.contains(r#"\"state\":\"ended\""#));
-        assert!(claude.resume_args.as_ref().unwrap().ends_with(&["--resume".into()]));
+        assert!(
+            claude
+                .resume_args
+                .as_ref()
+                .unwrap()
+                .ends_with(&["--resume".into()])
+        );
 
         let agy = find_adapter("agy").unwrap();
         assert_eq!(agy.workload, SessionWorkload::AgentCli);
@@ -137,10 +146,22 @@ mod tests {
         assert_eq!(shell.workload, SessionWorkload::Shell);
         assert_eq!(shell.primary_turn_source, TurnSource::None);
 
-        assert_eq!(primary_turn_source_for_preset(Some("claude-code")), TurnSource::Hook);
-        assert_eq!(primary_turn_source_for_preset(Some("codex")), TurnSource::Osc7501);
-        assert_eq!(primary_turn_source_for_preset(Some("agy")), TurnSource::Osc7501);
-        assert_eq!(primary_turn_source_for_preset(Some("shell")), TurnSource::None);
+        assert_eq!(
+            primary_turn_source_for_preset(Some("claude-code")),
+            TurnSource::Hook
+        );
+        assert_eq!(
+            primary_turn_source_for_preset(Some("codex")),
+            TurnSource::Osc7501
+        );
+        assert_eq!(
+            primary_turn_source_for_preset(Some("agy")),
+            TurnSource::Osc7501
+        );
+        assert_eq!(
+            primary_turn_source_for_preset(Some("shell")),
+            TurnSource::None
+        );
         assert_eq!(primary_turn_source_for_preset(None), TurnSource::None);
     }
 }

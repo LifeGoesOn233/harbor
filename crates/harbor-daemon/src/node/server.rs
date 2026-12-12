@@ -25,7 +25,6 @@ use harbor_protocol::{
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::node_core::{NodeCore, NodeCoreErr};
@@ -60,12 +59,7 @@ impl NodeRuntime {
         config: NodeServerConfig,
     ) -> Self {
         let (events_tx, _) = broadcast::channel::<WsServerEvent>(1024);
-        let core = NodeCore::new(
-            data_dir,
-            daemon_url,
-            events_tx,
-            config.auth_token.clone(),
-        );
+        let core = NodeCore::new(data_dir, daemon_url, events_tx, config.auth_token.clone());
         let (shutdown_tx, _) = broadcast::channel::<()>(8);
         Self {
             core,
@@ -144,7 +138,12 @@ impl NodeRuntime {
                 }
             }
         });
-        if let Some(prev) = self.idle_monitor.lock().expect("idle monitor lock").replace(handle) {
+        if let Some(prev) = self
+            .idle_monitor
+            .lock()
+            .expect("idle monitor lock")
+            .replace(handle)
+        {
             prev.abort();
         }
     }
@@ -203,11 +202,10 @@ async fn node_auth_middleware(
 ) -> Response {
     let path = req.uri().path();
     let is_public = path == "/api/health" || path == "/node/health";
-    if !is_public
-        && let Some(expected) = state.auth_token.as_deref()
-    {
+    if !is_public && let Some(expected) = state.auth_token.as_deref() {
         let provided = extract_bearer_token(req.headers());
-        let valid = provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
+        let valid =
+            provided.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()));
         if !valid {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -274,7 +272,9 @@ pub fn build_node_router(state: NodeRuntime) -> Router {
             protected_state,
             node_auth_middleware,
         ))
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn(
+            crate::transport::origin::enforce_node_origin_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -769,7 +769,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
-        assert!(tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .is_ok()
+        );
     }
 
     #[cfg(unix)]
@@ -821,6 +825,10 @@ mod tests {
 
         rt.core.kill_session(&summary.id).unwrap();
         // Once live PTY reaches 0 and no Hub WS is connected, shutdown fires promptly.
-        assert!(tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .is_ok()
+        );
     }
 }

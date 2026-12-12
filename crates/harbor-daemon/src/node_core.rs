@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use axum::http::StatusCode;
 use axum::Json;
+use axum::http::StatusCode;
 use harbor_core::discovery::discover_project_repos;
 use harbor_core::fs::{LocalWorkspaceFs, save_pasted_image};
 use harbor_core::git::{
@@ -29,11 +29,7 @@ use crate::turn::TurnTransition;
 
 pub type NodeCoreErr = (StatusCode, Json<ApiError>);
 
-pub fn node_core_err(
-    status: StatusCode,
-    code: &str,
-    message: impl Into<String>,
-) -> NodeCoreErr {
+pub fn node_core_err(status: StatusCode, code: &str, message: impl Into<String>) -> NodeCoreErr {
     (
         status,
         Json(ApiError {
@@ -94,12 +90,21 @@ impl NodeCore {
 
     pub fn discover(&self, raw_root: &str) -> Result<NodeDiscoverResponse, NodeCoreErr> {
         let root = self.resolve_root_dir(raw_root)?;
-        let repos = discover_project_repos(&root)
-            .map_err(|e| node_core_err(StatusCode::INTERNAL_SERVER_ERROR, "discover_error", e.to_string()))?;
+        let repos = discover_project_repos(&root).map_err(|e| {
+            node_core_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "discover_error",
+                e.to_string(),
+            )
+        })?;
         Ok(NodeDiscoverResponse { repos })
     }
 
-    pub async fn fs_list(&self, raw_root: &str, rel_path: &str) -> Result<FsListResponse, NodeCoreErr> {
+    pub async fn fs_list(
+        &self,
+        raw_root: &str,
+        rel_path: &str,
+    ) -> Result<FsListResponse, NodeCoreErr> {
         let root = self.resolve_root_dir(raw_root)?;
         LocalWorkspaceFs::new(root)
             .list_dir(rel_path)
@@ -107,7 +112,11 @@ impl NodeCore {
             .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "fs_error", e.to_string()))
     }
 
-    pub async fn fs_read(&self, raw_root: &str, rel_path: &str) -> Result<FsReadResponse, NodeCoreErr> {
+    pub async fn fs_read(
+        &self,
+        raw_root: &str,
+        rel_path: &str,
+    ) -> Result<FsReadResponse, NodeCoreErr> {
         let root = self.resolve_root_dir(raw_root)?;
         LocalWorkspaceFs::new(root)
             .read_file(rel_path)
@@ -162,11 +171,7 @@ impl NodeCore {
         let path = save_pasted_image(session_id, content_type, body)
             .await
             .map_err(|e| {
-                node_core_err(
-                    StatusCode::BAD_REQUEST,
-                    "paste_image_error",
-                    e.to_string(),
-                )
+                node_core_err(StatusCode::BAD_REQUEST, "paste_image_error", e.to_string())
             })?;
         Ok(FsPasteImageResponse { path })
     }
@@ -182,7 +187,13 @@ impl NodeCore {
             .map_err(|e| node_core_err(StatusCode::BAD_REQUEST, "git_error", e.to_string()))?;
         let repos = collect_project_git_status(&root, &discovered)
             .await
-            .map_err(|e| node_core_err(StatusCode::INTERNAL_SERVER_ERROR, "git_error", e.to_string()))?;
+            .map_err(|e| {
+                node_core_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "git_error",
+                    e.to_string(),
+                )
+            })?;
         Ok(ProjectGitStatusResponse {
             project_id: project_id.to_owned(),
             session_id,
@@ -384,7 +395,11 @@ impl NodeCore {
         strip_ansi: bool,
     ) -> Result<SessionTailResponse, NodeCoreErr> {
         let uuid = Uuid::parse_str(id).map_err(|_| {
-            node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID")
+            node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_id",
+                "Invalid session UUID",
+            )
         })?;
         self.pty
             .read_scrollback_tail(uuid, max_bytes, strip_ansi)
@@ -436,7 +451,13 @@ impl NodeCore {
             .as_deref()
             .map(|s| Uuid::parse_str(s.trim()))
             .transpose()
-            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+            .map_err(|_| {
+                node_core_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_id",
+                    "Invalid session UUID",
+                )
+            })?;
 
         let root = expand_home_path(&req.root_path);
         let repos = if root.is_dir() {
@@ -480,8 +501,13 @@ impl NodeCore {
     }
 
     pub fn kill_session(&self, id: &str) -> Result<SessionSummary, NodeCoreErr> {
-        let uuid = Uuid::parse_str(id)
-            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+        let uuid = Uuid::parse_str(id).map_err(|_| {
+            node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_id",
+                "Invalid session UUID",
+            )
+        })?;
         match self.pty.kill_session(uuid) {
             Ok(Some(summary)) => Ok(summary),
             Ok(None) => Err(node_core_err(
@@ -497,9 +523,18 @@ impl NodeCore {
         }
     }
 
-    pub async fn paste_session(&self, id: &str, req: &PasteSessionRequest) -> Result<(), NodeCoreErr> {
-        let uuid = Uuid::parse_str(id)
-            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    pub async fn paste_session(
+        &self,
+        id: &str,
+        req: &PasteSessionRequest,
+    ) -> Result<(), NodeCoreErr> {
+        let uuid = Uuid::parse_str(id).map_err(|_| {
+            node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_id",
+                "Invalid session UUID",
+            )
+        })?;
         self.pty
             .bracketed_paste(uuid, &req.text, req.submit)
             .await
@@ -528,8 +563,13 @@ impl NodeCore {
                 "Hook generation is required",
             ));
         }
-        let uuid = Uuid::parse_str(req.session_id.trim())
-            .map_err(|_| node_core_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+        let uuid = Uuid::parse_str(req.session_id.trim()).map_err(|_| {
+            node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_id",
+                "Invalid session UUID",
+            )
+        })?;
         self.pty
             .apply_hook_state(uuid, req)
             .map_err(|msg| node_core_err(StatusCode::NOT_FOUND, "not_found", msg))

@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use cap_primitives::ambient_authority;
 use cap_primitives::fs::{
     DirOptions, FollowSymlinks, OpenOptions, create_dir, open as cap_open, open_ambient_dir,
-    open_dir, read_base_dir, remove_dir_all, remove_file, stat as cap_stat,
+    open_dir_nofollow, read_base_dir, remove_dir_all, remove_file, stat as cap_stat,
 };
 
 use crate::{CoreError, CoreResult};
@@ -58,16 +58,57 @@ pub fn resolve_safe_subpath(root: &Path, rel_path: &str) -> CoreResult<(String, 
     Ok((rel_str, target))
 }
 
-fn ensure_non_git_rel(clean_rel: &str, raw_input: &str) -> CoreResult<()> {
-    if clean_rel.is_empty()
-        || clean_rel == ".git"
-        || clean_rel.starts_with(".git/")
-        || clean_rel.contains("/.git/")
-        || clean_rel.ends_with("/.git")
-    {
-        return Err(CoreError::PathEscape(raw_input.to_string()));
+fn ensure_non_git_path(rel_path: &Path, raw_input: &str) -> CoreResult<()> {
+    for comp in rel_path.components() {
+        if let Component::Normal(part) = comp
+            && part.to_string_lossy().eq_ignore_ascii_case(".git")
+        {
+            return Err(CoreError::PathEscape(raw_input.to_string()));
+        }
     }
     Ok(())
+}
+
+fn verify_canonical_non_git(root: &Path, target: &Path, raw_input: &str) -> CoreResult<PathBuf> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let resolved = ensure_within_root(root, target)?;
+    let rel_after_canon = resolved
+        .strip_prefix(&canon_root)
+        .map_err(|_| CoreError::PathEscape(raw_input.to_string()))?;
+    ensure_non_git_path(rel_after_canon, raw_input)?;
+    Ok(rel_after_canon.to_path_buf())
+}
+
+fn open_dir_chain_nofollow(
+    root_dir: &std::fs::File,
+    rel_dir: &Path,
+    create_missing: bool,
+    raw_input: &str,
+) -> CoreResult<std::fs::File> {
+    let mut cur = root_dir.try_clone()?;
+    for comp in rel_dir.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if part.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err(CoreError::PathEscape(raw_input.to_string()));
+                }
+                let next = match open_dir_nofollow(&cur, Path::new(part)) {
+                    Ok(dir) => dir,
+                    Err(e) if create_missing && e.kind() == std::io::ErrorKind::NotFound => {
+                        create_dir(&cur, Path::new(part), &DirOptions::new())?;
+                        open_dir_nofollow(&cur, Path::new(part))?
+                    }
+                    Err(e) => return Err(CoreError::Io(e)),
+                };
+                cur = next;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::PathEscape(raw_input.to_string()));
+            }
+        }
+    }
+    Ok(cur)
 }
 
 /// Verifies `target` stays contained inside `root` after resolving symlinks (including rejecting
@@ -111,19 +152,28 @@ pub fn ensure_within_root(root: &Path, target: &Path) -> CoreResult<PathBuf> {
     Ok(resolved)
 }
 
-/// Opens an existing regular file strictly beneath `root` via directory capability handle
-/// (blocking symlinks that escape `root` as well as directories, FIFOs, and device nodes).
+/// Opens an existing regular file strictly beneath `root` via canonicalized directory handles
+/// (blocking symlinks that escape `root`, `.git` symlink traversal, directories, FIFOs, and device nodes).
 pub fn open_safe_file(root: &Path, rel_path: &str) -> CoreResult<(std::fs::File, u64, String)> {
-    let (clean_rel, _) = resolve_safe_subpath(root, rel_path)?;
+    let (clean_rel, target) = resolve_safe_subpath(root, rel_path)?;
     if clean_rel.is_empty() {
         return Err(CoreError::InvalidPath("'' is not a regular file".into()));
     }
-    let dir = open_ambient_dir(root, ambient_authority())?;
+    ensure_non_git_path(Path::new(&clean_rel), rel_path)?;
+    let resolved_rel = verify_canonical_non_git(root, &target, rel_path)?;
+    let Some(file_name) = resolved_rel.file_name() else {
+        return Err(CoreError::InvalidPath("'' is not a regular file".into()));
+    };
+    let parent_rel = resolved_rel.parent().unwrap_or_else(|| Path::new(""));
+
+    let root_dir = open_ambient_dir(root, ambient_authority())?;
+    let parent_dir = open_dir_chain_nofollow(&root_dir, parent_rel, false, rel_path)?;
     let mut options = OpenOptions::new();
     options.read(true);
+    options._cap_fs_ext_follow(FollowSymlinks::No);
     #[cfg(unix)]
     options._cap_fs_ext_nonblock(true);
-    let file = cap_open(&dir, Path::new(&clean_rel), &options)?;
+    let file = cap_open(&parent_dir, Path::new(file_name), &options)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(CoreError::InvalidPath(format!(
@@ -133,23 +183,25 @@ pub fn open_safe_file(root: &Path, rel_path: &str) -> CoreResult<(std::fs::File,
     Ok((file, meta.len(), clean_rel))
 }
 
-/// Lists immediate directory entries strictly beneath `root` using a `cap_primitives` directory handle.
-pub fn list_safe_dir(root: &Path, rel_path: &str) -> CoreResult<(String, String, Vec<SafeDirEntry>)> {
-    let (clean_rel, _) = resolve_safe_subpath(root, rel_path)?;
+/// Lists immediate directory entries strictly beneath `root` using canonicalized no-follow handles.
+pub fn list_safe_dir(
+    root: &Path,
+    rel_path: &str,
+) -> CoreResult<(String, String, Vec<SafeDirEntry>)> {
+    let (clean_rel, target) = resolve_safe_subpath(root, rel_path)?;
+    if !clean_rel.is_empty() {
+        ensure_non_git_path(Path::new(&clean_rel), rel_path)?;
+    }
+    let resolved_rel = verify_canonical_non_git(root, &target, rel_path)?;
     let canonical_root = std::fs::canonicalize(root)?.to_string_lossy().into_owned();
     let root_dir = open_ambient_dir(root, ambient_authority())?;
-
-    let target_dir = if clean_rel.is_empty() {
-        root_dir
-    } else {
-        open_dir(&root_dir, Path::new(&clean_rel))?
-    };
+    let target_dir = open_dir_chain_nofollow(&root_dir, &resolved_rel, false, rel_path)?;
 
     let mut entries = Vec::new();
     for item in read_base_dir(&target_dir)? {
         let entry = item?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
+        if name.eq_ignore_ascii_case(".git") {
             continue;
         }
         let name_path = Path::new(&name);
@@ -171,71 +223,66 @@ pub fn list_safe_dir(root: &Path, rel_path: &str) -> CoreResult<(String, String,
     Ok((canonical_root, clean_rel, entries))
 }
 
-/// Writes `bytes` to `rel_path` strictly inside `root` via capability handles (never via check-then-use raw paths).
+/// Writes `bytes` to `rel_path` strictly inside `root` via canonicalized no-follow handles,
+/// rejecting symlink escapes and any in-workspace symlink targeting `.git`.
 pub fn write_safe_file(root: &Path, rel_path: &str, bytes: &[u8]) -> CoreResult<String> {
     let (clean_rel, target) = resolve_safe_subpath(root, rel_path)?;
-    ensure_non_git_rel(&clean_rel, rel_path)?;
-    // Pre-check rejects dangling or out-of-root symlinks before touching parent directories.
-    let _ = ensure_within_root(root, &target)?;
+    if clean_rel.is_empty() {
+        return Err(CoreError::PathEscape(rel_path.to_string()));
+    }
+    ensure_non_git_path(Path::new(&clean_rel), rel_path)?;
+    let resolved_rel = verify_canonical_non_git(root, &target, rel_path)?;
+    let Some(file_name) = resolved_rel.file_name() else {
+        return Err(CoreError::PathEscape(rel_path.to_string()));
+    };
+    let parent_rel = resolved_rel.parent().unwrap_or_else(|| Path::new(""));
 
     let root_dir = open_ambient_dir(root, ambient_authority())?;
-    let rel_p = Path::new(&clean_rel);
+    let parent_dir = open_dir_chain_nofollow(&root_dir, parent_rel, true, rel_path)?;
+    let entry_path = Path::new(file_name);
 
-    if let Some(parent) = rel_p.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let mut prefix = PathBuf::new();
-        for comp in parent.components() {
-            prefix.push(comp.as_os_str());
-            match open_dir(&root_dir, &prefix) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    create_dir(&root_dir, &prefix, &DirOptions::new())?;
-                }
-                Err(e) => return Err(CoreError::Io(e)),
-            }
+    if let Ok(meta) = cap_stat(&parent_dir, entry_path, FollowSymlinks::No) {
+        if meta.is_dir() {
+            return Err(CoreError::InvalidPath(format!(
+                "'{clean_rel}' is a directory"
+            )));
         }
-    }
-
-    if let Ok(meta) = cap_stat(&root_dir, rel_p, FollowSymlinks::Yes)
-        && meta.is_dir()
-    {
-        return Err(CoreError::InvalidPath(format!(
-            "'{clean_rel}' is a directory"
-        )));
-    }
-    // Re-check final target metadata without following symlinks to refuse dangling symlinks cleanly.
-    if let Ok(sym_meta) = cap_stat(&root_dir, rel_p, FollowSymlinks::No)
-        && sym_meta.file_type().is_symlink()
-        && cap_stat(&root_dir, rel_p, FollowSymlinks::Yes).is_err()
-    {
-        return Err(CoreError::PathEscape(rel_path.to_string()));
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::PathEscape(rel_path.to_string()));
+        }
     }
 
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
-    let mut file = cap_open(&root_dir, rel_p, &opts)?;
+    opts._cap_fs_ext_follow(FollowSymlinks::No);
+    let mut file = cap_open(&parent_dir, entry_path, &opts)?;
     file.write_all(bytes)?;
     file.flush()?;
     Ok(clean_rel)
 }
 
 /// Removes a verified untracked file, symlink, or real directory strictly within `root` without
-/// ever following symlinks on the final entry (prevents deleting symlink targets).
+/// ever following symlinks on the final entry or traversing into `.git`.
 pub fn remove_safe_untracked_entry(root: &Path, rel_path: &str) -> CoreResult<()> {
     let (clean_rel, _) = resolve_safe_subpath(root, rel_path)?;
-    ensure_non_git_rel(&clean_rel, rel_path)?;
-
-    let root_dir = open_ambient_dir(root, ambient_authority())?;
+    if clean_rel.is_empty() {
+        return Err(CoreError::PathEscape(rel_path.to_string()));
+    }
     let rel_p = Path::new(&clean_rel);
+    ensure_non_git_path(rel_p, rel_path)?;
     let Some(file_name) = rel_p.file_name() else {
         return Err(CoreError::PathEscape(rel_path.to_string()));
     };
-
-    let parent_dir = match rel_p.parent() {
-        Some(p) if !p.as_os_str().is_empty() => open_dir(&root_dir, p)?,
-        _ => root_dir,
+    let raw_parent = rel_p.parent().unwrap_or_else(|| Path::new(""));
+    let parent_target = if raw_parent.as_os_str().is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(raw_parent)
     };
+    let resolved_parent = verify_canonical_non_git(root, &parent_target, rel_path)?;
+
+    let root_dir = open_ambient_dir(root, ambient_authority())?;
+    let parent_dir = open_dir_chain_nofollow(&root_dir, &resolved_parent, false, rel_path)?;
 
     let entry_path = Path::new(file_name);
     match cap_stat(&parent_dir, entry_path, FollowSymlinks::No) {
@@ -254,7 +301,11 @@ pub fn remove_safe_untracked_entry(root: &Path, rel_path: &str) -> CoreResult<()
 
 /// Reads an entire bounded file cleanly through `open_safe_file` (up to `max_bytes`).
 #[allow(dead_code)]
-pub fn read_safe_prefix(root: &Path, rel_path: &str, max_bytes: usize) -> CoreResult<(Vec<u8>, u64)> {
+pub fn read_safe_prefix(
+    root: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> CoreResult<(Vec<u8>, u64)> {
     let (file, total_len, _) = open_safe_file(root, rel_path)?;
     let mut buf = Vec::new();
     file.take(max_bytes as u64).read_to_end(&mut buf)?;
@@ -291,6 +342,61 @@ mod tests {
             assert!(ensure_within_root(&root, &root.join("dangling.txt")).is_err());
             assert!(write_safe_file(&root, "linkdir/sub.txt", b"x").is_err());
             assert!(list_safe_dir(&root, "linkdir").is_err());
+
+            // In-workspace `.git` and symlinks pointing into `.git` must be blocked for both read and write.
+            std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+            std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+            std::fs::write(root.join(".git/hooks/post-checkout"), "safe-hook").unwrap();
+            std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+            std::fs::write(root.join("nested/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+            for direct_git in [".git/config", ".GIT/config", "nested/.git/HEAD"] {
+                assert!(open_safe_file(&root, direct_git).is_err());
+                assert!(write_safe_file(&root, direct_git, b"evil").is_err());
+                assert!(remove_safe_untracked_entry(&root, direct_git).is_err());
+            }
+            assert!(list_safe_dir(&root, ".git").is_err());
+
+            std::os::unix::fs::symlink(
+                root.join(".git/hooks/post-checkout"),
+                root.join("hook_link"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(root.join(".git"), root.join("git_dir_link")).unwrap();
+
+            assert!(open_safe_file(&root, "hook_link").is_err());
+            assert!(write_safe_file(&root, "hook_link", b"pwned").is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.join(".git/hooks/post-checkout")).unwrap(),
+                "safe-hook"
+            );
+
+            assert!(open_safe_file(&root, "git_dir_link/config").is_err());
+            assert!(list_safe_dir(&root, "git_dir_link").is_err());
+            assert!(write_safe_file(&root, "git_dir_link/hooks/new", b"bad").is_err());
+            assert!(
+                remove_safe_untracked_entry(&root, "git_dir_link/hooks/post-checkout").is_err()
+            );
+
+            // Legitimate in-root symlinks remain readable/writable and untracked symlinks can be removed safely.
+            std::os::unix::fs::symlink(root.join("ok.txt"), root.join("alias.txt")).unwrap();
+            let (mut f, _, _) = open_safe_file(&root, "alias.txt").unwrap();
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            assert_eq!(s, "hello");
+            write_safe_file(&root, "alias.txt", b"updated").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join("ok.txt")).unwrap(),
+                "updated"
+            );
+
+            std::os::unix::fs::symlink(root.join("ok.txt"), root.join("untracked_link")).unwrap();
+            remove_safe_untracked_entry(&root, "untracked_link").unwrap();
+            assert!(std::fs::symlink_metadata(root.join("untracked_link")).is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.join("ok.txt")).unwrap(),
+                "updated"
+            );
         }
     }
 }

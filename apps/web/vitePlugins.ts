@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -22,21 +23,35 @@ export const PRODUCTION_CSP = [
   "form-action 'self'",
 ].join("; ");
 
-const SEQUENCE_RENDERER_HTML = `<!doctype html>
+function sha256Base64(content: string): string {
+  return crypto.createHash("sha256").update(content, "utf8").digest("base64");
+}
+
+export function buildSequenceRendererHtml(mermaidJs: string, bootstrapJs: string): string {
+  // Normalize CRLF/CR to LF so HTML parser text matches the computed SHA-256 across OSes.
+  const normMermaid = mermaidJs.replace(/\r\n?/g, "\n");
+  const normBootstrap = bootstrapJs.replace(/\r\n?/g, "\n");
+  if (/<\/script/i.test(normMermaid) || /<\/script/i.test(normBootstrap)) {
+    throw new Error("sequence-renderer script contains forbidden </script sequence");
+  }
+  const mermaidHash = sha256Base64(normMermaid);
+  const bootstrapHash = sha256Base64(normBootstrap);
+  return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self' http: https: harbor-renderer:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'sha256-${mermaidHash}' 'sha256-${bootstrapHash}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
     />
   </head>
   <body>
-    <script src="./mermaid.tiny.js"></script>
-    <script src="./bootstrap.js"></script>
+    <script>${normMermaid}</script>
+    <script>${normBootstrap}</script>
   </body>
 </html>
 `;
+}
 
 const XTERM_MODULE_SUBSTR = "@xterm/xterm/lib/xterm.mjs";
 const XTERM_REQUEST_MODE_RE =
@@ -108,22 +123,20 @@ export function productionCspPlugin(): Plugin {
 
 /**
  * Serves & bundles the standalone sandboxed Mermaid sequence diagram renderer so it works
- * cleanly under strict `script-src 'self'` main-window CSP without inline srcdoc scripts.
+ * cleanly under strict `script-src 'self'` main-window CSP with offline hash-pinned scripts.
  */
 export function sequenceRendererAssetsPlugin(): Plugin {
-  let mermaidJs: string | null = null;
-  let bootstrapJs: string | null = null;
+  let renderedHtml: string | null = null;
 
-  function loadAssets() {
-    if (mermaidJs === null) {
+  function loadHtml() {
+    if (renderedHtml === null) {
       const mermaidPath = require.resolve("@mermaid-js/tiny/dist/mermaid.tiny.js");
-      mermaidJs = fs.readFileSync(mermaidPath, "utf8");
-    }
-    if (bootstrapJs === null) {
       const bootstrapPath = path.join(__dirname, "src/utils/sequenceRendererBootstrap.js");
-      bootstrapJs = fs.readFileSync(bootstrapPath, "utf8");
+      const mermaidJs = fs.readFileSync(mermaidPath, "utf8");
+      const bootstrapJs = fs.readFileSync(bootstrapPath, "utf8");
+      renderedHtml = buildSequenceRendererHtml(mermaidJs, bootstrapJs);
     }
-    return { mermaidJs, bootstrapJs };
+    return renderedHtml;
   }
 
   return {
@@ -133,40 +146,17 @@ export function sequenceRendererAssetsPlugin(): Plugin {
         const reqPath = (req.url ?? "").split("?", 1)[0];
         if (reqPath === "/sequence-renderer/index.html") {
           res.setHeader("Content-Type", "text/html; charset=utf-8");
-          res.end(SEQUENCE_RENDERER_HTML);
-          return;
-        }
-        if (reqPath === "/sequence-renderer/mermaid.tiny.js") {
-          const { mermaidJs: bundle } = loadAssets();
-          res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-          res.end(bundle);
-          return;
-        }
-        if (reqPath === "/sequence-renderer/bootstrap.js") {
-          const { bootstrapJs: boot } = loadAssets();
-          res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-          res.end(boot);
+          res.end(loadHtml());
           return;
         }
         next();
       });
     },
     generateBundle() {
-      const { mermaidJs: bundle, bootstrapJs: boot } = loadAssets();
       this.emitFile({
         type: "asset",
         fileName: "sequence-renderer/index.html",
-        source: SEQUENCE_RENDERER_HTML,
-      });
-      this.emitFile({
-        type: "asset",
-        fileName: "sequence-renderer/mermaid.tiny.js",
-        source: bundle,
-      });
-      this.emitFile({
-        type: "asset",
-        fileName: "sequence-renderer/bootstrap.js",
-        source: boot,
+        source: loadHtml(),
       });
     },
   };

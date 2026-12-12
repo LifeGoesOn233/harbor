@@ -81,7 +81,9 @@ mod tests {
         std::fs::write(dir.path().join("fresh.txt"), "brand new\n").unwrap();
 
         let repos = crate::discovery::discover_project_repos(dir.path()).unwrap();
-        let statuses = collect_project_git_status(dir.path(), &repos).await.unwrap();
+        let statuses = collect_project_git_status(dir.path(), &repos)
+            .await
+            .unwrap();
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].branch.as_deref(), Some("main"));
         assert_eq!(statuses[0].changes.len(), 2);
@@ -96,6 +98,21 @@ mod tests {
             .await
             .unwrap();
         assert!(untracked_diff.diff.contains("+brand new"));
+
+        // Clean tracked file and `.git/config` must return empty diff rather than fabricated new-file diff.
+        StdCommand::new("git")
+            .args(["checkout", "--", "hello.txt"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let clean_diff = get_repo_diff(dir.path(), ".", Some("hello.txt"), false)
+            .await
+            .unwrap();
+        assert_eq!(clean_diff.diff, "");
+        let git_cfg_diff = get_repo_diff(dir.path(), ".", Some(".git/config"), false)
+            .await
+            .unwrap();
+        assert_eq!(git_cfg_diff.diff, "");
     }
 
     #[test]
@@ -123,13 +140,15 @@ mod tests {
     #[tokio::test]
     async fn performs_stage_unstage_commit_log_branches_and_discard() {
         let dir = tempdir().unwrap();
-        assert!(StdCommand::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(dir.path())
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         StdCommand::new("git")
             .args(["config", "user.email", "test@harbor.dev"])
             .current_dir(dir.path())
@@ -147,14 +166,28 @@ mod tests {
             .await
             .unwrap();
         let repos = crate::discovery::discover_project_repos(dir.path()).unwrap();
-        let st = collect_project_git_status(dir.path(), &repos).await.unwrap();
-        assert!(st[0].changes.iter().any(|c| c.path == "测试.txt" && c.staged));
+        let st = collect_project_git_status(dir.path(), &repos)
+            .await
+            .unwrap();
+        assert!(
+            st[0]
+                .changes
+                .iter()
+                .any(|c| c.path == "测试.txt" && c.staged)
+        );
 
         unstage_repo_paths(dir.path(), ".", &["测试.txt".into()])
             .await
             .unwrap();
-        let st2 = collect_project_git_status(dir.path(), &repos).await.unwrap();
-        assert!(st2[0].changes.iter().any(|c| c.path == "测试.txt" && !c.staged));
+        let st2 = collect_project_git_status(dir.path(), &repos)
+            .await
+            .unwrap();
+        assert!(
+            st2[0]
+                .changes
+                .iter()
+                .any(|c| c.path == "测试.txt" && !c.staged)
+        );
 
         let committed = commit_repo(dir.path(), ".", "feat: initial commit", true)
             .await
@@ -222,13 +255,15 @@ mod tests {
         let sub_repo = dir.path().join("pkg-a");
         std::fs::create_dir_all(&sub_repo).unwrap();
 
-        assert!(StdCommand::new("git")
-            .args(["init", "-b", "main"])
-            .current_dir(&sub_repo)
-            .output()
-            .unwrap()
-            .status
-            .success());
+        assert!(
+            StdCommand::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&sub_repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
         StdCommand::new("git")
             .args(["config", "user.email", "test@harbor.dev"])
             .current_dir(&sub_repo)
@@ -259,7 +294,10 @@ mod tests {
             get_structured_diff(dir.path(), "pkg-a", None, false, Some(&log.commits[0].hash))
                 .await
                 .unwrap();
-        assert_eq!(root_commit_diff.commit_subject.as_deref(), Some("init pkg-a"));
+        assert_eq!(
+            root_commit_diff.commit_subject.as_deref(),
+            Some("init pkg-a")
+        );
         assert_eq!(root_commit_diff.files.len(), 2);
         assert_eq!(root_commit_diff.files[0].old_content, "");
 
@@ -284,12 +322,16 @@ mod tests {
         assert_eq!(del_entry.old_content, "old\n");
         assert_eq!(del_entry.new_content, "");
 
-        let line_changes = get_file_line_changes(dir.path(), "pkg-a/lib.rs").await.unwrap();
+        let line_changes = get_file_line_changes(dir.path(), "pkg-a/lib.rs")
+            .await
+            .unwrap();
         assert_eq!(line_changes.repo_rel_path.as_deref(), Some("pkg-a"));
         assert!(line_changes.modified.contains(&2));
         assert!(line_changes.added.contains(&4));
 
-        let untracked_changes = get_file_line_changes(dir.path(), "pkg-a/new.rs").await.unwrap();
+        let untracked_changes = get_file_line_changes(dir.path(), "pkg-a/new.rs")
+            .await
+            .unwrap();
         assert_eq!(untracked_changes.added, vec![1, 2]);
     }
 
@@ -333,7 +375,8 @@ mod tests {
             .output()
             .unwrap();
 
-        std::os::unix::fs::symlink(repo.join("tracked.txt"), repo.join("sym_tracked_file")).unwrap();
+        std::os::unix::fs::symlink(repo.join("tracked.txt"), repo.join("sym_tracked_file"))
+            .unwrap();
         std::os::unix::fs::symlink(repo.join("tracked_dir"), repo.join("sym_tracked_dir")).unwrap();
         std::os::unix::fs::symlink(outside.join("secret.txt"), repo.join("sym_outside")).unwrap();
         std::fs::create_dir_all(repo.join("real_untracked_dir")).unwrap();
@@ -343,7 +386,10 @@ mod tests {
             .await
             .unwrap();
         assert!(std::fs::symlink_metadata(repo.join("sym_tracked_file")).is_err());
-        assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).unwrap(), "keep-me\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+            "keep-me\n"
+        );
 
         discard_repo_file(&repo, ".", "sym_tracked_dir", true)
             .await
@@ -390,7 +436,8 @@ mod tests {
             .unwrap();
 
         // > 2 MiB plain text commit to ensure pipe filling + kill + truncation works promptly.
-        let huge = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n".repeat(40_000);
+        let huge =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n".repeat(40_000);
         std::fs::write(dir.path().join("big.txt"), &huge).unwrap();
         StdCommand::new("git")
             .args(["add", "big.txt"])

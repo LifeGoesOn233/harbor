@@ -5,7 +5,14 @@ use tokio::process::Command;
 
 use crate::CoreResult;
 
-const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", ".venv", "__pycache__"];
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    ".venv",
+    "__pycache__",
+];
 const MAX_ENUMERATED_FILES: usize = 8000;
 const MAX_FALLBACK_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -132,7 +139,14 @@ async fn collect_workspace_files(root: &Path) -> CoreResult<Vec<String>> {
     let mut cmd = Command::new("rg");
     cmd.arg("--files")
         .arg("--hidden")
-        .args(["--glob", "!.git", "--glob", "!node_modules", "--glob", "!target"])
+        .args([
+            "--glob",
+            "!.git",
+            "--glob",
+            "!node_modules",
+            "--glob",
+            "!target",
+        ])
         .current_dir(root)
         .kill_on_drop(true);
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await;
@@ -365,10 +379,21 @@ mod tests {
         std::fs::create_dir_all(&repo_b).unwrap();
         std::fs::create_dir_all(&git_internal).unwrap();
 
-        std::fs::write(repo_a.join("controller.rs"), "pub fn compute_torque() -> f64 {\n    42.0\n}\n")
-            .unwrap();
-        std::fs::write(repo_b.join("notes.md"), "Compare compute_torque telemetry\n").unwrap();
-        std::fs::write(git_internal.join("HEAD"), "compute_torque secret internal\n").unwrap();
+        std::fs::write(
+            repo_a.join("controller.rs"),
+            "pub fn compute_torque() -> f64 {\n    42.0\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join("notes.md"),
+            "Compare compute_torque telemetry\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_internal.join("HEAD"),
+            "compute_torque secret internal\n",
+        )
+        .unwrap();
 
         let qo = quick_open_files(dir.path(), "ctrl", 20).await.unwrap();
         assert_eq!(qo.files, vec!["repo-a/src/controller.rs"]);
@@ -377,8 +402,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(search.matches.len(), 2);
-        assert!(search.matches.iter().any(|m| m.rel_path == "repo-a/src/controller.rs" && m.line_number == 1));
-        assert!(search.matches.iter().any(|m| m.rel_path == "repo-b/notes.md" && m.line_number == 1));
+        assert!(
+            search
+                .matches
+                .iter()
+                .any(|m| m.rel_path == "repo-a/src/controller.rs" && m.line_number == 1)
+        );
+        assert!(
+            search
+                .matches
+                .iter()
+                .any(|m| m.rel_path == "repo-b/notes.md" && m.line_number == 1)
+        );
         // .git must never leak into results
         assert!(!search.matches.iter().any(|m| m.rel_path.contains(".git")));
     }

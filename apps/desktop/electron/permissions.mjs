@@ -9,6 +9,70 @@ export const ALLOWED_MAIN_FRAME_PERMISSIONS = new Set([
   "clipboard-write",
 ]);
 
+const ALLOWED_WINDOW_OPEN_DISPOSITIONS = new Set(["foreground-tab", "new-window", "default"]);
+const PDF_VIEWER_EXTENSION_ID = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
+const SESSION_RAW_FILE_PATH_RE = /^\/api\/sessions\/[0-9a-f-]{36}\/fs\/raw$/i;
+
+export function isAllowedSubframeNavigation({
+  url,
+  isMainFrame,
+  initiatorUrl,
+  devUrl,
+  prodHtmlPath,
+}) {
+  if (isMainFrame) {
+    return isAllowedMainWindowUrl(url, { devUrl, prodHtmlPath });
+  }
+  if (!url || typeof url !== "string") return false;
+  if (url === "about:blank" || url === "about:srcdoc") return true;
+  try {
+    const target = new URL(url);
+    if (target.protocol === "harbor-renderer:") {
+      return target.hostname === "sequence" && target.pathname === "/index.html";
+    }
+    if (devUrl && target.origin === new URL(devUrl).origin) {
+      return target.pathname === "/sequence-renderer/index.html";
+    }
+    if (target.protocol === "chrome-extension:" && target.hostname === PDF_VIEWER_EXTENSION_ID) {
+      return true;
+    }
+    if (
+      (target.protocol === "http:" || target.protocol === "https:") &&
+      SESSION_RAW_FILE_PATH_RE.test(target.pathname)
+    ) {
+      return !initiatorUrl || isAllowedMainWindowUrl(initiatorUrl, { devUrl, prodHtmlPath });
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function shouldOpenExternalWindow({
+  url,
+  disposition,
+  referrerUrl,
+  hasPostBody,
+  devUrl,
+  prodHtmlPath,
+}) {
+  if (hasPostBody) return false;
+  if (!ALLOWED_WINDOW_OPEN_DISPOSITIONS.has(disposition)) return false;
+  if (!url || typeof url !== "string") return false;
+  try {
+    const target = new URL(url);
+    if (target.protocol !== "http:" && target.protocol !== "https:") {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  if (typeof referrerUrl === "string" && referrerUrl.length > 0) {
+    return isAllowedMainWindowUrl(referrerUrl, { devUrl, prodHtmlPath });
+  }
+  return true;
+}
+
 export function isAllowedMainWindowUrl(rawUrl, { devUrl, prodHtmlPath }) {
   if (!rawUrl || typeof rawUrl !== "string") return false;
   try {

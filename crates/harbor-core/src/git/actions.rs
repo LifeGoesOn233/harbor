@@ -134,7 +134,14 @@ pub async fn discard_repo_file(
     if untracked {
         // Verify via git ls-files that `trimmed` is actually an untracked non-ignored path.
         let mut check_cmd = git_cmd(&repo_dir);
-        check_cmd.args(["ls-files", "--others", "--exclude-standard", "-z", "--", trimmed]);
+        check_cmd.args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            trimmed,
+        ]);
         let check_out = run_git_output(check_cmd, DEFAULT_GIT_TIMEOUT).await?;
         if !check_out.status.success() {
             return Err(CoreError::Git(format_git_stderr(

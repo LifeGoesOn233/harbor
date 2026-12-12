@@ -144,13 +144,21 @@ pub struct ParsedSshTarget {
     pub suggested_alias: String,
 }
 
+fn host_part_is_ipv6(host: &str) -> bool {
+    let addr_part = host.split_once('%').map_or(host, |(addr, _)| addr);
+    addr_part.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 fn validate_safe_ssh_token(val: &str, label: &str) -> Result<(), String> {
     if val.is_empty()
         || val.starts_with('-')
         || val.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
-                || matches!(c, ';' | '&' | '|' | '$' | '`' | '>' | '<' | '\\')
+                || matches!(
+                    c,
+                    ';' | '&' | '|' | '$' | '`' | '>' | '<' | '\\' | '\'' | '"'
+                )
         })
     {
         return Err(format!("Invalid {label}: '{val}'"));
@@ -221,6 +229,9 @@ pub fn parse_ssh_target(raw: &str) -> Result<ParsedSshTarget, String> {
                 let parsed = val
                     .parse::<u16>()
                     .map_err(|_| format!("Invalid SSH port '{val}'"))?;
+                if parsed == 0 {
+                    return Err("SSH port must be between 1 and 65535".into());
+                }
                 port = Some(parsed);
                 i += 1;
             }
@@ -242,21 +253,36 @@ pub fn parse_ssh_target(raw: &str) -> Result<ParsedSshTarget, String> {
                 ));
             }
             _ => {
-                if destination.is_none() {
-                    destination = Some(tok.clone());
+                if destination.is_some() {
+                    return Err(format!("Unexpected extra SSH argument '{tok}'"));
                 }
+                destination = Some(tok.clone());
                 i += 1;
             }
         }
     }
 
     let dest = destination.ok_or_else(|| "Missing SSH host destination".to_string())?;
+    if dest.contains("://") {
+        return Err(format!("Unsupported SSH URI syntax '{dest}'"));
+    }
     let (parsed_user, host_part) = if let Some((u, h)) = dest.split_once('@') {
         validate_safe_ssh_token(u, "SSH username")?;
+        if u.contains('/') || u.contains(':') {
+            return Err(format!("Invalid SSH username: '{u}'"));
+        }
+        if h.contains('@') {
+            return Err(format!("Invalid SSH host: '{h}'"));
+        }
         (Some(u.to_string()), h.to_string())
     } else {
         (None, dest)
     };
+    if let Some(ref u) = user
+        && (u.contains('/') || u.contains(':'))
+    {
+        return Err(format!("Invalid SSH username: '{u}'"));
+    }
     if user.is_none() {
         user = parsed_user;
     }
@@ -264,10 +290,16 @@ pub fn parse_ssh_target(raw: &str) -> Result<ParsedSshTarget, String> {
     // Parse optional `host:port` suffix (while preserving raw IPv6 addresses without port or `[ipv6]:port`)
     let host = if let Some(rest) = host_part.strip_prefix('[') {
         if let Some((addr, after)) = rest.split_once(']') {
-            if let Some(port_str) = after.strip_prefix(':') {
+            if !after.is_empty() {
+                let port_str = after
+                    .strip_prefix(':')
+                    .ok_or_else(|| format!("Malformed bracketed host '{host_part}'"))?;
                 let p = port_str
                     .parse::<u16>()
                     .map_err(|_| format!("Invalid SSH port '{port_str}'"))?;
+                if p == 0 {
+                    return Err("SSH port must be between 1 and 65535".into());
+                }
                 if port.is_none() {
                     port = Some(p);
                 }
@@ -288,18 +320,40 @@ pub fn parse_ssh_target(raw: &str) -> Result<ParsedSshTarget, String> {
             port = Some(p);
         }
         h.to_string()
+    } else if host_part.matches(':').count() > 1 {
+        let (addr_part, zone_part) = match host_part.split_once('%') {
+            Some((addr, zone)) => {
+                validate_safe_ssh_token(zone, "IPv6 zone")?;
+                (addr, Some(zone))
+            }
+            None => (host_part.as_str(), None),
+        };
+        if addr_part.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("Invalid SSH host: '{host_part}'"));
+        }
+        let _ = zone_part;
+        host_part
     } else {
         host_part
     };
 
     validate_safe_ssh_token(&host, "SSH host")?;
+    if host.contains('/') || (host.contains(':') && !host_part_is_ipv6(&host)) {
+        return Err(format!("Invalid SSH host: '{host}'"));
+    }
 
     let suggested_alias: String = host
         .split('.')
         .next()
         .unwrap_or(&host)
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
 
     Ok(ParsedSshTarget {
@@ -315,38 +369,26 @@ pub fn parse_ssh_target(raw: &str) -> Result<ParsedSshTarget, String> {
     })
 }
 
-/// Converts a stored `ssh_host` string (either a plain config alias OR raw command/target)
-/// into safe CLI argument tokens to append right before an optional remote command.
-pub fn ssh_target_cli_args(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
+/// Converts a stored `ssh_host` string (either a plain config alias OR safe `ssh ...` target)
+/// into strictly validated OpenSSH CLI argument tokens separated by `--` before destination.
+pub fn ssh_target_cli_args(raw: &str) -> Result<Vec<String>, String> {
+    let parsed = parse_ssh_target(raw)?;
+    let mut args = Vec::new();
+    if let Some(port) = parsed.port {
+        args.push("-p".to_string());
+        args.push(port.to_string());
     }
-    let looks_plain = !trimmed.contains(char::is_whitespace) && !trimmed.contains(':');
-    if looks_plain {
-        return vec![trimmed.to_string()];
+    if let Some(key) = parsed.identity_file {
+        args.push("-i".to_string());
+        args.push(key);
     }
-
-    match parse_ssh_target(trimmed) {
-        Ok(parsed) => {
-            let mut args = Vec::new();
-            if let Some(port) = parsed.port {
-                args.push("-p".to_string());
-                args.push(port.to_string());
-            }
-            if let Some(key) = parsed.identity_file {
-                args.push("-i".to_string());
-                args.push(key);
-            }
-            let dest = match parsed.user {
-                Some(u) => format!("{u}@{}", parsed.host),
-                None => parsed.host,
-            };
-            args.push(dest);
-            args
-        }
-        Err(_) => vec![trimmed.to_string()],
-    }
+    let dest = match parsed.user {
+        Some(u) => format!("{u}@{}", parsed.host),
+        None => parsed.host,
+    };
+    args.push("--".to_string());
+    args.push(dest);
+    Ok(args)
 }
 
 /// Appends or updates a concrete `Host <alias>` block inside `config_path` (creating `~/.ssh` with `0700`
@@ -390,7 +432,8 @@ pub fn save_ssh_host_to(
     }
 
     if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -509,17 +552,45 @@ Host staging-box
 
     #[test]
     fn parses_ssh_commands_and_saves_hosts() {
-        let parsed =
-            parse_ssh_target("ssh -p 2222 ubuntu@10.0.0.5 -i ~/.ssh/id_ed25519").unwrap();
+        let parsed = parse_ssh_target("ssh -p 2222 ubuntu@10.0.0.5 -i ~/.ssh/id_ed25519").unwrap();
         assert_eq!(parsed.host, "10.0.0.5");
         assert_eq!(parsed.user.as_deref(), Some("ubuntu"));
         assert_eq!(parsed.port, Some(2222));
         assert_eq!(parsed.identity_file.as_deref(), Some("~/.ssh/id_ed25519"));
 
-        let args = ssh_target_cli_args("harbor@127.0.0.1:2222");
-        assert_eq!(args, vec!["-p", "2222", "harbor@127.0.0.1"]);
-        assert_eq!(ssh_target_cli_args("gpu-dev"), vec!["gpu-dev"]);
+        let args = ssh_target_cli_args("harbor@127.0.0.1:2222").unwrap();
+        assert_eq!(args, vec!["-p", "2222", "--", "harbor@127.0.0.1"]);
+        assert_eq!(
+            ssh_target_cli_args("gpu-dev").unwrap(),
+            vec!["--", "gpu-dev"]
+        );
+        assert_eq!(
+            ssh_target_cli_args("[::1]:2222").unwrap(),
+            vec!["-p", "2222", "--", "::1"]
+        );
+        assert_eq!(ssh_target_cli_args("::1").unwrap(), vec!["--", "::1"]);
         assert!(parse_ssh_target("ssh host; rm -rf /").is_err());
+
+        for bad in [
+            "",
+            "-oProxyCommand=id",
+            "-F/tmp/evil",
+            "ssh -oProxyCommand=id host",
+            "host extra_cmd",
+            "ssh://user@host:2222",
+            "[::1]:0",
+            "[::1]garbage",
+            "a@b@c",
+        ] {
+            assert!(
+                parse_ssh_target(bad).is_err(),
+                "expected parse_ssh_target to reject '{bad}'"
+            );
+            assert!(
+                ssh_target_cli_args(bad).is_err(),
+                "expected ssh_target_cli_args to reject '{bad}'"
+            );
+        }
 
         let dir = tempdir().unwrap();
         let cfg = dir.path().join("ssh_config");

@@ -14,11 +14,32 @@ export interface FakeSshInstance {
   cleanup: () => void;
 }
 
+function resolveDockerBaseImage(): string {
+  const override = process.env.HARBOR_TEST_BASE_IMAGE?.trim();
+  if (override) return override;
+  try {
+    execFileSync("docker", ["image", "inspect", "ubuntu:24.04"], { stdio: "ignore" });
+    return "ubuntu:24.04";
+  } catch {
+    try {
+      const osRelease = fs.readFileSync("/etc/os-release", "utf8");
+      if (/\bVERSION_ID="22\.04"/.test(osRelease)) {
+        return "ubuntu:22.04";
+      }
+    } catch {
+      // Fall through to default CI base image.
+    }
+    return "ubuntu:24.04";
+  }
+}
+
 export async function startFakeSsh(): Promise<FakeSshInstance> {
   const fixtureDir = path.join(repoRoot, "tests", "fixtures", "fake-ssh");
-  execFileSync("docker", ["build", "-t", "harbor-fake-ssh:test", fixtureDir], {
-    stdio: "pipe",
-  });
+  execFileSync(
+    "docker",
+    ["build", "--build-arg", `BASE_IMAGE=${resolveDockerBaseImage()}`, "-t", "harbor-fake-ssh:test", fixtureDir],
+    { stdio: "pipe" },
+  );
 
   const tempDir = fs.mkdtempSync("/tmp/hb-ssh-");
   const controlDir = path.join(tempDir, "cm");

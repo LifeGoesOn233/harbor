@@ -356,7 +356,17 @@ pub(super) async fn session_git_stage(
                 .await
                 .map(|r| Json(r).into_response())
         }
-        node => proxy_remote_git_post(&state, node, &target.root_path, "/node/git/stage", &headers, body).await,
+        node => {
+            proxy_remote_git_post(
+                &state,
+                node,
+                &target.root_path,
+                "/node/git/stage",
+                &headers,
+                body,
+            )
+            .await
+        }
     }
 }
 
@@ -377,7 +387,17 @@ pub(super) async fn session_git_unstage(
                 .await
                 .map(|r| Json(r).into_response())
         }
-        node => proxy_remote_git_post(&state, node, &target.root_path, "/node/git/unstage", &headers, body).await,
+        node => {
+            proxy_remote_git_post(
+                &state,
+                node,
+                &target.root_path,
+                "/node/git/unstage",
+                &headers,
+                body,
+            )
+            .await
+        }
     }
 }
 
@@ -398,7 +418,17 @@ pub(super) async fn session_git_discard(
                 .await
                 .map(|r| Json(r).into_response())
         }
-        node => proxy_remote_git_post(&state, node, &target.root_path, "/node/git/discard", &headers, body).await,
+        node => {
+            proxy_remote_git_post(
+                &state,
+                node,
+                &target.root_path,
+                "/node/git/discard",
+                &headers,
+                body,
+            )
+            .await
+        }
     }
 }
 
@@ -419,7 +449,17 @@ pub(super) async fn session_git_commit(
                 .await
                 .map(|r| Json(r).into_response())
         }
-        node => proxy_remote_git_post(&state, node, &target.root_path, "/node/git/commit", &headers, body).await,
+        node => {
+            proxy_remote_git_post(
+                &state,
+                node,
+                &target.root_path,
+                "/node/git/commit",
+                &headers,
+                body,
+            )
+            .await
+        }
     }
 }
 
@@ -440,7 +480,17 @@ pub(super) async fn session_git_checkout(
                 .await
                 .map(|r| Json(r).into_response())
         }
-        node => proxy_remote_git_post(&state, node, &target.root_path, "/node/git/checkout", &headers, body).await,
+        node => {
+            proxy_remote_git_post(
+                &state,
+                node,
+                &target.root_path,
+                "/node/git/checkout",
+                &headers,
+                body,
+            )
+            .await
+        }
     }
 }
 
@@ -461,6 +511,16 @@ pub(super) async fn session_git_sync(
                 .await
                 .map(|r| Json(r).into_response())
         }
-        node => proxy_remote_git_post(&state, node, &target.root_path, "/node/git/sync", &headers, body).await,
+        node => {
+            proxy_remote_git_post(
+                &state,
+                node,
+                &target.root_path,
+                "/node/git/sync",
+                &headers,
+                body,
+            )
+            .await
+        }
     }
 }

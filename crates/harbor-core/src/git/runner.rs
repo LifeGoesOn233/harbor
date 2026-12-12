@@ -28,7 +28,12 @@ pub(super) fn git_cmd(repo_dir: &Path) -> Command {
 pub(super) async fn run_git_output(mut cmd: Command, timeout: Duration) -> CoreResult<Output> {
     tokio::time::timeout(timeout, cmd.output())
         .await
-        .map_err(|_| CoreError::Git(format!("git command timed out after {}s", timeout.as_secs())))?
+        .map_err(|_| {
+            CoreError::Git(format!(
+                "git command timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
         .map_err(CoreError::Io)
 }
 

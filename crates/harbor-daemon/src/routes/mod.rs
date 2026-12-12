@@ -19,7 +19,6 @@ use harbor_protocol::{
     AgentPreset, ApiError, HealthResponse, NodeRef, NodeRuntimeStatus, ProcessState,
     RuntimeStatusResponse, SaveSshHostRequest, SshHostEntry,
 };
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::hub::remote_node::normalize_endpoint;
@@ -109,7 +108,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sessions/{id}/fs/paste-image",
             post(fs::paste_session_image).layer(DefaultBodyLimit::max(MAX_RAW_FILE_BYTES + 4096)),
         )
-        .route("/api/sessions/{id}/git/status", get(git::session_git_status))
+        .route(
+            "/api/sessions/{id}/git/status",
+            get(git::session_git_status),
+        )
         .route("/api/sessions/{id}/git/diff", get(git::session_git_diff))
         .route(
             "/api/sessions/{id}/git/structured-diff",
@@ -137,7 +139,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/sessions/{id}/git/discard",
             post(git::session_git_discard),
         )
-        .route("/api/sessions/{id}/git/commit", post(git::session_git_commit))
+        .route(
+            "/api/sessions/{id}/git/commit",
+            post(git::session_git_commit),
+        )
         .route(
             "/api/sessions/{id}/git/checkout",
             post(git::session_git_checkout),
@@ -157,7 +162,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/hooks/agent", post(sessions::agent_hook))
         .route("/ws", get(ws::ws_handler))
-        .layer(CorsLayer::permissive())
+        .layer(crate::transport::origin::hub_cors_layer())
+        .layer(axum::middleware::from_fn(
+            crate::transport::origin::enforce_hub_origin_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -254,7 +262,13 @@ async fn save_ssh_host(
     };
     tokio::task::spawn_blocking(move || save_ssh_host_to(&cfg_path, &req))
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "join_error", e.to_string()))?
+        .map_err(|e| {
+            api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                e.to_string(),
+            )
+        })?
         .map(|entry| (StatusCode::CREATED, Json(entry)))
         .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "ssh_config_error", msg))
 }
@@ -416,7 +430,12 @@ mod tests {
         // 1. /api/fonts is deleted (404)
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/api/fonts").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/fonts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
@@ -590,7 +609,10 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(found, "subscriber did not receive multiplexed remote PTY output");
+            assert!(
+                found,
+                "subscriber did not receive multiplexed remote PTY output"
+            );
         }
 
         drop(ws1);
@@ -604,7 +626,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn remote_session_lifecycle_emits_single_hub_event_after_commit_and_forwards_natural_exit() {
+    async fn remote_session_lifecycle_emits_single_hub_event_after_commit_and_forwards_natural_exit()
+     {
         use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
 
         let dir = std::env::temp_dir().join(format!("hb-remote-lifecycle-{}", Uuid::new_v4()));
@@ -676,12 +699,19 @@ mod tests {
             serde_json::from_slice(&to_bytes(create_resp.into_body(), 32 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(created.workload, SessionWorkload::AgentCli);
-        assert!(state.get_stored_session(&created.id).await.unwrap().is_some());
+        assert!(
+            state
+                .get_stored_session(&created.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let mut sessions_changed_count = 0usize;
         while let Ok(evt) = rx.try_recv() {
-            if matches!(evt, WsServerEvent::SessionsChanged { ref project_id } if project_id == &project.id) {
+            if matches!(evt, WsServerEvent::SessionsChanged { ref project_id } if project_id == &project.id)
+            {
                 sessions_changed_count += 1;
             }
         }
@@ -756,7 +786,8 @@ mod tests {
 
         let exited = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                if let Ok(WsServerEvent::SessionStateChanged { session_id, facts }) = rx.recv().await
+                if let Ok(WsServerEvent::SessionStateChanged { session_id, facts }) =
+                    rx.recv().await
                     && session_id == short_lived.id
                     && facts.process == ProcessState::Exited
                 {
@@ -835,9 +866,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(create_resp.status(), StatusCode::CREATED);
-            let created: SessionSummary =
-                serde_json::from_slice(&to_bytes(create_resp.into_body(), 32 * 1024).await.unwrap())
-                    .unwrap();
+            let created: SessionSummary = serde_json::from_slice(
+                &to_bytes(create_resp.into_body(), 32 * 1024).await.unwrap(),
+            )
+            .unwrap();
             created_ids.push(created.id);
         }
         assert_eq!(node_runtime.core.pty.list_sessions(None).len(), 2);
@@ -895,7 +927,11 @@ mod tests {
             .unwrap();
         assert_eq!(fail_del.status(), StatusCode::BAD_GATEWAY);
         assert!(
-            state3.get_stored_session(second_id).await.unwrap().is_some(),
+            state3
+                .get_stored_session(second_id)
+                .await
+                .unwrap()
+                .is_some(),
             "local session row must remain when owner Node cannot be reached"
         );
 
@@ -962,7 +998,8 @@ mod tests {
             cols: Some(80),
             rows: Some(24),
         };
-        let res = crate::routes::sessions::spawn_resolved_session(&state, &project, None, req).await;
+        let res =
+            crate::routes::sessions::spawn_resolved_session(&state, &project, None, req).await;
         assert!(res.is_err(), "FK violation must reject session persistence");
         let (status, err) = res.unwrap_err();
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -1049,10 +1086,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create_resp.status(), StatusCode::CREATED);
-        let created: SessionSummary = serde_json::from_slice(
-            &to_bytes(create_resp.into_body(), 16 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let created: SessionSummary =
+            serde_json::from_slice(&to_bytes(create_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(created.forward_ssh_host, None);
         assert!(!created.capabilities.forwards);
 
@@ -1089,10 +1125,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(restart_resp.status(), StatusCode::OK);
-        let restarted: SessionSummary = serde_json::from_slice(
-            &to_bytes(restart_resp.into_body(), 16 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let restarted: SessionSummary =
+            serde_json::from_slice(&to_bytes(restart_resp.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(restarted.forward_ssh_host, None);
         assert!(!restarted.capabilities.forwards);
 
@@ -1403,10 +1438,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remote_res.status(), StatusCode::CREATED);
-        let remote_sess: SessionSummary = serde_json::from_slice(
-            &to_bytes(remote_res.into_body(), 32 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let remote_sess: SessionSummary =
+            serde_json::from_slice(&to_bytes(remote_res.into_body(), 32 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(
             remote_sess.node,
             NodeRef::RemoteDaemon {
@@ -1437,10 +1471,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing_res.status(), StatusCode::BAD_REQUEST);
-        let err: ApiError = serde_json::from_slice(
-            &to_bytes(missing_res.into_body(), 16 * 1024).await.unwrap(),
-        )
-        .unwrap();
+        let err: ApiError =
+            serde_json::from_slice(&to_bytes(missing_res.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
         assert_eq!(err.code, "missing_location");
         assert_eq!(state.local_core.pty.list_sessions(None).len(), 0);
         assert_eq!(node_runtime.core.pty.list_sessions(None).len(), 1);
@@ -1456,7 +1489,9 @@ mod tests {
     async fn remote_first_subscribe_forwards_true_node_pty_sync_boundary_and_live_io() {
         use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
         use futures_util::{SinkExt, StreamExt};
-        use harbor_protocol::{FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, SessionTailResponse, WsClientEvent};
+        use harbor_protocol::{
+            FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, SessionTailResponse, WsClientEvent,
+        };
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 
@@ -1581,7 +1616,10 @@ mod tests {
                                 && String::from_utf8_lossy(&buf).contains("HIST_LINE_1")
                             {
                                 assert_eq!(s, 0);
-                                assert!(e >= 12, "expected non-zero Node snapshot end_offset, got {e}");
+                                assert!(
+                                    e >= 12,
+                                    "expected non-zero Node snapshot end_offset, got {e}"
+                                );
                                 assert!(!already);
                                 return (e, buf);
                             }
@@ -1600,7 +1638,9 @@ mod tests {
         live_in.push(FRAME_PTY_INPUT);
         live_in.extend_from_slice(sid_uuid.as_bytes());
         live_in.extend_from_slice(b"ping1\n");
-        ws1.send(TungsteniteMsg::Binary(live_in.into())).await.unwrap();
+        ws1.send(TungsteniteMsg::Binary(live_in.into()))
+            .await
+            .unwrap();
         let got_live1 = tokio::time::timeout(std::time::Duration::from_secs(4), async {
             let mut acc = Vec::new();
             while let Some(Ok(TungsteniteMsg::Binary(bin))) = ws1.next().await {
@@ -1731,7 +1771,8 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                if let Ok(WsServerEvent::SessionStateChanged { session_id, facts }) = rx.recv().await
+                if let Ok(WsServerEvent::SessionStateChanged { session_id, facts }) =
+                    rx.recv().await
                     && session_id == created.id
                     && facts.process == ProcessState::Exited
                 {
@@ -1761,6 +1802,177 @@ mod tests {
                 .unwrap();
         assert_eq!(err.code, "pty_write_error");
 
+        state.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rejects_malicious_ssh_targets_and_untrusted_origins() {
+        use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
+
+        let dir = std::env::temp_dir().join(format!("hb-sec-guards-{}", Uuid::new_v4()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let state = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
+        let app = build_router(state.clone());
+
+        // 1. Register project with option-injecting ssh_host / forward_ssh_host fails with 400.
+        let bad_proj = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "evil",
+                            "root_path": "/tmp/ws",
+                            "node": { "kind": "ssh", "ssh_host": "-oProxyCommand=id" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_proj.status(), StatusCode::BAD_REQUEST);
+
+        let bad_fwd_proj = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "evil-fwd",
+                            "root_path": "/tmp/ws",
+                            "node": { "kind": "remote_daemon", "endpoint": "http://127.0.0.1:49999" },
+                            "forward_ssh_host": "-oProxyCommand=id"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_fwd_proj.status(), StatusCode::BAD_REQUEST);
+
+        let proj = state
+            .register_project(RegisterProjectRequest {
+                name: Some("safe-proj".into()),
+                root_path: Some(ws.to_string_lossy().into_owned()),
+                node: Some(NodeRef::Local),
+                forward_ssh_host: None,
+            })
+            .await
+            .unwrap();
+
+        let bad_sess = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "project_id": proj.id,
+                            "node": { "kind": "ssh", "ssh_host": "-F/tmp/evil" },
+                            "root_path": "/tmp/ws"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sess.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Untrusted Origin receives 403 without ACAO header on REST and WS routes.
+        for (method, uri) in [
+            ("POST", "/api/projects"),
+            ("GET", "/ws"),
+            ("OPTIONS", "/api/projects"),
+        ] {
+            for bad_origin in ["https://evil.example", "http://127.0.0.1.evil.example"] {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("origin", bad_origin)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.status(),
+                    StatusCode::FORBIDDEN,
+                    "expected 403 for {method} {uri} origin={bad_origin}"
+                );
+                assert!(res.headers().get("access-control-allow-origin").is_none());
+            }
+        }
+
+        // 3. Trusted loopback, Electron file:// ('null'), and origin-less CLI requests succeed.
+        for allowed in [Some("http://127.0.0.1:5173"), Some("null"), None] {
+            let mut builder = Request::builder().method("GET").uri("/api/health");
+            if let Some(org) = allowed {
+                builder = builder.header("origin", org);
+            }
+            let res = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            if let Some(org) = allowed {
+                assert_eq!(
+                    res.headers()
+                        .get("access-control-allow-origin")
+                        .and_then(|v| v.to_str().ok()),
+                    Some(org)
+                );
+            }
+        }
+
+        // 4. Node router also denies browser origins by default while allowing direct Hub/no-Origin calls.
+        let node_runtime = NodeRuntime::open_with_config(
+            dir.join("node-data"),
+            "http://127.0.0.1:4748".into(),
+            NodeServerConfig::default(),
+        );
+        let node_app = build_node_router(node_runtime.clone());
+        let node_evil = node_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/node/health")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(node_evil.status(), StatusCode::FORBIDDEN);
+        let node_ok = node_app
+            .oneshot(
+                Request::builder()
+                    .uri("/node/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(node_ok.status(), StatusCode::OK);
+
+        node_runtime.shutdown();
         state.shutdown().await;
         std::fs::remove_dir_all(&dir).ok();
     }

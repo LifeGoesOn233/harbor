@@ -140,9 +140,8 @@ fn update_generations_from_sessions(
 /// Shared helper to read and validate the initial `Hello` frame on a Hub→Node WS connection.
 async fn read_node_hello<S>(stream: &mut S) -> Result<u32, String>
 where
-    S: futures_util::Stream<
-            Item = Result<TungsteniteMsg, tokio_tungstenite::tungstenite::Error>,
-        > + Unpin,
+    S: futures_util::Stream<Item = Result<TungsteniteMsg, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
 {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(frame) = stream.next().await {
@@ -396,9 +395,7 @@ impl RemoteNodeClient {
                     let mut hub = pty_hub.lock().expect("pty hub lock");
                     let mut ids = Vec::new();
                     for (uuid, ch) in hub.iter_mut() {
-                        let owned_here = routes
-                            .get(uuid)
-                            .is_some_and(|ep| ep == &control_endpoint);
+                        let owned_here = routes.get(uuid).is_some_and(|ep| ep == &control_endpoint);
                         if owned_here && ch.active_subscribers > 0 {
                             ids.push((*uuid, ch.synced_offset));
                         }
@@ -427,7 +424,8 @@ impl RemoteNodeClient {
                     {
                         let mut hub = pty_hub.lock().expect("pty hub lock");
                         for ch in hub.values_mut() {
-                            if ch.subscribed_endpoint.as_deref() == Some(control_endpoint.as_str()) {
+                            if ch.subscribed_endpoint.as_deref() == Some(control_endpoint.as_str())
+                            {
                                 ch.subscribed_endpoint = None;
                             }
                         }
@@ -998,7 +996,10 @@ impl RemoteNodeClient {
     /// Sends a raw Harbor Binary WS frame (`0x02` input or `0x03` resize) and awaits sink commit.
     pub async fn send_binary_frame(&self, frame: Bytes) -> Result<(), String> {
         if !self.is_ready() {
-            return Err(format!("Node '{}' is not ready for PTY input", self.endpoint));
+            return Err(format!(
+                "Node '{}' is not ready for PTY input",
+                self.endpoint
+            ));
         }
         let (ack_tx, ack_rx) = oneshot::channel();
         tokio::time::timeout(
@@ -1014,6 +1015,11 @@ impl RemoteNodeClient {
         tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, ack_rx)
             .await
             .map_err(|_| format!("Timed out confirming PTY frame on node '{}'", self.endpoint))?
-            .map_err(|_| format!("Node '{}' disconnected before confirming frame", self.endpoint))?
+            .map_err(|_| {
+                format!(
+                    "Node '{}' disconnected before confirming frame",
+                    self.endpoint
+                )
+            })?
     }
 }

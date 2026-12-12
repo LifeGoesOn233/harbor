@@ -35,8 +35,7 @@ impl ManifestGuard {
             started_at: Utc::now().to_rfc3339(),
         };
         let tmp_path = data_dir.join(format!("daemon.json.tmp.{pid}"));
-        let content = serde_json::to_string_pretty(&manifest)
-            .map_err(std::io::Error::other)?;
+        let content = serde_json::to_string_pretty(&manifest).map_err(std::io::Error::other)?;
         fs::write(&tmp_path, content)?;
         fs::rename(&tmp_path, &path)?;
         Ok(Self {

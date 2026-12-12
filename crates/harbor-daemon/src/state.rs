@@ -163,6 +163,9 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if let Some(ref fwd_host) = forward_ssh_host {
+            harbor_core::ssh_config::parse_ssh_target(fwd_host).map_err(|e| (400, e))?;
+        }
 
         let initial_root = req
             .root_path
@@ -186,6 +189,16 @@ impl AppState {
                             .unwrap_or_default();
                         if let Some(cfg) = config {
                             for remote in cfg.remotes {
+                                if let Err(err) =
+                                    harbor_core::ssh_config::parse_ssh_target(&remote.ssh_host)
+                                {
+                                    tracing::warn!(
+                                        ssh_host = %remote.ssh_host,
+                                        error = %err,
+                                        "Skipping .harbor.toml remote with invalid SSH target"
+                                    );
+                                    continue;
+                                }
                                 extra_locations.push(PendingLocation {
                                     label: remote.name,
                                     node: NodeRef::Ssh {
@@ -218,6 +231,7 @@ impl AppState {
                         if host.is_empty() {
                             return Err((400, "SSH host cannot be empty".into()));
                         }
+                        harbor_core::ssh_config::parse_ssh_target(&host).map_err(|e| (400, e))?;
                         let fallback = Path::new(raw_path)
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -446,7 +460,8 @@ impl AppState {
         match &s.node {
             NodeRef::Local => {
                 let root = PathBuf::from(&s.root_path);
-                if root.is_dir() && s.commands.is_empty()
+                if root.is_dir()
+                    && s.commands.is_empty()
                     && let Ok(Some(cfg)) = load_project_config(&root)
                 {
                     s.commands = cfg.commands.into_iter().map(Into::into).collect();
@@ -701,17 +716,48 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!state.get_stored_session(&sid).await.unwrap().unwrap().archived);
+        assert!(
+            !state
+                .get_stored_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .archived
+        );
         assert!(state.set_session_archived(&sid, true).await.unwrap());
-        assert!(state.get_stored_session(&sid).await.unwrap().unwrap().archived);
+        assert!(
+            state
+                .get_stored_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .archived
+        );
         assert!(state.set_session_archived(&sid, false).await.unwrap());
-        assert!(!state.get_stored_session(&sid).await.unwrap().unwrap().archived);
-        assert!(state.update_session_title(&sid, "Review Shell", true).await.unwrap());
+        assert!(
+            !state
+                .get_stored_session(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .archived
+        );
+        assert!(
+            state
+                .update_session_title(&sid, "Review Shell", true)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             state.get_stored_session(&sid).await.unwrap().unwrap().title,
             "Review Shell"
         );
-        assert!(!state.update_session_title(&sid, "Ignored OSC Title", false).await.unwrap());
+        assert!(
+            !state
+                .update_session_title(&sid, "Ignored OSC Title", false)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             state.get_stored_session(&sid).await.unwrap().unwrap().title,
             "Review Shell"
@@ -727,7 +773,10 @@ mod tests {
             )
             .await
             .unwrap();
-        state.reorder_projects(&[p2.id.clone(), p1.id.clone()]).await.unwrap();
+        state
+            .reorder_projects(&[p2.id.clone(), p1.id.clone()])
+            .await
+            .unwrap();
         let after = state.list_projects().await.unwrap();
         assert_eq!(after[0].id, p2.id);
         assert_eq!(after[1].id, p1.id);
@@ -793,10 +842,15 @@ mod tests {
         // Decoupled forward_ssh_host on a RemoteDaemon session enables forwards.
         let mut with_fwd = node_custom.clone();
         with_fwd.forward_ssh_host = Some("bastion-tunnel".into());
-        with_fwd.capabilities = SessionCapabilities::for_target(&with_fwd.node, with_fwd.forward_ssh_host.as_deref());
+        with_fwd.capabilities =
+            SessionCapabilities::for_target(&with_fwd.node, with_fwd.forward_ssh_host.as_deref());
         assert!(with_fwd.capabilities.forwards);
         state.upsert_session(&with_fwd).await.unwrap();
-        let reloaded = state.get_stored_session("s-node-custom").await.unwrap().unwrap();
+        let reloaded = state
+            .get_stored_session("s-node-custom")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(reloaded.forward_ssh_host.as_deref(), Some("bastion-tunnel"));
         assert!(reloaded.capabilities.forwards);
 
@@ -866,7 +920,8 @@ mod tests {
                 state.persist_terminal_facts(&spawned.id, &live.facts);
             }
 
-            let exited_facts = if let Some(stored) = state.get_stored_session(&spawned.id).await.unwrap()
+            let exited_facts = if let Some(stored) =
+                state.get_stored_session(&spawned.id).await.unwrap()
                 && stored.facts.process == ProcessState::Exited
             {
                 stored.facts
@@ -893,7 +948,11 @@ mod tests {
         };
 
         let reopened = AppState::open(dir.clone(), "http://127.0.0.1:4747".into()).unwrap();
-        let after_restart = reopened.get_stored_session(&session_id).await.unwrap().unwrap();
+        let after_restart = reopened
+            .get_stored_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(after_restart.facts.process, ProcessState::Exited);
         assert_eq!(after_restart.facts.exit_code, Some(7));
 

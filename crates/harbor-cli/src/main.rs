@@ -174,7 +174,9 @@ fn build_create_session_request(args: NewSessionArgs) -> Result<CreateSessionReq
                 return Err("--node=ssh is required when specifying --host".to_string());
             }
             if args.endpoint.is_some() {
-                return Err("--node=remote_daemon is required when specifying --endpoint".to_string());
+                return Err(
+                    "--node=remote_daemon is required when specifying --endpoint".to_string(),
+                );
             }
             args.path.as_ref().map(|_| NodeRef::Local)
         }
@@ -305,7 +307,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&session)?);
                 } else {
-                    println!("Stopped session {} ({:?})", session.id, session.facts.process);
+                    println!(
+                        "Stopped session {} ({:?})",
+                        session.id, session.facts.process
+                    );
                 }
             }
             SessionAction::Restart { id, resume } => {
@@ -481,10 +486,19 @@ mod tests {
             }
         ));
 
-        assert_eq!(parse_turn_state("needs_input").unwrap(), TurnState::NeedsInput);
+        assert_eq!(
+            parse_turn_state("needs_input").unwrap(),
+            TurnState::NeedsInput
+        );
         assert_eq!(parse_turn_state("blocked").unwrap(), TurnState::Blocked);
-        assert_eq!(parse_turn_state("waiting_approval").unwrap(), TurnState::Approval);
+        assert_eq!(
+            parse_turn_state("waiting_approval").unwrap(),
+            TurnState::Approval
+        );
         assert_eq!(parse_turn_state("done").unwrap(), TurnState::Ended);
-        assert_eq!(parse_turn_result("interrupted").unwrap(), TurnResult::Interrupted);
+        assert_eq!(
+            parse_turn_result("interrupted").unwrap(),
+            TurnResult::Interrupted
+        );
     }
 }

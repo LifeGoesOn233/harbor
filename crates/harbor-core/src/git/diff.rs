@@ -48,38 +48,59 @@ pub async fn get_repo_diff(
         }
     }
 
-    // If diff is empty for a single unstaged file, check whether it's an untracked file
-    if diff.is_empty() && !staged && let Some(file) = file_path {
-        let dir_owned = repo_dir.clone();
-        let file_owned = file.to_string();
-        if let Ok((std_file, total_len, _)) =
-            tokio::task::spawn_blocking(move || open_safe_file(&dir_owned, &file_owned))
-                .await
-                .map_err(std::io::Error::other)?
-        {
-            let f = tokio::fs::File::from_std(std_file);
-            let mut bytes = Vec::new();
-            f.take((MAX_DIFF_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .await?;
-            let probe = &bytes[..bytes.len().min(8192)];
-            if probe.contains(&0) {
-                diff = format!(
-                    "diff --git a/{file} b/{file}\nnew file\nBinary file ({total_len} bytes)\n"
-                );
-            } else {
-                let text = String::from_utf8_lossy(&bytes);
-                let lines: Vec<&str> = text.lines().collect();
-                let mut synthetic = format!(
-                    "diff --git a/{file} b/{file}\nnew file mode 100644\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,{} @@\n",
-                    lines.len()
-                );
-                for l in lines {
-                    synthetic.push('+');
-                    synthetic.push_str(l);
-                    synthetic.push('\n');
+    // If diff is empty for a single unstaged file, only synthesize if Git confirms it is untracked.
+    if diff.is_empty()
+        && !staged
+        && let Some(file) = file_path
+    {
+        let (clean_rel, _) = crate::path::resolve_safe_subpath(&repo_dir, file)?;
+        let mut ls_cmd = git_cmd(&repo_dir);
+        ls_cmd.args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            &clean_rel,
+        ]);
+        let ls_out = run_git_output(ls_cmd, DEFAULT_GIT_TIMEOUT).await?;
+        let is_untracked = ls_out.status.success()
+            && ls_out
+                .stdout
+                .split(|&b| b == 0)
+                .any(|entry| entry == clean_rel.as_bytes());
+        if is_untracked {
+            let dir_owned = repo_dir.clone();
+            let file_owned = clean_rel;
+            if let Ok((std_file, total_len, _)) =
+                tokio::task::spawn_blocking(move || open_safe_file(&dir_owned, &file_owned))
+                    .await
+                    .map_err(std::io::Error::other)?
+            {
+                let f = tokio::fs::File::from_std(std_file);
+                let mut bytes = Vec::new();
+                f.take((MAX_DIFF_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                let probe = &bytes[..bytes.len().min(8192)];
+                if probe.contains(&0) {
+                    diff = format!(
+                        "diff --git a/{file} b/{file}\nnew file\nBinary file ({total_len} bytes)\n"
+                    );
+                } else {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let lines: Vec<&str> = text.lines().collect();
+                    let mut synthetic = format!(
+                        "diff --git a/{file} b/{file}\nnew file mode 100644\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,{} @@\n",
+                        lines.len()
+                    );
+                    for l in lines {
+                        synthetic.push('+');
+                        synthetic.push_str(l);
+                        synthetic.push('\n');
+                    }
+                    diff = synthetic;
                 }
-                diff = synthetic;
             }
         }
     }
@@ -220,9 +241,7 @@ fn bytes_to_capped_text(bytes: &[u8]) -> (String, bool, bool) {
     };
     let text = match std::str::from_utf8(slice) {
         Ok(s) => s.to_string(),
-        Err(err) if truncated => {
-            String::from_utf8_lossy(&slice[..err.valid_up_to()]).into_owned()
-        }
+        Err(err) if truncated => String::from_utf8_lossy(&slice[..err.valid_up_to()]).into_owned(),
         Err(_) => String::from_utf8_lossy(slice).into_owned(),
     };
     (text, false, truncated)
@@ -406,9 +425,18 @@ pub async fn get_structured_diff(
         let meta_str = String::from_utf8_lossy(&meta_out.stdout);
         let meta_line = meta_str.lines().next().unwrap_or("");
         let mut mp = meta_line.splitn(3, '\x1f');
-        commit_subject = mp.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        commit_author = mp.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        commit_date = mp.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        commit_subject = mp
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        commit_author = mp
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        commit_date = mp
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let mut parent_cmd = git_cmd(&repo_dir);
         parent_cmd.args(["rev-parse", "--verify", &format!("{hash}^")]);
@@ -423,14 +451,32 @@ pub async fn get_structured_diff(
         };
 
         let mut ns_cmd = git_cmd(&repo_dir);
-        ns_cmd.args(["diff-tree", "--no-commit-id", "-r", "--root", "-M", "--name-status", "-z", hash]);
+        ns_cmd.args([
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--root",
+            "-M",
+            "--name-status",
+            "-z",
+            hash,
+        ]);
         if let Some(f) = file_path {
             ns_cmd.arg("--").arg(f);
         }
         let ns_out = run_git_output(ns_cmd, DEFAULT_GIT_TIMEOUT).await?;
 
         let mut num_cmd = git_cmd(&repo_dir);
-        num_cmd.args(["diff-tree", "--no-commit-id", "-r", "--root", "-M", "--numstat", "-z", hash]);
+        num_cmd.args([
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--root",
+            "-M",
+            "--numstat",
+            "-z",
+            hash,
+        ]);
         if let Some(f) = file_path {
             num_cmd.arg("--").arg(f);
         }
@@ -525,7 +571,10 @@ pub async fn get_structured_diff(
 
     for (status, old_path, path) in &selected {
         let old_lookup = old_path.as_deref().unwrap_or(path);
-        let old_idx = if matches!(status, GitFileStatusKind::Added | GitFileStatusKind::Untracked) {
+        let old_idx = if matches!(
+            status,
+            GitFileStatusKind::Added | GitFileStatusKind::Untracked
+        ) {
             None
         } else if let Some(ref rev) = old_rev
             && rev != EMPTY_TREE_OID
@@ -550,8 +599,7 @@ pub async fn get_structured_diff(
         new_spec_idx.push(new_idx);
     }
 
-    let batch_blobs =
-        read_git_objects_batch(&repo_dir, &specs, MAX_STRUCTURED_FILE_BYTES).await?;
+    let batch_blobs = read_git_objects_batch(&repo_dir, &specs, MAX_STRUCTURED_FILE_BYTES).await?;
     let mut files = Vec::with_capacity(selected.len());
 
     for (i, (status, old_path, path)) in selected.into_iter().enumerate() {

@@ -173,9 +173,7 @@ impl SessionCapabilities {
         let forwards = match node {
             NodeRef::Local => false,
             NodeRef::Ssh { .. } => true,
-            NodeRef::RemoteDaemon { .. } => {
-                forward_ssh_host.is_some_and(|h| !h.trim().is_empty())
-            }
+            NodeRef::RemoteDaemon { .. } => forward_ssh_host.is_some_and(|h| !h.trim().is_empty()),
         };
         Self {
             fs_list: true,
@@ -912,7 +910,9 @@ mod protocol_v4_tests {
     #[test]
     fn capabilities_match_node_kind() {
         let local = SessionCapabilities::for_node(&NodeRef::Local);
-        assert!(local.git && local.fs_write && local.fs_raw && local.fs_search && local.paste_image);
+        assert!(
+            local.git && local.fs_write && local.fs_raw && local.fs_search && local.paste_image
+        );
         assert!(!local.forwards);
 
         let remote_bare = SessionCapabilities::for_node(&NodeRef::RemoteDaemon {
@@ -931,7 +931,14 @@ mod protocol_v4_tests {
         let ssh = SessionCapabilities::for_node(&NodeRef::Ssh {
             ssh_host: "gpu-box".into(),
         });
-        assert!(ssh.git && ssh.fs_write && ssh.fs_raw && ssh.fs_search && ssh.paste_image && ssh.forwards);
+        assert!(
+            ssh.git
+                && ssh.fs_write
+                && ssh.fs_raw
+                && ssh.fs_search
+                && ssh.paste_image
+                && ssh.forwards
+        );
     }
 
     #[test]
@@ -950,7 +957,10 @@ mod protocol_v4_tests {
             "title": "Fixing tunnel rebuild"
         });
         let parsed_hook: AgentHookRequest = serde_json::from_value(hook_json).unwrap();
-        assert_eq!(parsed_hook.generation, "22222222-2222-4222-8222-222222222222");
+        assert_eq!(
+            parsed_hook.generation,
+            "22222222-2222-4222-8222-222222222222"
+        );
         assert_eq!(parsed_hook.state, TurnState::Working);
         assert_eq!(parsed_hook.turn_id.as_deref(), Some("turn-1"));
 

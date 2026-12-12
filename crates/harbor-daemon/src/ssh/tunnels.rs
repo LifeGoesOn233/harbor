@@ -130,16 +130,14 @@ impl TunnelManager {
             "127.0.0.1:{}:127.0.0.1:{}",
             forward.local_port, forward.remote_port
         );
+        let forward_args =
+            build_ssh_forward_args(&spec_arg, ssh_host, ssh_config_path().as_deref())?;
         let mut cmd = Command::new("ssh");
-        cmd.args(build_ssh_forward_args(
-            &spec_arg,
-            ssh_host,
-            ssh_config_path().as_deref(),
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        cmd.args(forward_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()

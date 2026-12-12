@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use harbor_protocol::{
     AgentHookRequest, ApiError, CreateSessionRequest, DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT,
-    HealthResponse, Project, RegisterProjectRequest, RestartSessionRequest, SessionSummary,
-    SessionTailResponse, PasteSessionRequest,
+    HealthResponse, PasteSessionRequest, Project, RegisterProjectRequest, RestartSessionRequest,
+    SessionSummary, SessionTailResponse,
 };
 use reqwest::Response;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
@@ -58,7 +58,10 @@ impl HubClient {
         Self::with_base(base_url, auth_token)
     }
 
-    pub fn with_base(base_url: impl Into<String>, auth_token: Option<&str>) -> Result<Self, String> {
+    pub fn with_base(
+        base_url: impl Into<String>,
+        auth_token: Option<&str>,
+    ) -> Result<Self, String> {
         let mut default_headers = HeaderMap::new();
         if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
             let val = HeaderValue::from_str(&format!("Bearer {tok}"))
@@ -153,7 +156,10 @@ impl HubClient {
         Ok(())
     }
 
-    pub async fn list_sessions(&self, project_id: Option<&str>) -> Result<Vec<SessionSummary>, String> {
+    pub async fn list_sessions(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<SessionSummary>, String> {
         let mut req = self.http.get(format!("{}/api/sessions", self.base_url));
         if let Some(pid) = project_id {
             req = req.query(&[("project_id", pid)]);
@@ -165,7 +171,10 @@ impl HubClient {
         Self::decode_json(res).await
     }
 
-    pub async fn create_session(&self, req: &CreateSessionRequest) -> Result<SessionSummary, String> {
+    pub async fn create_session(
+        &self,
+        req: &CreateSessionRequest,
+    ) -> Result<SessionSummary, String> {
         let res = self
             .http
             .post(format!("{}/api/sessions", self.base_url))
@@ -208,12 +217,7 @@ impl HubClient {
         Ok(())
     }
 
-    pub async fn paste_session(
-        &self,
-        id: &str,
-        text: &str,
-        submit: bool,
-    ) -> Result<(), String> {
+    pub async fn paste_session(&self, id: &str, text: &str, submit: bool) -> Result<(), String> {
         let res = self
             .http
             .post(format!("{}/api/sessions/{id}/paste", self.base_url))
@@ -239,7 +243,10 @@ impl HubClient {
         let res = self
             .http
             .get(format!("{}/api/sessions/{id}/tail", self.base_url))
-            .query(&[("max_bytes", max_s.as_str()), ("strip_ansi", strip_s.as_str())])
+            .query(&[
+                ("max_bytes", max_s.as_str()),
+                ("strip_ansi", strip_s.as_str()),
+            ])
             .send()
             .await
             .map_err(|e| format!("Failed reading tail of session '{id}': {e}"))?;
@@ -267,10 +274,7 @@ mod tests {
 
     #[test]
     fn resolve_daemon_url_prefers_explicit_then_manifest_then_default() {
-        let dir = std::env::temp_dir().join(format!(
-            "hb-cli-resolve-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("hb-cli-resolve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -305,7 +309,8 @@ mod tests {
                 let n = stream.read(&mut buf).await.unwrap();
                 let req_txt = String::from_utf8_lossy(&buf[..n]);
                 if req_txt.contains("/api/sessions/bad/stop") {
-                    let body = r#"{"code":"session_not_found","message":"Session 'bad' not found"}"#;
+                    let body =
+                        r#"{"code":"session_not_found","message":"Session 'bad' not found"}"#;
                     let resp = format!(
                         "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
@@ -327,7 +332,10 @@ mod tests {
         let client = HubClient::with_base(format!("http://{addr}"), Some("tok-1")).unwrap();
         assert_eq!(client.base_url(), format!("http://{addr}"));
         let err = client.stop_session("bad").await.unwrap_err();
-        assert!(err.contains("404") && err.contains("session_not_found") && err.contains("bad"), "got: {err}");
+        assert!(
+            err.contains("404") && err.contains("session_not_found") && err.contains("bad"),
+            "got: {err}"
+        );
 
         let tail = client.tail_session("s1", 4096, true).await.unwrap();
         assert_eq!(tail.content, "hello tail");

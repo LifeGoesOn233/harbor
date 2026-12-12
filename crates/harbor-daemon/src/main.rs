@@ -34,7 +34,11 @@ enum DaemonMode {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "harbor-daemon", version, about = "Persistent local daemon (Hub or Remote Node) for Harbor ADE")]
+#[command(
+    name = "harbor-daemon",
+    version,
+    about = "Persistent local daemon (Hub or Remote Node) for Harbor ADE"
+)]
 struct Args {
     #[arg(long, env = "HARBOR_MODE", value_enum, default_value_t = DaemonMode::Hub)]
     mode: DaemonMode,
@@ -61,7 +65,11 @@ struct Args {
     auth_tokens: Option<String>,
 
     /// Disable Bearer auth on `--mode node` (intended only for trusted local/test setups).
-    #[arg(long, env = "HARBOR_NODE_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+    #[arg(
+        long,
+        env = "HARBOR_NODE_ALLOW_UNAUTHENTICATED",
+        default_value_t = false
+    )]
     allow_unauthenticated: bool,
 
     /// Auto-exit `--mode node` after N idle seconds with 0 live PTYs and 0 Hub WS connections (0 = disabled).
@@ -86,7 +94,9 @@ impl Drop for TokenFileGuard {
     }
 }
 
-fn parse_endpoint_auth_tokens(raw: &str) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
+fn parse_endpoint_auth_tokens(
+    raw: &str,
+) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(HashMap::new());
@@ -130,9 +140,7 @@ fn parse_endpoint_auth_tokens(raw: &str) -> Result<HashMap<String, String>, Box<
 
 type HubAuthConfig = (HashMap<String, String>, Option<String>);
 
-fn resolve_hub_node_auth(
-    args: &Args,
-) -> Result<HubAuthConfig, Box<dyn std::error::Error>> {
+fn resolve_hub_node_auth(args: &Args) -> Result<HubAuthConfig, Box<dyn std::error::Error>> {
     let mut per_endpoint = match args.auth_tokens.as_deref() {
         Some(raw) => parse_endpoint_auth_tokens(raw)?,
         None => HashMap::new(),
@@ -228,7 +236,11 @@ fn write_secret_file(path: &Path, content: &str) -> Result<(), Box<dyn std::erro
         if mode != 0o600 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("Failed to enforce 0600 permissions on {} (got {:o})", path.display(), mode),
+                format!(
+                    "Failed to enforce 0600 permissions on {} (got {:o})",
+                    path.display(),
+                    mode
+                ),
             )
             .into());
         }
@@ -379,7 +391,10 @@ mod tests {
         let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "existing file must be tightened to 0600");
         drop(guard);
-        assert!(token_path.exists(), "persistent node must keep auth.token across restarts");
+        assert!(
+            token_path.exists(),
+            "persistent node must keep auth.token across restarts"
+        );
 
         // Ephemeral node (--idle-shutdown-secs > 0) removes only its matching token on shutdown.
         let eph_args = Args::parse_from([
@@ -394,22 +409,38 @@ mod tests {
         let (_tok2, guard2) = resolve_node_auth(&eph_args, &dir).unwrap();
         std::fs::write(&token_path, "newer-instance-token").unwrap();
         drop(guard2);
-        assert!(token_path.exists(), "stale guard must not delete newer instance token");
+        assert!(
+            token_path.exists(),
+            "stale guard must not delete newer instance token"
+        );
 
         let guard3 = TokenFileGuard(Some((token_path.clone(), "newer-instance-token".into())));
         drop(guard3);
-        assert!(!token_path.exists(), "matching ephemeral token is cleaned on drop");
+        assert!(
+            !token_path.exists(),
+            "matching ephemeral token is cleaned on drop"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn parses_endpoint_auth_tokens_from_json_and_pairs() {
-        let json_map = parse_endpoint_auth_tokens(r#"{"http://10.0.0.1:4748":"t1","http://10.0.0.2:4748":"t2"}"#).unwrap();
-        assert_eq!(json_map.get("http://10.0.0.1:4748").map(String::as_str), Some("t1"));
-        assert_eq!(json_map.get("http://10.0.0.2:4748").map(String::as_str), Some("t2"));
+        let json_map = parse_endpoint_auth_tokens(
+            r#"{"http://10.0.0.1:4748":"t1","http://10.0.0.2:4748":"t2"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            json_map.get("http://10.0.0.1:4748").map(String::as_str),
+            Some("t1")
+        );
+        assert_eq!(
+            json_map.get("http://10.0.0.2:4748").map(String::as_str),
+            Some("t2")
+        );
 
-        let pair_map = parse_endpoint_auth_tokens("http://10.0.0.1:4748=t1, http://10.0.0.2:4748=t2").unwrap();
+        let pair_map =
+            parse_endpoint_auth_tokens("http://10.0.0.1:4748=t1, http://10.0.0.2:4748=t2").unwrap();
         assert_eq!(pair_map, json_map);
     }
 }

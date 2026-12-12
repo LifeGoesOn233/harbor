@@ -190,7 +190,12 @@ impl Store {
             let next_archived = archived_opt.unwrap_or(curr_archived);
             conn.execute(
                 "UPDATE projects SET name = ?1, pinned = ?2, archived = ?3 WHERE id = ?4",
-                params![&next_name, i64::from(next_pinned), i64::from(next_archived), &id],
+                params![
+                    &next_name,
+                    i64::from(next_pinned),
+                    i64::from(next_archived),
+                    &id
+                ],
             )
             .map_err(|e| (500u16, e.to_string()))?;
 
@@ -392,8 +397,16 @@ fn insert_or_update_location_conn(
         .map_err(|e| e.to_string())?;
 
     if let Some((prev_cmd, prev_fwd, prev_fwd_ssh)) = existing {
-        let next_cmd = if cmd_json != "[]" { &cmd_json } else { &prev_cmd };
-        let next_fwd = if fwd_json != "[]" { &fwd_json } else { &prev_fwd };
+        let next_cmd = if cmd_json != "[]" {
+            &cmd_json
+        } else {
+            &prev_cmd
+        };
+        let next_fwd = if fwd_json != "[]" {
+            &fwd_json
+        } else {
+            &prev_fwd
+        };
         let next_fwd_ssh = fwd_ssh.or(prev_fwd_ssh.clone());
         if next_cmd == &prev_cmd && next_fwd == &prev_fwd && next_fwd_ssh == prev_fwd_ssh {
             return Ok(false);

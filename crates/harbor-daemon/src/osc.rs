@@ -66,7 +66,13 @@ struct OscPerformer {
 }
 
 impl Perform for OscPerformer {
-    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
         if !ignore && intermediates == b"?" && matches!(action, 'h' | 'l') {
             let enter = action == 'h';
             for sub in params.iter() {
@@ -444,7 +450,8 @@ mod tests {
             }]
         );
 
-        let events = scanner.advance(b"\x1b]9;Waiting for permission to write;input incomplete\x07");
+        let events =
+            scanner.advance(b"\x1b]9;Waiting for permission to write;input incomplete\x07");
         assert_eq!(
             events,
             vec![OscEvent::Notify {

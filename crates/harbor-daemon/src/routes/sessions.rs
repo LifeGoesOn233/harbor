@@ -12,9 +12,9 @@ use harbor_core::config::load_project_config;
 use harbor_core::discovery::discover_project_repos;
 use harbor_core::preset::builtin_presets;
 use harbor_protocol::{
-    AgentHookRequest, CreateSessionRequest, NodeCreateSessionRequest, NodeRef,
-    PasteSessionRequest, PortForwardSpec, ProcessState, Project, RestartSessionRequest,
-    SessionCapabilities, SessionSummary, UpdateSessionRequest, WsServerEvent,
+    AgentHookRequest, CreateSessionRequest, NodeCreateSessionRequest, NodeRef, PasteSessionRequest,
+    PortForwardSpec, ProcessState, Project, RestartSessionRequest, SessionCapabilities,
+    SessionSummary, UpdateSessionRequest, WsServerEvent,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -52,8 +52,7 @@ pub(super) struct ResolvedSessionTarget {
 
 impl From<SessionSummary> for ResolvedSessionTarget {
     fn from(s: SessionSummary) -> Self {
-        let capabilities =
-            SessionCapabilities::for_target(&s.node, s.forward_ssh_host.as_deref());
+        let capabilities = SessionCapabilities::for_target(&s.node, s.forward_ssh_host.as_deref());
         Self {
             id: s.id,
             project_id: s.project_id,
@@ -280,6 +279,8 @@ pub(super) async fn spawn_resolved_session(
             if trimmed.is_empty() {
                 (true, None)
             } else {
+                harbor_core::ssh_config::parse_ssh_target(trimmed)
+                    .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "invalid_ssh_target", msg))?;
                 (false, Some(trimmed.to_string()))
             }
         }
@@ -287,6 +288,10 @@ pub(super) async fn spawn_resolved_session(
     };
 
     let requested_node = req.node.as_ref().map(normalize_node_ref);
+    if let Some(NodeRef::Ssh { ref ssh_host }) = requested_node {
+        harbor_core::ssh_config::parse_ssh_target(ssh_host)
+            .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "invalid_ssh_target", msg))?;
+    }
 
     let (node, raw_path, mut commands, mut forwards, mut forward_ssh_host) = match raw_root {
         Some(path) => (
@@ -471,6 +476,10 @@ pub(super) async fn spawn_resolved_session(
             summary.node = NodeRef::RemoteDaemon {
                 endpoint: norm.clone(),
             };
+            if let Some(ref fwd_host) = forward_ssh_host {
+                harbor_core::ssh_config::parse_ssh_target(fwd_host)
+                    .map_err(|msg| api_err(StatusCode::BAD_REQUEST, "invalid_ssh_target", msg))?;
+            }
             summary.forward_ssh_host = forward_ssh_host.clone();
             summary.capabilities =
                 SessionCapabilities::for_target(&summary.node, summary.forward_ssh_host.as_deref());
@@ -623,8 +632,13 @@ pub(super) async fn stop_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<SessionSummary>, ApiErr> {
-    let uuid = Uuid::parse_str(&id)
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    let uuid = Uuid::parse_str(&id).map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "Invalid session UUID",
+        )
+    })?;
     let mut summary = resolve_session_summary(&state, &id).await?;
     let (_, final_snapshot) = kill_live_session(&state, uuid).await?;
     record_stopped(&state, &mut summary, final_snapshot).await?;
@@ -639,8 +653,13 @@ pub(super) async fn restart_session(
     AxumPath(id): AxumPath<String>,
     body: Option<Json<RestartSessionRequest>>,
 ) -> Result<Json<SessionSummary>, ApiErr> {
-    let uuid = Uuid::parse_str(&id)
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    let uuid = Uuid::parse_str(&id).map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "Invalid session UUID",
+        )
+    })?;
     let mut prev = resolve_session_summary(&state, &id).await?;
     let project = state
         .get_project(&prev.project_id)
@@ -738,9 +757,7 @@ pub(super) async fn update_session(
             .await
             .map_err(|msg| api_err(StatusCode::INTERNAL_SERVER_ERROR, "db_error", msg))?;
         if let Ok(uuid) = Uuid::parse_str(&id) {
-            let _ = state
-                .local_core
-                .rename_session(uuid, title.clone(), true);
+            let _ = state.local_core.rename_session(uuid, title.clone(), true);
         }
         summary.title = title;
     }
@@ -749,13 +766,7 @@ pub(super) async fn update_session(
         if archived && let Ok(uuid) = Uuid::parse_str(&id) {
             let (_, final_snapshot) = kill_live_session(&state, uuid).await?;
             record_stopped(&state, &mut summary, final_snapshot).await?;
-        } else if state
-            .get_stored_session(&id)
-            .await
-            .ok()
-            .flatten()
-            .is_none()
-        {
+        } else if state.get_stored_session(&id).await.ok().flatten().is_none() {
             let _ = state.upsert_session(&summary).await;
         }
         let _ = state
@@ -775,8 +786,13 @@ pub(super) async fn delete_session(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiErr> {
-    let uuid = Uuid::parse_str(&id)
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    let uuid = Uuid::parse_str(&id).map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "Invalid session UUID",
+        )
+    })?;
     let stored = state.get_stored_session(&id).await.ok().flatten();
     let (killed, _) = kill_live_session(&state, uuid).await?;
     let deleted = state.delete_stored_session(&id).await.unwrap_or(false);
@@ -800,8 +816,13 @@ pub(super) async fn paste_session(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PasteSessionRequest>,
 ) -> Result<StatusCode, ApiErr> {
-    let uuid = Uuid::parse_str(&id)
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    let uuid = Uuid::parse_str(&id).map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "Invalid session UUID",
+        )
+    })?;
     match state
         .local_core
         .bracketed_paste_uuid(uuid, &req.text, req.submit)
@@ -880,7 +901,9 @@ pub(super) async fn tail_session(
 
     let client = match state.resolve_remote_client(&target.node).await {
         Ok(c) => c,
-        Err(msg) => return api_err(StatusCode::BAD_GATEWAY, "node_tail_error", msg).into_response(),
+        Err(msg) => {
+            return api_err(StatusCode::BAD_GATEWAY, "node_tail_error", msg).into_response();
+        }
     };
     let max_str = max_bytes.to_string();
     let strip_str = strip_ansi.to_string();
@@ -888,7 +911,10 @@ pub(super) async fn tail_session(
         &client,
         Method::GET,
         &format!("/node/sessions/{id}/tail"),
-        &[("max_bytes", max_str.as_str()), ("strip_ansi", strip_str.as_str())],
+        &[
+            ("max_bytes", max_str.as_str()),
+            ("strip_ansi", strip_str.as_str()),
+        ],
         &headers,
         Body::empty(),
     )
@@ -906,8 +932,13 @@ pub(super) async fn agent_hook(
             "Hook generation is required",
         ));
     }
-    let uuid = Uuid::parse_str(req.session_id.trim())
-        .map_err(|_| api_err(StatusCode::BAD_REQUEST, "invalid_id", "Invalid session UUID"))?;
+    let uuid = Uuid::parse_str(req.session_id.trim()).map_err(|_| {
+        api_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "Invalid session UUID",
+        )
+    })?;
     if state.local_core.apply_hook_uuid(uuid, &req).is_ok() {
         return Ok(StatusCode::NO_CONTENT);
     }

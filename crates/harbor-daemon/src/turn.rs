@@ -213,7 +213,8 @@ impl TurnTracker {
                 let echo = self.completed && !self.merged_echo && self.completion_source != source;
                 if self.completed && (self.bounded || echo) {
                     self.merged_echo |= echo;
-                    let refined = if let (Some(outcome), Some(result)) = (&mut f.last_turn_outcome, result)
+                    let refined = if let (Some(outcome), Some(result)) =
+                        (&mut f.last_turn_outcome, result)
                         && outcome.result == TurnResult::Finished
                         && result != outcome.result
                     {
@@ -449,7 +450,10 @@ mod tests {
         assert_eq!(exited.prev_turn, Working);
         assert_eq!(exited.next_turn, TurnState::Unknown);
         assert_eq!(exited.outcome, None);
-        assert!(t1.terminate_with_transition(sid, "p1", ProcessState::Stopped, None, 30).is_none());
+        assert!(
+            t1.terminate_with_transition(sid, "p1", ProcessState::Stopped, None, 30)
+                .is_none()
+        );
 
         let mut t2 = TurnTracker::new("gen-b".into());
         t2.observe_with_transition(sid, "p1", Working, Hook, Some("t2"), None, None, 10);

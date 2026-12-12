@@ -50,9 +50,13 @@ impl Drop for PtyUnsubGuard {
         if let Some(ep) = unsub_ep {
             let mgr = self.manager.clone();
             let sid = self.session_id;
-            let client = mgr
-                .client_for_session(sid)
-                .or_else(|| mgr.clients.lock().expect("node clients lock").get(&ep).cloned());
+            let client = mgr.client_for_session(sid).or_else(|| {
+                mgr.clients
+                    .lock()
+                    .expect("node clients lock")
+                    .get(&ep)
+                    .cloned()
+            });
             if let Some(c) = client
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
@@ -218,7 +222,10 @@ impl NodeManager {
     ) -> Arc<RemoteNodeClient> {
         let new_norm = normalize_endpoint(new_endpoint);
         let mut stale_endpoints: Vec<String> = Vec::new();
-        if let Some(ep) = old_endpoint.map(normalize_endpoint).filter(|s| !s.is_empty()) {
+        if let Some(ep) = old_endpoint
+            .map(normalize_endpoint)
+            .filter(|s| !s.is_empty())
+        {
             stale_endpoints.push(ep);
         }
         {
@@ -565,7 +572,9 @@ impl NodeManager {
             .lock()
             .expect("node clients lock")
             .iter()
-            .map(|(endpoint, client)| (endpoint.clone(), client.is_connected(), client.last_error()))
+            .map(|(endpoint, client)| {
+                (endpoint.clone(), client.is_connected(), client.last_error())
+            })
             .collect();
         statuses.sort_by(|a, b| a.0.cmp(&b.0));
         statuses
@@ -720,12 +729,7 @@ async fn run_session_binary_sender(
                     && is_input
                 {
                     drain_queued_inputs(&mut rx);
-                    emit_remote_input_error(
-                        item.err_tx.as_ref(),
-                        session_id,
-                        "remote_error",
-                        err,
-                    );
+                    emit_remote_input_error(item.err_tx.as_ref(), session_id, "remote_error", err);
                 }
             }
             Err((code, msg)) => {
@@ -759,8 +763,8 @@ mod tests {
     use axum::{Json, Router};
     use futures_util::StreamExt;
     use harbor_protocol::{
-        AgentHookRequest, ApiError, NodeRef, PROTOCOL_VERSION, SessionCapabilities,
-        TurnState, WsClientEvent, WsServerEvent,
+        AgentHookRequest, ApiError, NodeRef, PROTOCOL_VERSION, SessionCapabilities, TurnState,
+        WsClientEvent, WsServerEvent,
     };
 
     use crate::node::{NodeRuntime, NodeServerConfig};
@@ -950,10 +954,7 @@ mod tests {
 
     #[test]
     fn normalizes_endpoints_and_ws_urls() {
-        assert_eq!(
-            normalize_endpoint("10.0.0.5:4748/"),
-            "http://10.0.0.5:4748"
-        );
+        assert_eq!(normalize_endpoint("10.0.0.5:4748/"), "http://10.0.0.5:4748");
         assert_eq!(
             super::super::http_to_ws_url("https://gpu.internal:4748/", "/node/ws"),
             "wss://gpu.internal:4748/node/ws"
@@ -1087,14 +1088,21 @@ mod tests {
         async fn start_mock_node(
             sid: Uuid,
             chunks: &'static [(&'static str, u64, u64)],
-        ) -> (String, tokio::task::JoinHandle<()>, Arc<StdMutex<Vec<Option<u64>>>>) {
+        ) -> (
+            String,
+            tokio::task::JoinHandle<()>,
+            Arc<StdMutex<Vec<Option<u64>>>>,
+        ) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ep = format!("http://{}", listener.local_addr().unwrap());
             let seen_offsets = Arc::new(StdMutex::new(Vec::new()));
             let offsets_clone = seen_offsets.clone();
 
             let app = Router::new()
-                .route("/node/sessions", get(|| async { Json(Vec::<SessionSummary>::new()) }))
+                .route(
+                    "/node/sessions",
+                    get(|| async { Json(Vec::<SessionSummary>::new()) }),
+                )
                 .route(
                     "/node/ws",
                     get(move |ws: WebSocketUpgrade| {
@@ -1106,12 +1114,16 @@ mod tests {
                                     protocol_version: PROTOCOL_VERSION,
                                 })
                                 .unwrap();
-                                let _ = socket.send(axum::extract::ws::Message::Text(hello.into())).await;
+                                let _ = socket
+                                    .send(axum::extract::ws::Message::Text(hello.into()))
+                                    .await;
 
                                 while let Some(Ok(msg)) = socket.next().await {
                                     if let axum::extract::ws::Message::Text(txt) = msg
-                                        && let Ok(WsClientEvent::SubscribeSession { session_id, from_offset }) =
-                                            serde_json::from_str::<WsClientEvent>(&txt)
+                                        && let Ok(WsClientEvent::SubscribeSession {
+                                            session_id,
+                                            from_offset,
+                                        }) = serde_json::from_str::<WsClientEvent>(&txt)
                                     {
                                         offsets_clone.lock().unwrap().push(from_offset);
                                         let cursor = from_offset.unwrap_or(0);
@@ -1123,10 +1135,13 @@ mod tests {
                                             already_attached: false,
                                         })
                                         .unwrap();
-                                        let _ = socket.send(axum::extract::ws::Message::Text(sync.into())).await;
+                                        let _ = socket
+                                            .send(axum::extract::ws::Message::Text(sync.into()))
+                                            .await;
                                         for (text, _start, end) in chunks {
                                             if *end > cursor {
-                                                let frame = encode_pty_output_frame(sid, text.as_bytes());
+                                                let frame =
+                                                    encode_pty_output_frame(sid, text.as_bytes());
                                                 let _ = socket
                                                     .send(axum::extract::ws::Message::Binary(frame))
                                                     .await;
@@ -1145,7 +1160,8 @@ mod tests {
         }
 
         let (ep1, srv1, offsets1) = start_mock_node(sid, &[("BEFORE|", 0, 7)]).await;
-        let (ep2, srv2, offsets2) = start_mock_node(sid, &[("BEFORE|", 0, 7), ("AFTER", 7, 12)]).await;
+        let (ep2, srv2, offsets2) =
+            start_mock_node(sid, &[("BEFORE|", 0, 7), ("AFTER", 7, 12)]).await;
 
         let (tx, _) = broadcast::channel(8);
         let mgr = NodeManager::new(tx);
@@ -1204,7 +1220,10 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
 
         let app = Router::new()
-            .route("/node/sessions", get(|| async { Json(Vec::<SessionSummary>::new()) }))
+            .route(
+                "/node/sessions",
+                get(|| async { Json(Vec::<SessionSummary>::new()) }),
+            )
             .route(
                 "/node/ws",
                 get(|ws: WebSocketUpgrade| async move {
@@ -1214,7 +1233,9 @@ mod tests {
                             protocol_version: PROTOCOL_VERSION,
                         })
                         .unwrap();
-                        let _ = socket.send(axum::extract::ws::Message::Text(hello.into())).await;
+                        let _ = socket
+                            .send(axum::extract::ws::Message::Text(hello.into()))
+                            .await;
                         while let Some(Ok(_)) = socket.next().await {}
                     })
                 }),
@@ -1239,7 +1260,11 @@ mod tests {
             buf.push(harbor_protocol::FRAME_PTY_INPUT);
             buf.extend_from_slice(sid.as_bytes());
             buf.push(b'a' + i);
-            assert!(mgr.forward_binary_if_remote(sid, Bytes::from(buf)).await.unwrap());
+            assert!(
+                mgr.forward_binary_if_remote(sid, Bytes::from(buf))
+                    .await
+                    .unwrap()
+            );
         }
 
         mgr.shutdown_all().await;
@@ -1386,7 +1411,8 @@ mod tests {
                                 .send(axum::extract::ws::Message::Text(hello.into()))
                                 .await;
                             let _ = ws_cmd_rx.wait_for(|v| *v).await;
-                            let resync = serde_json::to_string(&WsServerEvent::ResyncRequired).unwrap();
+                            let resync =
+                                serde_json::to_string(&WsServerEvent::ResyncRequired).unwrap();
                             let _ = socket
                                 .send(axum::extract::ws::Message::Text(resync.into()))
                                 .await;
@@ -1443,11 +1469,7 @@ mod tests {
     async fn start_input_capture_node(
         sid: Uuid,
         generation: &str,
-    ) -> (
-        String,
-        tokio::task::JoinHandle<()>,
-        Arc<StdMutex<Vec<u8>>>,
-    ) {
+    ) -> (String, tokio::task::JoinHandle<()>, Arc<StdMutex<Vec<u8>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ep = format!("http://{}", listener.local_addr().unwrap());
         let received = Arc::new(StdMutex::new(Vec::<u8>::new()));

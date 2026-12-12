@@ -61,8 +61,18 @@ local_sha=$(node -e 'const c=require("node:crypto"),f=require("node:fs");process
 cp "$node_bin" "$bin_cache/v$ver/$(basename "$node_bin")"
 chmod 755 "$bin_cache/v$ver/$(basename "$node_bin")"
 
-# Build & start Docker fake-ssh container.
-docker build -t harbor-fake-ssh:test "$REPO_ROOT/tests/fixtures/fake-ssh" >/dev/null
+# Build & start Docker fake-ssh container (defaults to ubuntu:24.04 on CI; matches 22.04 locally when 24.04 is uncached).
+base_image="${HARBOR_TEST_BASE_IMAGE:-}"
+if [[ -z "$base_image" ]]; then
+  if docker image inspect ubuntu:24.04 >/dev/null 2>&1; then
+    base_image="ubuntu:24.04"
+  elif grep -q 'VERSION_ID="22.04"' /etc/os-release 2>/dev/null; then
+    base_image="ubuntu:22.04"
+  else
+    base_image="ubuntu:24.04"
+  fi
+fi
+docker build --build-arg "BASE_IMAGE=$base_image" -t harbor-fake-ssh:test "$REPO_ROOT/tests/fixtures/fake-ssh" >/dev/null
 mkdir -p "$tmp/cm" "$tmp/data"
 chmod 700 "$tmp/cm"
 ssh-keygen -t ed25519 -N "" -q -f "$tmp/id_ed25519"
@@ -91,16 +101,22 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 
-# Pick a free TCP port for the isolated Hub daemon and launch with HARBOR_NODE_BIN_DIR pointing at extracted archive.
+# Pick a free TCP port for the isolated Hub daemon and launch from a separate directory/filename
+# so current_exe() fallback cannot mask HARBOR_NODE_BIN_DIR lookup.
 hub_port=$(node -e 'const n=require("node:net"),s=n.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')
+mkdir -p "$tmp/runner" "$tmp/empty-home"
+hub_runner="$tmp/runner/harbor-hub-smoke"
+cp "$hub_bin" "$hub_runner"
+chmod 755 "$hub_runner"
 env -u HARBOR_NODE_BINARY \
+  HOME="$tmp/empty-home" \
   HARBOR_HOST=127.0.0.1 \
   HARBOR_PORT="$hub_port" \
   HARBOR_DATA_DIR="$tmp/data" \
   HARBOR_SSH_CONFIG="$tmp/ssh_config" \
   HARBOR_SSH_CONTROL_DIR="$tmp/cm" \
   HARBOR_NODE_BIN_DIR="$bin_cache" \
-  "$hub_bin" >"$tmp/hub.log" 2>&1 &
+  "$hub_runner" >"$tmp/hub.log" 2>&1 &
 daemon_pid=$!
 
 for _ in $(seq 1 40); do
@@ -125,7 +141,7 @@ sess_id=$(node -e 'console.log(JSON.parse(process.argv[1]).id)' "$sess_json")
 # Verify session output via /api/sessions/{id}/tail and verify remote binary SHA-256 matches archive binary.
 tail_ok=0
 for _ in $(seq 1 40); do
-  tail_out=$(curl -fsS "http://127.0.0.1:$hub_port/api/sessions/$sess_id/tail?lines=20" || true)
+  tail_out=$(curl -fsS "http://127.0.0.1:$hub_port/api/sessions/$sess_id/tail?max_bytes=4096&strip_ansi=true" || true)
   if [[ "$tail_out" == *"MUSL_DEPLOY_SMOKE_OK"* ]]; then
     tail_ok=1
     break

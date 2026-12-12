@@ -99,7 +99,7 @@ test("preserves DECRPM 2026 startup probe replies, debounces resize, and avoids 
     await expect
       .poll(
         async () => {
-          const r = await request.get(`${daemonUrl}/api/sessions/${probeSess.id}/tail?raw=true`);
+          const r = await request.get(`${daemonUrl}/api/sessions/${probeSess.id}/tail?max_bytes=8192&strip_ansi=false`);
           if (!r.ok()) return "";
           return ((await r.json()) as { content: string }).content;
         },

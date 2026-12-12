@@ -5,7 +5,9 @@ use harbor_protocol::{
     GitLogResponse, GitRepoRef, RepoGitStatus,
 };
 
-use super::runner::{DEFAULT_GIT_TIMEOUT, format_git_stderr, git_cmd, resolve_repo_dir, run_git_output};
+use super::runner::{
+    DEFAULT_GIT_TIMEOUT, format_git_stderr, git_cmd, resolve_repo_dir, run_git_output,
+};
 use crate::{CoreError, CoreResult};
 
 /// Collects live Git status concurrently across all discovered repos of a Project.

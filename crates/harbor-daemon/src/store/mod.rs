@@ -144,7 +144,10 @@ mod tests {
 
         let store = Store::open(&db_path).unwrap();
         let uv: i64 = store
-            .with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap())
+            .with_conn(|c| {
+                c.query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap()
+            })
             .await
             .unwrap();
         assert_eq!(uv, migrations::CURRENT_SCHEMA_VERSION);
@@ -190,7 +193,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(p.locations[0].forward_ssh_host.as_deref(), Some("bastion-gpu"));
+        assert_eq!(
+            p.locations[0].forward_ssh_host.as_deref(),
+            Some("bastion-gpu")
+        );
 
         let sid = Uuid::new_v4().to_string();
         let summary = SessionSummary {
@@ -239,7 +245,10 @@ mod tests {
         let reloaded = store.get_stored_session(&sid).await.unwrap().unwrap();
         assert_eq!(reloaded.forward_ssh_host.as_deref(), Some("bastion-gpu"));
         assert_eq!(reloaded.agent_session_id.as_deref(), Some("agent-uuid-123"));
-        assert_eq!(reloaded.parent_session_id.as_deref(), Some("parent-uuid-456"));
+        assert_eq!(
+            reloaded.parent_session_id.as_deref(),
+            Some("parent-uuid-456")
+        );
         assert_eq!(reloaded.role.as_deref(), Some("reviewer"));
         assert!(reloaded.capabilities.forwards);
         assert!(reloaded.capabilities.git);
@@ -326,7 +335,9 @@ mod tests {
         for (label, store) in [("fresh", &fresh), ("upgraded", &upgraded)] {
             let (uv, loc_fk, sess_fk, fk_violations): (i64, Vec<String>, Vec<String>, i64) = store
                 .with_conn(|c| {
-                    let uv: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+                    let uv: i64 = c
+                        .query_row("PRAGMA user_version", [], |r| r.get(0))
+                        .unwrap();
                     let loc_fk: Vec<String> = c
                         .prepare("PRAGMA foreign_key_list(project_locations)")
                         .unwrap()
@@ -348,9 +359,19 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(uv, migrations::CURRENT_SCHEMA_VERSION, "{label} user_version");
-            assert!(loc_fk.contains(&"projects".to_string()), "{label} project_locations FK");
-            assert!(sess_fk.contains(&"projects".to_string()), "{label} sessions FK");
+            assert_eq!(
+                uv,
+                migrations::CURRENT_SCHEMA_VERSION,
+                "{label} user_version"
+            );
+            assert!(
+                loc_fk.contains(&"projects".to_string()),
+                "{label} project_locations FK"
+            );
+            assert!(
+                sess_fk.contains(&"projects".to_string()),
+                "{label} sessions FK"
+            );
             assert_eq!(fk_violations, 0, "{label} foreign_key_check clean");
 
             // Inserting a session with a nonexistent project_id must fail on both fresh and upgraded DBs.
@@ -364,12 +385,27 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert!(insert_res.is_err(), "{label} must reject nonexistent project_id");
+            assert!(
+                insert_res.is_err(),
+                "{label} must reject nonexistent project_id"
+            );
         }
 
         // Valid Wave 1 data survived; orphan row was pruned safely.
-        assert!(upgraded.get_stored_session("s-keep").await.unwrap().is_some());
-        assert!(upgraded.get_stored_session("s-orphan").await.unwrap().is_none());
+        assert!(
+            upgraded
+                .get_stored_session("s-keep")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            upgraded
+                .get_stored_session("s-orphan")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

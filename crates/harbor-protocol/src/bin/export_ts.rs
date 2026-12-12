@@ -7,12 +7,11 @@ use harbor_protocol::{
     AgentHookRequest, AgentPreset, ApiError, CommandSpec, CreateSessionRequest, FsEntry,
     FsListResponse, FsPasteImageResponse, FsQuickOpenResponse, FsReadResponse, FsSearchMatch,
     FsSearchResponse, FsWriteRequest, FsWriteResponse, GitActionResponse, GitBranchEntry,
-    GitBranchesResponse,
-    GitCheckoutRequest, GitCommitEntry, GitCommitRequest, GitDiffResponse, GitDiscardRequest,
-    GitFileChange, GitFileDiffEntry, GitFileLineChangesResponse, GitFileStatusKind, GitLogResponse,
-    GitRepoRef, GitStageRequest, GitStructuredDiffResponse, GitSyncAction,
-    GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse, NodeRef,
-    NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
+    GitBranchesResponse, GitCheckoutRequest, GitCommitEntry, GitCommitRequest, GitDiffResponse,
+    GitDiscardRequest, GitFileChange, GitFileDiffEntry, GitFileLineChangesResponse,
+    GitFileStatusKind, GitLogResponse, GitRepoRef, GitStageRequest, GitStructuredDiffResponse,
+    GitSyncAction, GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse,
+    NodeRef, NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec, PortForwardStatus, Project,
     ProjectGitStatusResponse, RegisterProjectRequest, ReorderProjectsRequest, RepoGitStatus,
     RestartSessionRequest, RuntimeStatusResponse, SaveSshHostRequest, SessionCapabilities,
     SessionLocation, SessionState, SessionSummary, SessionTailResponse, SessionWorkload,
@@ -142,10 +141,16 @@ fn validate_staging_dir(staging_dir: &Path) -> io::Result<BTreeMap<String, Vec<u
     }
 
     let index_bytes = staged_files.get("index.ts").ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "staged directory is missing index.ts")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged directory is missing index.ts",
+        )
     })?;
     let index_str = std::str::from_utf8(index_bytes).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "staged index.ts is not valid UTF-8")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged index.ts is not valid UTF-8",
+        )
     })?;
 
     let mut index_stems = BTreeSet::new();
@@ -264,11 +269,8 @@ fn sync_generated_dir(staging_dir: &Path, out_dir: &Path) -> io::Result<usize> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let backup_dir = out_dir.with_file_name(format!(
-        ".generated.bak.{}.{}",
-        std::process::id(),
-        nanos
-    ));
+    let backup_dir =
+        out_dir.with_file_name(format!(".generated.bak.{}.{}", std::process::id(), nanos));
     let _backup_guard = TempDirGuard(backup_dir.clone());
     replace_dir_with_rollback(staging_dir, out_dir, &backup_dir, |from, to| {
         fs::rename(from, to)
@@ -333,12 +335,24 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         fs::create_dir_all(&out).unwrap();
 
-        fs::write(out.join("StaleType.ts"), "export type StaleType = string;\n").unwrap();
+        fs::write(
+            out.join("StaleType.ts"),
+            "export type StaleType = string;\n",
+        )
+        .unwrap();
         fs::write(out.join("KeepSame.ts"), "export type KeepSame = number;\n").unwrap();
         fs::write(out.join("UpdateMe.ts"), "export type UpdateMe = string;\n").unwrap();
 
-        fs::write(staging.join("KeepSame.ts"), "export type KeepSame = number;\n").unwrap();
-        fs::write(staging.join("UpdateMe.ts"), "export type UpdateMe = boolean;\n").unwrap();
+        fs::write(
+            staging.join("KeepSame.ts"),
+            "export type KeepSame = number;\n",
+        )
+        .unwrap();
+        fs::write(
+            staging.join("UpdateMe.ts"),
+            "export type UpdateMe = boolean;\n",
+        )
+        .unwrap();
         fs::write(staging.join("NewType.ts"), "export type NewType = null;\n").unwrap();
         fs::write(
             staging.join("index.ts"),
@@ -351,8 +365,14 @@ export type { UpdateMe } from \"./UpdateMe\";\n",
 
         let count = sync_generated_dir(&staging, &out).unwrap();
         assert_eq!(count, 3);
-        assert!(!staging.exists(), "staging directory should be removed after sync");
-        assert!(!out.join("StaleType.ts").exists(), "stale .ts file should be pruned");
+        assert!(
+            !staging.exists(),
+            "staging directory should be removed after sync"
+        );
+        assert!(
+            !out.join("StaleType.ts").exists(),
+            "stale .ts file should be pruned"
+        );
         assert_eq!(
             fs::read_to_string(out.join("UpdateMe.ts")).unwrap(),
             "export type UpdateMe = boolean;\n"
@@ -379,13 +399,28 @@ export type { UpdateMe } from \"./UpdateMe\";\n",
         fs::create_dir_all(&out).unwrap();
 
         fs::write(out.join("OldType.ts"), "export type OldType = string;\n").unwrap();
-        fs::write(out.join("index.ts"), "export type { OldType } from \"./OldType\";\n").unwrap();
-        fs::write(staging.join("RenamedType.ts"), "export type RenamedType = string;\n").unwrap();
-        fs::write(staging.join("index.ts"), "export type { RenamedType } from \"./RenamedType\";\n").unwrap();
+        fs::write(
+            out.join("index.ts"),
+            "export type { OldType } from \"./OldType\";\n",
+        )
+        .unwrap();
+        fs::write(
+            staging.join("RenamedType.ts"),
+            "export type RenamedType = string;\n",
+        )
+        .unwrap();
+        fs::write(
+            staging.join("index.ts"),
+            "export type { RenamedType } from \"./RenamedType\";\n",
+        )
+        .unwrap();
 
         let err = replace_dir_with_rollback(&staging, &out, &backup, |from, to| {
             if from == staging && to == out {
-                Err(io::Error::new(io::ErrorKind::PermissionDenied, "simulated rename failure"))
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated rename failure",
+                ))
             } else {
                 fs::rename(from, to)
             }
@@ -394,7 +429,10 @@ export type { UpdateMe } from \"./UpdateMe\";\n",
 
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(!backup.exists(), "backup directory should be rolled back");
-        assert!(out.join("OldType.ts").exists(), "previous type file must stay intact");
+        assert!(
+            out.join("OldType.ts").exists(),
+            "previous type file must stay intact"
+        );
         assert_eq!(
             fs::read_to_string(out.join("index.ts")).unwrap(),
             "export type { OldType } from \"./OldType\";\n"
@@ -412,12 +450,23 @@ export type { UpdateMe } from \"./UpdateMe\";\n",
         fs::create_dir_all(&out).unwrap();
 
         fs::write(out.join("Existing.ts"), "export type Existing = string;\n").unwrap();
-        fs::write(out.join("index.ts"), "export type { Existing } from \"./Existing\";\n").unwrap();
-        fs::write(staging.join("index.ts"), "export type { Missing } from \"./Missing\";\n").unwrap();
+        fs::write(
+            out.join("index.ts"),
+            "export type { Existing } from \"./Existing\";\n",
+        )
+        .unwrap();
+        fs::write(
+            staging.join("index.ts"),
+            "export type { Missing } from \"./Missing\";\n",
+        )
+        .unwrap();
 
         let err = sync_generated_dir(&staging, &out).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(out.join("Existing.ts").exists(), "existing bindings must stay untouched");
+        assert!(
+            out.join("Existing.ts").exists(),
+            "existing bindings must stay untouched"
+        );
         assert_eq!(
             fs::read_to_string(out.join("index.ts")).unwrap(),
             "export type { Existing } from \"./Existing\";\n"

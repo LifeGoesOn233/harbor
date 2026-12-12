@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
-import { createFixXtermRequestModePlugin } from "./vitePlugins";
+import { buildSequenceRendererHtml, createFixXtermRequestModePlugin } from "./vitePlugins";
 
 const require = createRequire(import.meta.url);
 
@@ -63,5 +65,39 @@ describe("createFixXtermRequestModePlugin", () => {
     const source = fs.readFileSync(xtermPath, "utf8");
 
     expect(() => transform.call(ctx, source, xtermPath)).toThrow(/failed to match requestMode\(\)/);
+  });
+});
+
+describe("buildSequenceRendererHtml", () => {
+  it("pins offline CSP script-src hashes without http/https/unsafe-inline and validates real assets", () => {
+    const mermaidPath = require.resolve("@mermaid-js/tiny/dist/mermaid.tiny.js");
+    const bootstrapPath = path.join(__dirname, "src/utils/sequenceRendererBootstrap.js");
+    const html = buildSequenceRendererHtml(
+      fs.readFileSync(mermaidPath, "utf8"),
+      fs.readFileSync(bootstrapPath, "utf8"),
+    );
+
+    const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
+    expect(cspMatch).not.toBeNull();
+    const csp = cspMatch![1];
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).not.toMatch(/\bhttp:/);
+    expect(csp).not.toMatch(/\bhttps:/);
+    expect(csp).not.toMatch(/script-src[^;]*'unsafe-inline'/);
+    expect(csp).not.toMatch(/script-src[^;]*'self'/);
+
+    const hashes = Array.from(csp.matchAll(/'sha256-([^']+)'/g), (m) => m[1]);
+    const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1]);
+    expect(hashes).toHaveLength(2);
+    expect(scripts).toHaveLength(2);
+    expect(hashes).toEqual(
+      scripts.map((src) => crypto.createHash("sha256").update(src, "utf8").digest("base64")),
+    );
+  });
+
+  it("rejects closing script tags inside bundled scripts", () => {
+    expect(() => buildSequenceRendererHtml("</script><script>alert(1)", "ok()")).toThrow(
+      /forbidden <\/script/,
+    );
   });
 });

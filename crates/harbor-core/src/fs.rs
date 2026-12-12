@@ -241,7 +241,11 @@ impl LocalWorkspaceFs {
                 "'{clean_rel}' exceeds raw stream limit ({MAX_STREAM_FILE_BYTES} bytes)"
             )));
         }
-        Ok((tokio::fs::File::from_std(file), len, guess_mime_type(&clean_rel)))
+        Ok((
+            tokio::fs::File::from_std(file),
+            len,
+            guess_mime_type(&clean_rel),
+        ))
     }
 
     pub async fn list_dir(&self, rel_path: &str) -> CoreResult<FsListResponse> {
@@ -313,9 +317,10 @@ impl LocalWorkspaceFs {
         let rel_owned = rel_path.to_string();
         let bytes = content.as_bytes().to_vec();
         let size = bytes.len() as u64;
-        let clean_rel = tokio::task::spawn_blocking(move || write_safe_file(&root, &rel_owned, &bytes))
-            .await
-            .map_err(std::io::Error::other)??;
+        let clean_rel =
+            tokio::task::spawn_blocking(move || write_safe_file(&root, &rel_owned, &bytes))
+                .await
+                .map_err(std::io::Error::other)??;
         Ok(FsWriteResponse {
             rel_path: clean_rel,
             size,
@@ -380,7 +385,12 @@ mod tests {
         assert!(fs_driver.read_file("leak.txt").await.is_err());
         assert!(fs_driver.open_raw_file("leak.txt").await.is_err());
         assert!(fs_driver.write_file("leak.txt", "overwrite").await.is_err());
-        assert!(fs_driver.write_file("escape_dir/new.txt", "evil").await.is_err());
+        assert!(
+            fs_driver
+                .write_file("escape_dir/new.txt", "evil")
+                .await
+                .is_err()
+        );
         assert!(fs_driver.list_dir("escape_dir").await.is_err());
         assert_eq!(
             std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
@@ -426,7 +436,10 @@ mod tests {
     #[tokio::test]
     async fn raw_files_reject_character_devices() {
         let fs = LocalWorkspaceFs::new(PathBuf::from("/dev"));
-        assert!(matches!(fs.open_raw_file("null").await, Err(CoreError::InvalidPath(_))));
+        assert!(matches!(
+            fs.open_raw_file("null").await,
+            Err(CoreError::InvalidPath(_))
+        ));
     }
 
     #[cfg(unix)]
@@ -480,7 +493,10 @@ mod tests {
         assert_eq!(guess_mime_type("videos/clip.webm"), "video/webm");
         assert_eq!(guess_mime_type("audio/bell.mp3"), "audio/mpeg");
         assert_eq!(guess_mime_type("audio/tone.wav"), "audio/wav");
-        assert_eq!(guess_mime_type("data/metrics.csv"), "text/csv; charset=utf-8");
+        assert_eq!(
+            guess_mime_type("data/metrics.csv"),
+            "text/csv; charset=utf-8"
+        );
         assert_eq!(guess_mime_type("img/hero.png"), "image/png");
         assert_eq!(guess_mime_type("bin/data.bin"), "application/octet-stream");
 

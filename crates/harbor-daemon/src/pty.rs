@@ -168,12 +168,7 @@ impl ScrollbackBuffer {
         if !plain.is_empty() {
             push_bounded_deque(&mut self.plain_buf, &mut self.plain_total_bytes, &plain);
             let mut trimmed = 0;
-            while trimmed < 3
-                && self
-                    .plain_buf
-                    .front()
-                    .is_some_and(|b| (b & 0xC0) == 0x80)
-            {
+            while trimmed < 3 && self.plain_buf.front().is_some_and(|b| (b & 0xC0) == 0x80) {
                 self.plain_buf.pop_front();
                 trimmed += 1;
             }
@@ -562,10 +557,8 @@ impl PtyManager {
                         Ok(n) => {
                             let chunk = Bytes::copy_from_slice(&buf[..n]);
                             {
-                                let mut sb = reader_session
-                                    .scrollback
-                                    .lock()
-                                    .expect("scrollback lock");
+                                let mut sb =
+                                    reader_session.scrollback.lock().expect("scrollback lock");
                                 sb.push(&buf[..n]);
                                 let _ = reader_session.output_tx.send(chunk);
                             }
@@ -684,7 +677,13 @@ impl PtyManager {
             let map = self.sessions.lock().expect("sessions map lock");
             map.get(&id).cloned()?
         };
-        let is_running = session.meta.lock().expect("meta lock").tracker.facts.process
+        let is_running = session
+            .meta
+            .lock()
+            .expect("meta lock")
+            .tracker
+            .facts
+            .process
             == ProcessState::Running;
         // Append+broadcast uses this same lock, so no chunk is both replayed and received live.
         let sb = session.scrollback.lock().expect("scrollback lock");
@@ -1098,7 +1097,10 @@ fn osc_title_allowed(workload: SessionWorkload, explicit: bool) -> bool {
 }
 
 fn resolve_cwd(project_root: &Path, cwd_rel: Option<&str>) -> Result<PathBuf, String> {
-    let Some(rel) = cwd_rel.map(str::trim).filter(|s| !s.is_empty() && *s != ".") else {
+    let Some(rel) = cwd_rel
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    else {
         return Ok(project_root.to_path_buf());
     };
     let mut sub = PathBuf::new();
@@ -1217,7 +1219,10 @@ mod tests {
         manager.write_input(id, b"\x1b[B").await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         // Raw PTY I/O must NOT increment facts.seq or broadcast SessionStateChanged!
-        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
         let snapshot = manager.list_sessions(None).remove(0);
         let f = snapshot.facts;
         assert_eq!(f.seq, seq_before_activity_check);
@@ -1255,7 +1260,10 @@ mod tests {
         let second = spawn("/bin/sh", &["-c", "read line; exit 7"]).facts;
         assert_ne!(first.generation, second.generation);
         manager.apply_hook_state(id, &hook).unwrap();
-        assert_eq!(manager.list_sessions(None)[0].facts.turn, TurnState::Unknown);
+        assert_eq!(
+            manager.list_sessions(None)[0].facts.turn,
+            TurnState::Unknown
+        );
         manager.write_input(id, b"exit\r").await.unwrap();
         let exited = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -1372,17 +1380,23 @@ mod tests {
             title: None,
         };
 
-        manager.apply_hook_state(id, &working(&first.generation, "t1")).unwrap();
+        manager
+            .apply_hook_state(id, &working(&first.generation, "t1"))
+            .unwrap();
         let t_w1 = trans_rx.recv().await.unwrap();
         assert_eq!(t_w1.next_turn, TurnState::Working);
         assert_eq!(t_w1.outcome, None);
 
-        manager.apply_hook_state(id, &ended_failed(&first.generation, "t1")).unwrap();
+        manager
+            .apply_hook_state(id, &ended_failed(&first.generation, "t1"))
+            .unwrap();
         let t_e1 = trans_rx.recv().await.unwrap();
         assert_eq!(t_e1.next_turn, TurnState::Ended);
         assert_eq!(t_e1.outcome.as_ref().unwrap().result, TurnResult::Failed);
 
-        manager.apply_hook_state(id, &working(&first.generation, "t2")).unwrap();
+        manager
+            .apply_hook_state(id, &working(&first.generation, "t2"))
+            .unwrap();
         let t_w2 = trans_rx.recv().await.unwrap();
         assert_eq!(t_w2.next_turn, TurnState::Working);
         assert_eq!(t_w2.outcome, None);
@@ -1395,7 +1409,9 @@ mod tests {
         assert_eq!(t_stop.exit_code, None);
 
         let second = spawn("/bin/sh", &["-c", "sleep 0.05; exit 7"]).facts;
-        manager.apply_hook_state(id, &working(&second.generation, "t3")).unwrap();
+        manager
+            .apply_hook_state(id, &working(&second.generation, "t3"))
+            .unwrap();
         let _ = trans_rx.recv().await.unwrap();
         let t_exit = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -1456,7 +1472,10 @@ mod tests {
         .await
         .unwrap();
 
-        let err = manager.bracketed_paste(id, "hello", true).await.unwrap_err();
+        let err = manager
+            .bracketed_paste(id, "hello", true)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, PtyWriteError::Closed | PtyWriteError::Io(_)),
             "unexpected error: {err:?}"

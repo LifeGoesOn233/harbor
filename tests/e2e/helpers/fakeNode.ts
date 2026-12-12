@@ -27,11 +27,32 @@ function resolveOptionalHostBinary(name: string): string | null {
   }
 }
 
+function resolveDockerBaseImage(): string {
+  const override = process.env.HARBOR_TEST_BASE_IMAGE?.trim();
+  if (override) return override;
+  try {
+    execFileSync("docker", ["image", "inspect", "ubuntu:24.04"], { stdio: "ignore" });
+    return "ubuntu:24.04";
+  } catch {
+    try {
+      const osRelease = fs.readFileSync("/etc/os-release", "utf8");
+      if (/\bVERSION_ID="22\.04"/.test(osRelease)) {
+        return "ubuntu:22.04";
+      }
+    } catch {
+      // Fall through to default CI base image.
+    }
+    return "ubuntu:24.04";
+  }
+}
+
 export async function startFakeNode(): Promise<FakeNodeInstance> {
   const fixtureDir = path.join(repoRoot, "tests", "fixtures", "fake-node");
-  execFileSync("docker", ["build", "-t", "harbor-fake-node:test", fixtureDir], {
-    stdio: "pipe",
-  });
+  execFileSync(
+    "docker",
+    ["build", "--build-arg", `BASE_IMAGE=${resolveDockerBaseImage()}`, "-t", "harbor-fake-node:test", fixtureDir],
+    { stdio: "pipe" },
+  );
 
   const daemonBin = resolveBinary("harbor-daemon");
   const cliBin = resolveBinary("harbor");

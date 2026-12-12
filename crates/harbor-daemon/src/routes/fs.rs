@@ -143,7 +143,9 @@ pub(super) async fn paste_session_image(
                 .to_string();
             let raw = to_bytes(body, MAX_RAW_FILE_BYTES + 4096)
                 .await
-                .map_err(|e| api_err(StatusCode::BAD_REQUEST, "paste_image_error", e.to_string()))?;
+                .map_err(|e| {
+                    api_err(StatusCode::BAD_REQUEST, "paste_image_error", e.to_string())
+                })?;
             state
                 .local_core
                 .fs_paste_image(&target.id, &content_type, &raw)
@@ -239,7 +241,11 @@ pub(super) async fn search_session_files(
             .map(|r| Json(r).into_response()),
         node => {
             let client = resolve_remote_or_err(&state, node).await?;
-            let cs = if query.case_sensitive { "true" } else { "false" };
+            let cs = if query.case_sensitive {
+                "true"
+            } else {
+                "false"
+            };
             let rx = if query.regex { "true" } else { "false" };
             let limit_str = limit.to_string();
             Ok(forward_to_node(

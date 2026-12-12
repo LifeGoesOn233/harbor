@@ -73,7 +73,10 @@ impl SshBootstrapManager {
             .clone()
     }
 
-    pub async fn endpoint_for_host(&self, ssh_host: &str) -> Option<(String, Arc<RemoteNodeClient>)> {
+    pub async fn endpoint_for_host(
+        &self,
+        ssh_host: &str,
+    ) -> Option<(String, Arc<RemoteNodeClient>)> {
         let active = self.active.lock().await;
         if let Some(entry) = active.get(ssh_host)
             && entry.alive.load(Ordering::Acquire)
@@ -124,10 +127,9 @@ impl SshBootstrapManager {
                 return res;
             }
             if rx.changed().await.is_err() {
-                return rx
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| Err(format!("SSH bootstrap task aborted for '{ssh_host}'")));
+                return rx.borrow().clone().unwrap_or_else(|| {
+                    Err(format!("SSH bootstrap task aborted for '{ssh_host}'"))
+                });
             }
         }
     }
@@ -145,141 +147,142 @@ impl SshBootstrapManager {
     fn ensure_node_inner(self, ssh_host: String) -> BoxedBootstrapFuture {
         Box::pin(async move {
             let ssh_host = ssh_host.as_str();
-        // Fast path when tunnel and client are already healthy.
-        {
-            let active = self.active.lock().await;
-            if let Some(entry) = active.get(ssh_host)
-                && entry.alive.load(Ordering::Acquire)
-                && entry.client.is_connected()
+            // Fast path when tunnel and client are already healthy.
             {
-                return Ok((entry.endpoint.clone(), entry.client.clone()));
-            }
-        }
-
-        let lock = self.host_lock(ssh_host).await;
-        let _guard = lock.lock().await;
-
-        // Re-check under single-flight lock after acquiring it.
-        let prev_endpoint = {
-            let mut active = self.active.lock().await;
-            if let Some(entry) = active.get(ssh_host)
-                && entry.alive.load(Ordering::Acquire)
-                && entry.client.is_connected()
-            {
-                return Ok((entry.endpoint.clone(), entry.client.clone()));
-            }
-            active.remove(ssh_host).map(|mut old| {
-                old.client.mark_disconnected();
-                old.alive.store(false, Ordering::Release);
-                if let Some(tx) = old.tunnel_stop_tx.take() {
-                    let _ = tx.send(());
+                let active = self.active.lock().await;
+                if let Some(entry) = active.get(ssh_host)
+                    && entry.alive.load(Ordering::Acquire)
+                    && entry.client.is_connected()
+                {
+                    return Ok((entry.endpoint.clone(), entry.client.clone()));
                 }
-                old.endpoint
-            })
-        };
-
-        let probe = probe_remote_host(ssh_host).await?;
-        let target_ver = env!("CARGO_PKG_VERSION");
-
-        let (remote_port, auth_token) = if let (Some(port), Some(ver), Some(tok)) = (
-            probe.live_port,
-            probe.live_ver.as_deref(),
-            probe.live_token.as_deref(),
-        ) && ver == target_ver
-            && !tok.trim().is_empty()
-        {
-            tracing::info!(
-                ssh_host,
-                port,
-                version = ver,
-                "Reusing live compatible harbor-node over SSH"
-            );
-            (port, tok.trim().to_string())
-        } else {
-            if !probe.bin_exists {
-                let local_bin = resolve_local_node_binary(&probe.os, &probe.arch, target_ver)?;
-                upload_node_binary(ssh_host, &local_bin, &probe.bin_dir, &probe.bin_path).await?;
             }
-            let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-            launch_remote_node(ssh_host, &probe.bin_path, &probe.data_dir, &generated).await?
-        };
 
-        let local_port = reserve_loopback_port()?;
-        let mut tunnel = spawn_control_tunnel(ssh_host, local_port, remote_port)?;
-        let endpoint = format!("http://127.0.0.1:{local_port}");
+            let lock = self.host_lock(ssh_host).await;
+            let _guard = lock.lock().await;
 
-        if let Err(err) = wait_for_node_health(&mut tunnel, &endpoint).await {
-            let _ = tunnel.kill().await;
-            return Err(err);
-        }
+            // Re-check under single-flight lock after acquiring it.
+            let prev_endpoint = {
+                let mut active = self.active.lock().await;
+                if let Some(entry) = active.get(ssh_host)
+                    && entry.alive.load(Ordering::Acquire)
+                    && entry.client.is_connected()
+                {
+                    return Ok((entry.endpoint.clone(), entry.client.clone()));
+                }
+                active.remove(ssh_host).map(|mut old| {
+                    old.client.mark_disconnected();
+                    old.alive.store(false, Ordering::Release);
+                    if let Some(tx) = old.tunnel_stop_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    old.endpoint
+                })
+            };
 
-        let client = self.nodes.rebind_ssh_host_endpoint(
-            ssh_host,
-            prev_endpoint.as_deref(),
-            &endpoint,
-            Some(auth_token),
-        );
+            let probe = probe_remote_host(ssh_host).await?;
+            let target_ver = env!("CARGO_PKG_VERSION");
 
-        let ws_deadline = Instant::now() + Duration::from_secs(6);
-        while !client.is_ready() {
-            if let Some(err) = client.last_error()
-                && Instant::now() >= ws_deadline
+            let (remote_port, auth_token) = if let (Some(port), Some(ver), Some(tok)) = (
+                probe.live_port,
+                probe.live_ver.as_deref(),
+                probe.live_token.as_deref(),
+            ) && ver == target_ver
+                && !tok.trim().is_empty()
             {
+                tracing::info!(
+                    ssh_host,
+                    port,
+                    version = ver,
+                    "Reusing live compatible harbor-node over SSH"
+                );
+                (port, tok.trim().to_string())
+            } else {
+                if !probe.bin_exists {
+                    let local_bin = resolve_local_node_binary(&probe.os, &probe.arch, target_ver)?;
+                    upload_node_binary(ssh_host, &local_bin, &probe.bin_dir, &probe.bin_path)
+                        .await?;
+                }
+                let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                launch_remote_node(ssh_host, &probe.bin_path, &probe.data_dir, &generated).await?
+            };
+
+            let local_port = reserve_loopback_port()?;
+            let mut tunnel = spawn_control_tunnel(ssh_host, local_port, remote_port)?;
+            let endpoint = format!("http://127.0.0.1:{local_port}");
+
+            if let Err(err) = wait_for_node_health(&mut tunnel, &endpoint).await {
                 let _ = tunnel.kill().await;
-                self.nodes.remove_client(&endpoint).await;
-                return Err(format!("SSH node WebSocket handshake failed: {err}"));
+                return Err(err);
             }
-            if Instant::now() >= ws_deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
 
-        let alive = Arc::new(AtomicBool::new(true));
-        let (tunnel_stop_tx, tunnel_stop_rx) = oneshot::channel();
-        self.active.lock().await.insert(
-            ssh_host.to_string(),
-            BootstrappedNode {
-                endpoint: endpoint.clone(),
-                client: client.clone(),
-                alive: alive.clone(),
-                tunnel_stop_tx: Some(tunnel_stop_tx),
-            },
-        );
+            let client = self.nodes.rebind_ssh_host_endpoint(
+                ssh_host,
+                prev_endpoint.as_deref(),
+                &endpoint,
+                Some(auth_token),
+            );
 
-        // Supervise control tunnel lifecycle; rebuild automatically if dropped unexpectedly.
-        let mgr = self.clone();
-        let watch_host = ssh_host.to_string();
-        let watch_ep = endpoint.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tunnel.wait() => {
-                    alive.store(false, Ordering::Release);
-                    mgr.nodes.mark_endpoint_disconnected(&watch_ep);
-                    let mut remove_ep = false;
-                    {
-                        let mut active = mgr.active.lock().await;
-                        if let Some(cur) = active.get(&watch_host)
-                            && cur.endpoint == watch_ep
-                        {
-                            active.remove(&watch_host);
-                            remove_ep = true;
-                        }
-                    }
-                    if remove_ep {
-                        tracing::warn!(ssh_host = %watch_host, endpoint = %watch_ep, "SSH control tunnel exited unexpectedly; scheduling reconnect");
-                        if let Err(err) = mgr.ensure_node(&watch_host).await {
-                            tracing::warn!(ssh_host = %watch_host, "SSH control tunnel reconnect failed: {err}");
-                        }
-                    }
-                }
-                _ = tunnel_stop_rx => {
-                    alive.store(false, Ordering::Release);
-                    mgr.nodes.mark_endpoint_disconnected(&watch_ep);
+            let ws_deadline = Instant::now() + Duration::from_secs(6);
+            while !client.is_ready() {
+                if let Some(err) = client.last_error()
+                    && Instant::now() >= ws_deadline
+                {
                     let _ = tunnel.kill().await;
+                    self.nodes.remove_client(&endpoint).await;
+                    return Err(format!("SSH node WebSocket handshake failed: {err}"));
                 }
+                if Instant::now() >= ws_deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-        });
+
+            let alive = Arc::new(AtomicBool::new(true));
+            let (tunnel_stop_tx, tunnel_stop_rx) = oneshot::channel();
+            self.active.lock().await.insert(
+                ssh_host.to_string(),
+                BootstrappedNode {
+                    endpoint: endpoint.clone(),
+                    client: client.clone(),
+                    alive: alive.clone(),
+                    tunnel_stop_tx: Some(tunnel_stop_tx),
+                },
+            );
+
+            // Supervise control tunnel lifecycle; rebuild automatically if dropped unexpectedly.
+            let mgr = self.clone();
+            let watch_host = ssh_host.to_string();
+            let watch_ep = endpoint.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tunnel.wait() => {
+                        alive.store(false, Ordering::Release);
+                        mgr.nodes.mark_endpoint_disconnected(&watch_ep);
+                        let mut remove_ep = false;
+                        {
+                            let mut active = mgr.active.lock().await;
+                            if let Some(cur) = active.get(&watch_host)
+                                && cur.endpoint == watch_ep
+                            {
+                                active.remove(&watch_host);
+                                remove_ep = true;
+                            }
+                        }
+                        if remove_ep {
+                            tracing::warn!(ssh_host = %watch_host, endpoint = %watch_ep, "SSH control tunnel exited unexpectedly; scheduling reconnect");
+                            if let Err(err) = mgr.ensure_node(&watch_host).await {
+                                tracing::warn!(ssh_host = %watch_host, "SSH control tunnel reconnect failed: {err}");
+                            }
+                        }
+                    }
+                    _ = tunnel_stop_rx => {
+                        alive.store(false, Ordering::Release);
+                        mgr.nodes.mark_endpoint_disconnected(&watch_ep);
+                        let _ = tunnel.kill().await;
+                    }
+                }
+            });
 
             Ok((endpoint, client))
         })
@@ -318,14 +321,15 @@ impl SshBootstrapManager {
     }
 }
 
-fn build_base_ssh_command(ssh_host: &str) -> Command {
+fn build_base_ssh_command(ssh_host: &str) -> Result<Command, String> {
+    let target_args = ssh_target_cli_args(ssh_host)?;
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
         .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"])
         .args(ssh_control_args())
-        .args(ssh_target_cli_args(ssh_host))
+        .args(target_args)
         .kill_on_drop(true);
-    cmd
+    Ok(cmd)
 }
 
 async fn probe_remote_host(ssh_host: &str) -> Result<RemoteProbe, String> {
@@ -372,7 +376,7 @@ printf 'UNAME_S=%s\nUNAME_M=%s\nBIN_DIR=%s\nBIN_PATH=%s\nDATA_DIR=%s\nBIN_EXISTS
 "#
     );
 
-    let mut cmd = build_base_ssh_command(ssh_host);
+    let mut cmd = build_base_ssh_command(ssh_host)?;
     cmd.arg(&script)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -528,7 +532,7 @@ async fn upload_node_binary(
         shell_quote(remote_bin_path),
         shell_quote(remote_bin_path),
     );
-    let mut cmd = build_base_ssh_command(ssh_host);
+    let mut cmd = build_base_ssh_command(ssh_host)?;
     cmd.arg(&script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -651,7 +655,7 @@ exit 1"#,
         ver = target_ver,
     );
 
-    let mut cmd = build_base_ssh_command(ssh_host);
+    let mut cmd = build_base_ssh_command(ssh_host)?;
     cmd.arg(&script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -695,9 +699,10 @@ exit 1"#,
         }
     }
 
-    let manifest = serde_json::from_str::<crate::lock::DaemonManifest>(json_buf.trim()).map_err(
-        |e| format!("Invalid remote daemon.json from '{ssh_host}': {e} (output: {stdout})"),
-    )?;
+    let manifest =
+        serde_json::from_str::<crate::lock::DaemonManifest>(json_buf.trim()).map_err(|e| {
+            format!("Invalid remote daemon.json from '{ssh_host}': {e} (output: {stdout})")
+        })?;
     let tok = resolved_token
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| token.to_string());
@@ -719,13 +724,10 @@ fn spawn_control_tunnel(
     remote_port: u16,
 ) -> Result<Child, String> {
     let spec = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+    let forward_args = build_ssh_forward_args(&spec, ssh_host, ssh_config_path().as_deref())?;
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
-        .args(build_ssh_forward_args(
-            &spec,
-            ssh_host,
-            ssh_config_path().as_deref(),
-        ))
+        .args(forward_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

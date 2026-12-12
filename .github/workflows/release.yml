@@ -10,6 +10,57 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify workspace version consistency
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            node scripts/check-versions.mjs --tag "$GITHUB_REF_NAME"
+          else
+            node scripts/check-versions.mjs
+          fi
+
+      - name: Check Rust formatting, unit tests, and clippy
+        run: |
+          cargo fmt --check
+          cargo test
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Verify ts-rs generated bindings are up to date
+        run: |
+          cargo run -p harbor-protocol --bin export-ts
+          if [ -n "$(git status --porcelain -- apps/web/src/generated)" ]; then
+            git status --short -- apps/web/src/generated
+            git diff -- apps/web/src/generated
+            exit 1
+          fi
+
+      - name: Install Linux GI bindings and run frontend/desktop checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-glib-2.0
+          pnpm install --frozen-lockfile
+          pnpm test:unit
+          pnpm test:desktop
+          pnpm check:e2e
+
   build:
     strategy:
       fail-fast: false
@@ -59,6 +110,10 @@ jobs:
         run: |
           TAG="$(sed -n 's/^version = "\(.*\)"/v\1/p' Cargo.toml | head -1)"
           bash scripts/package-release.sh "$TAG" '${{ matrix.target }}' release-out
+
+      - name: Install Linux OS dependencies for Electron smoke
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright install-deps chromium
 
       - name: Smoke-test the extracted Linux release
         if: runner.os == 'Linux'
@@ -134,7 +189,7 @@ jobs:
           path: release-out/*
 
   publish:
-    needs: [build, build-node-musl]
+    needs: [verify, build, build-node-musl]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

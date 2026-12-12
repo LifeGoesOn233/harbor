@@ -4,7 +4,11 @@ use uuid::Uuid;
 #[cfg(test)]
 pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
-pub fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, rusqlite::Error> {
+pub fn table_has_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+) -> Result<bool, rusqlite::Error> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let cols: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?

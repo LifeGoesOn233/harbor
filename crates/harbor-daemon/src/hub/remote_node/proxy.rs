@@ -78,8 +78,8 @@ pub async fn forward_to_node(
         }
     };
 
-    let status = StatusCode::from_u16(upstream.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut out = Response::builder().status(status);
     for name in FORWARDED_RESPONSE_HEADERS {
         if let Some(val) = upstream.headers().get(name.as_str())

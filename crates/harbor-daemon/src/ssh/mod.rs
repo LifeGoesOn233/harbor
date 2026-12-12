@@ -50,7 +50,7 @@ pub fn build_ssh_forward_args(
     spec_arg: &str,
     ssh_host: &str,
     config_path: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut args = vec![
         "-N".to_string(),
         "-o".to_string(),
@@ -70,8 +70,8 @@ pub fn build_ssh_forward_args(
     }
     args.push("-L".to_string());
     args.push(spec_arg.to_string());
-    args.extend(ssh_target_cli_args(ssh_host));
-    args
+    args.extend(ssh_target_cli_args(ssh_host)?);
+    Ok(args)
 }
 
 pub fn format_ssh_stderr_hint(stderr_text: &str, context: &str) -> String {
@@ -92,7 +92,9 @@ pub fn format_ssh_stderr_hint(stderr_text: &str, context: &str) -> String {
             "{context}: network unreachable or sshd port refused/timed out. Details: {stderr_text}"
         )
     } else if lower.contains("host key verification failed") {
-        format!("{context}: host key verification failed (check known_hosts). Details: {stderr_text}")
+        format!(
+            "{context}: host key verification failed (check known_hosts). Details: {stderr_text}"
+        )
     } else {
         format!("{context}: {stderr_text}")
     }
@@ -129,13 +131,19 @@ mod tests {
             "127.0.0.1:18080:127.0.0.1:8080",
             "fake-gpu",
             Some("/tmp/test-ssh-config"),
-        );
+        )
+        .unwrap();
         assert!(args.contains(&"ControlMaster=no".to_string()));
         assert!(args.contains(&"ControlPath=none".to_string()));
         let f_pos = args.iter().position(|a| a == "-F").unwrap();
         assert_eq!(args[f_pos + 1], "/tmp/test-ssh-config");
         let l_pos = args.iter().position(|a| a == "-L").unwrap();
         assert_eq!(args[l_pos + 1], "127.0.0.1:18080:127.0.0.1:8080");
+        assert_eq!(args[args.len() - 2], "--");
         assert_eq!(args.last().unwrap(), "fake-gpu");
+
+        assert!(
+            build_ssh_forward_args("127.0.0.1:1:127.0.0.1:2", "-oProxyCommand=id", None).is_err()
+        );
     }
 }

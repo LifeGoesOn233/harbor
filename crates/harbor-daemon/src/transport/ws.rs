@@ -5,8 +5,8 @@ use axum::extract::ws::{Message, WebSocket};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use harbor_protocol::{
-    FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_RESIZE, NodeRef, PROTOCOL_VERSION,
-    WsClientEvent, WsServerEvent,
+    FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, FRAME_PTY_RESIZE, NodeRef, PROTOCOL_VERSION, WsClientEvent,
+    WsServerEvent,
 };
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
@@ -44,7 +44,11 @@ async fn resolve_ws_remote_client(hub: &AppState, uuid: Uuid) -> Option<Arc<Remo
     if let Some(client) = hub.nodes.client_for_session(uuid) {
         return Some(client);
     }
-    let stored = hub.get_stored_session(&uuid.to_string()).await.ok().flatten()?;
+    let stored = hub
+        .get_stored_session(&uuid.to_string())
+        .await
+        .ok()
+        .flatten()?;
     if matches!(stored.node, NodeRef::Local) {
         return None;
     }
@@ -81,7 +85,10 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
             match events_rx.recv().await {
                 Ok(evt) => {
                     if let Ok(text) = serde_json::to_string(&evt)
-                        && events_out_tx.send(Message::Text(text.into())).await.is_err()
+                        && events_out_tx
+                            .send(Message::Text(text.into()))
+                            .await
+                            .is_err()
                     {
                         break;
                     }
@@ -92,7 +99,10 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
                         "WebSocket client lagged behind broadcast events; requesting resync"
                     );
                     if let Ok(text) = serde_json::to_string(&WsServerEvent::ResyncRequired)
-                        && events_out_tx.send(Message::Text(text.into())).await.is_err()
+                        && events_out_tx
+                            .send(Message::Text(text.into()))
+                            .await
+                            .is_err()
                     {
                         break;
                     }
@@ -127,13 +137,18 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
                                 if let Some(sub) = core.subscribe_pty_from(uuid, from_offset) {
                                     // Always emit cursor/snapshot bounds before streaming bytes so both
                                     // Hub->Node peers and browser panes isolate historical replay accurately.
-                                    if let Ok(sync_txt) = serde_json::to_string(&WsServerEvent::PtySync {
-                                        session_id: session_id.clone(),
-                                        start_offset: sub.start_offset,
-                                        end_offset: sub.end_offset,
-                                        reset: sub.reset,
-                                        already_attached: sub.already_attached,
-                                    }) && out_tx.send(Message::Text(sync_txt.into())).await.is_err()
+                                    if let Ok(sync_txt) =
+                                        serde_json::to_string(&WsServerEvent::PtySync {
+                                            session_id: session_id.clone(),
+                                            start_offset: sub.start_offset,
+                                            end_offset: sub.end_offset,
+                                            reset: sub.reset,
+                                            already_attached: sub.already_attached,
+                                        })
+                                        && out_tx
+                                            .send(Message::Text(sync_txt.into()))
+                                            .await
+                                            .is_err()
                                     {
                                         break;
                                     }
@@ -153,23 +168,24 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
                                 {
                                     if let Some((start_offset, end_offset, reset, already_attached)) =
                                         sub.initial_sync
-                                        && let Ok(sync_txt) = serde_json::to_string(&WsServerEvent::PtySync {
-                                            session_id: session_id.clone(),
-                                            start_offset,
-                                            end_offset,
-                                            reset,
-                                            already_attached,
-                                        })
-                                        && out_tx.send(Message::Text(sync_txt.into())).await.is_err()
+                                        && let Ok(sync_txt) =
+                                            serde_json::to_string(&WsServerEvent::PtySync {
+                                                session_id: session_id.clone(),
+                                                start_offset,
+                                                end_offset,
+                                                reset,
+                                                already_attached,
+                                            })
+                                        && out_tx
+                                            .send(Message::Text(sync_txt.into()))
+                                            .await
+                                            .is_err()
                                     {
                                         break;
                                     }
                                     let sub_tx = out_tx.clone();
                                     let handle = tokio::spawn(forward_remote_pty_events(
-                                        uuid,
-                                        session_id,
-                                        sub,
-                                        sub_tx,
+                                        uuid, session_id, sub, sub_tx,
                                     ));
                                     pty_subs.insert(uuid, handle);
                                 }
@@ -196,12 +212,22 @@ pub async fn serve_ws(socket: WebSocket, core: NodeCore, hub: Option<AppState>) 
                                 Err(PtyWriteError::NotFound) => false,
                                 Err(err @ (PtyWriteError::QueueFull | PtyWriteError::Timeout)) => {
                                     tracing::warn!(session_id = %uuid, %err, "Local PTY input queue saturated");
-                                    emit_pty_input_error(&out_tx, uuid, "queue_full", err.to_string());
+                                    emit_pty_input_error(
+                                        &out_tx,
+                                        uuid,
+                                        "queue_full",
+                                        err.to_string(),
+                                    );
                                     true
                                 }
                                 Err(err @ (PtyWriteError::Closed | PtyWriteError::Io(_))) => {
                                     tracing::warn!(session_id = %uuid, %err, "Local PTY input rejected");
-                                    emit_pty_input_error(&out_tx, uuid, "pty_write_error", err.to_string());
+                                    emit_pty_input_error(
+                                        &out_tx,
+                                        uuid,
+                                        "pty_write_error",
+                                        err.to_string(),
+                                    );
                                     true
                                 }
                             },
@@ -448,12 +474,7 @@ mod tests {
     #[tokio::test]
     async fn lagged_broadcast_emits_resync_required_and_keeps_streaming() {
         let (events_tx, _) = broadcast::channel::<WsServerEvent>(2);
-        let core = NodeCore::new(
-            std::env::temp_dir(),
-            String::new(),
-            events_tx.clone(),
-            None,
-        );
+        let core = NodeCore::new(std::env::temp_dir(), String::new(), events_tx.clone(), None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -499,11 +520,12 @@ mod tests {
         let mut saw_after = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline && (!saw_resync || !saw_after) {
-            let next_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let next_msg =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ws_stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
             if let TungsteniteMsg::Text(txt) = next_msg {
                 match serde_json::from_str::<WsServerEvent>(&txt).unwrap() {
                     WsServerEvent::ResyncRequired => saw_resync = true,
@@ -513,7 +535,10 @@ mod tests {
             }
         }
         assert!(saw_resync, "expected ResyncRequired after broadcast lag");
-        assert!(saw_after, "expected WS events to continue after ResyncRequired");
+        assert!(
+            saw_after,
+            "expected WS events to continue after ResyncRequired"
+        );
 
         server_task.abort();
     }
@@ -525,12 +550,7 @@ mod tests {
         use harbor_protocol::WsClientEvent;
 
         let (events_tx, _) = broadcast::channel::<WsServerEvent>(32);
-        let mut core = NodeCore::new(
-            std::env::temp_dir(),
-            String::new(),
-            events_tx.clone(),
-            None,
-        );
+        let mut core = NodeCore::new(std::env::temp_dir(), String::new(), events_tx.clone(), None);
         core.pty = core.pty.with_writer_queue_cap(1);
 
         let blocked_id = Uuid::new_v4();
@@ -607,9 +627,7 @@ mod tests {
             while let Some(Ok(msg)) = ws_stream.next().await {
                 if let TungsteniteMsg::Text(txt) = msg
                     && let Ok(WsServerEvent::PtyInputError {
-                        session_id,
-                        code,
-                        ..
+                        session_id, code, ..
                     }) = serde_json::from_str::<WsServerEvent>(&txt)
                     && session_id == blocked_id.to_string()
                 {

@@ -7,6 +7,8 @@ import {
   isAllowedMainWindowUrl,
   isAllowedPermissionCheck,
   isAllowedPermissionRequest,
+  isAllowedSubframeNavigation,
+  shouldOpenExternalWindow,
 } from "./permissions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -89,7 +91,35 @@ function createWindow() {
   });
 
   const prodHtmlPath = PROD_HTML_PATH;
-  const allowedEntryUrl = DEV_URL ? new URL(DEV_URL) : pathToFileURL(prodHtmlPath);
+
+  win.webContents.on("will-frame-navigate", (details) => {
+    const initiatorUrl = details.initiator?.url || "";
+    if (
+      isAllowedSubframeNavigation({
+        url: details.url,
+        isMainFrame: details.isMainFrame,
+        initiatorUrl,
+        devUrl: DEV_URL,
+        prodHtmlPath,
+      })
+    ) {
+      return;
+    }
+    details.preventDefault();
+    if (details.isMainFrame) {
+      try {
+        const target = new URL(details.url);
+        if (
+          (target.protocol === "http:" || target.protocol === "https:") &&
+          (!initiatorUrl || isAllowedMainWindowUrl(initiatorUrl, { devUrl: DEV_URL, prodHtmlPath }))
+        ) {
+          void shell.openExternal(details.url);
+        }
+      } catch {
+        // Ignore malformed URLs after preventing navigation.
+      }
+    }
+  });
 
   win.webContents.on("will-navigate", (event, url) => {
     try {
@@ -104,9 +134,18 @@ function createWindow() {
     }
   });
 
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("http://") || url.startsWith("https://")) {
-      void shell.openExternal(url);
+  win.webContents.setWindowOpenHandler((details) => {
+    if (
+      shouldOpenExternalWindow({
+        url: details.url,
+        disposition: details.disposition,
+        referrerUrl: details.referrer?.url || "",
+        hasPostBody: Boolean(details.postBody),
+        devUrl: DEV_URL,
+        prodHtmlPath,
+      })
+    ) {
+      void shell.openExternal(details.url);
     }
     return { action: "deny" };
   });
@@ -202,20 +241,6 @@ if (!gotLock) {
         [
           path.resolve(__dirname, "../../web/dist/sequence-renderer/index.html"),
           "text/html; charset=utf-8",
-        ],
-      ],
-      [
-        "/mermaid.tiny.js",
-        [
-          path.resolve(__dirname, "../../web/dist/sequence-renderer/mermaid.tiny.js"),
-          "application/javascript; charset=utf-8",
-        ],
-      ],
-      [
-        "/bootstrap.js",
-        [
-          path.resolve(__dirname, "../../web/dist/sequence-renderer/bootstrap.js"),
-          "application/javascript; charset=utf-8",
         ],
       ],
     ]);
