@@ -176,6 +176,46 @@ test.describe("Harbor Electron Desktop Shell", () => {
       );
       await typeInActiveTerminal(win, "echo ELECTRON_SMOKE_OK_77", firstSessionId);
       await waitForTerminalText(win, firstSessionId, "ELECTRON_SMOKE_OK_77");
+
+      // Regression guard for Electron Ctrl/Cmd+Click on external http(s) OSC 8 links
+      // (Chromium reports disposition: "background-tab" under modifier-click).
+      await electronApp.evaluate(({ shell }) => {
+        const g = globalThis as typeof globalThis & {
+          __openedExternalUrls?: string[];
+          __origOpenExternal?: typeof shell.openExternal;
+        };
+        g.__openedExternalUrls = [];
+        g.__origOpenExternal = shell.openExternal.bind(shell);
+        shell.openExternal = async (url: string) => {
+          g.__openedExternalUrls!.push(url);
+        };
+      });
+      await typeInActiveTerminal(
+        win,
+        "printf '\\033[2J\\033[H\\033]8;id=mr45;http://example.com/mr/45\\033\\\\http://example.com/mr/45\\033]8;;\\033\\\\ %s%s\\nELECTRON_SMOKE_OK_77\\n' LINK READY",
+        firstSessionId,
+      );
+      await waitForTerminalText(win, firstSessionId, "LINKREADY");
+      const firstPane = win.locator(`.terminal-pane-wrap[data-session-id="${firstSessionId}"]`);
+      const screenBox = (await firstPane.locator(".xterm-screen").boundingBox())!;
+      const linkX = screenBox.x + 24;
+      const linkY = screenBox.y + 9;
+      const modKey = process.platform === "darwin" ? "Meta" : "Control";
+      await win.mouse.move(linkX, linkY);
+      await expect(firstPane.locator(".term-link-hint")).toBeVisible();
+      await win.keyboard.down(modKey);
+      await win.mouse.click(linkX, linkY);
+      await win.keyboard.up(modKey);
+      await expect
+        .poll(() =>
+          electronApp.evaluate(
+            () =>
+              (globalThis as typeof globalThis & { __openedExternalUrls?: string[] })
+                .__openedExternalUrls ?? [],
+          ),
+        )
+        .toEqual(["http://example.com/mr/45"]);
+
       // Regression guard for @xterm/xterm requestMode DECRQM minifier ReferenceError
       await typeInActiveTerminal(
         win,
@@ -264,6 +304,16 @@ test.describe("Harbor Electron Desktop Shell", () => {
       expect(pageErrors).toEqual([]);
       expect(cspViolations).toEqual([]);
     } finally {
+      await electronApp
+        .evaluate(({ shell }) => {
+          const g = globalThis as typeof globalThis & {
+            __origOpenExternal?: typeof shell.openExternal;
+          };
+          if (g.__origOpenExternal) {
+            shell.openExternal = g.__origOpenExternal;
+          }
+        })
+        .catch(() => {});
       await electronApp.close();
     }
   });

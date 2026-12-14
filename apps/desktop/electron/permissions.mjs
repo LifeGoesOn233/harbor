@@ -9,7 +9,14 @@ export const ALLOWED_MAIN_FRAME_PERMISSIONS = new Set([
   "clipboard-write",
 ]);
 
-const ALLOWED_WINDOW_OPEN_DISPOSITIONS = new Set(["foreground-tab", "new-window", "default"]);
+// Chromium reports `disposition: "background-tab"` when window.open() is invoked from
+// Ctrl+Click (Linux/Windows) or Cmd+Click (macOS) on terminal/Markdown external links.
+const ALLOWED_WINDOW_OPEN_DISPOSITIONS = new Set([
+  "foreground-tab",
+  "background-tab",
+  "new-window",
+  "default",
+]);
 const PDF_VIEWER_EXTENSION_ID = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
 const SESSION_RAW_FILE_PATH_RE = /^\/api\/sessions\/[0-9a-f-]{36}\/fs\/raw$/i;
 

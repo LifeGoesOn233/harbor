@@ -253,9 +253,32 @@ test("gates window.open external opening by protocol, disposition, referrer, and
     }),
     true,
   );
+  assert.equal(
+    shouldOpenExternalWindow({
+      url: "http://example.com/mr/45",
+      disposition: "background-tab",
+      referrerUrl: prodFileUrl,
+      hasPostBody: false,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldOpenExternalWindow({
+      url: "https://example.com/noopener-ctrl-click",
+      disposition: "background-tab",
+      referrerUrl: "",
+      hasPostBody: false,
+      devUrl: undefined,
+      prodHtmlPath,
+    }),
+    true,
+  );
 
   for (const opts of [
-    { url: "https://example.com/", disposition: "background-tab", referrerUrl: prodFileUrl, hasPostBody: false },
+    { url: "https://example.com/", disposition: "other", referrerUrl: prodFileUrl, hasPostBody: false },
+    { url: "https://example.com/", disposition: "save-to-disk", referrerUrl: prodFileUrl, hasPostBody: false },
     { url: "https://example.com/", disposition: "new-window", referrerUrl: "https://evil.example/", hasPostBody: false },
     { url: "https://example.com/", disposition: "new-window", referrerUrl: prodFileUrl, hasPostBody: true },
     { url: "file:///etc/passwd", disposition: "new-window", referrerUrl: prodFileUrl, hasPostBody: false },
