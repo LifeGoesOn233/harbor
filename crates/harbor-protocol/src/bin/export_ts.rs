@@ -11,11 +11,11 @@ use harbor_protocol::{
     GitFileChange, GitFileDiffEntry, GitFileLineChangesResponse, GitFileStatusKind, GitLogResponse,
     GitRepoRef, GitStageRequest, GitStructuredDiffResponse, GitSyncAction, GitSyncRequest,
     HealthResponse, NodeRef, NodeRuntimeStatus, PasteSessionRequest, PortForwardSpec,
-    PortForwardStatus, Project, ProjectGitStatusResponse, RegisterProjectRequest,
+    PortForwardStatus, Project, ProjectGitStatusResponse, PtySyncKind, RegisterProjectRequest,
     ReorderProjectsRequest, RepoGitStatus, RestartSessionRequest, RuntimeStatusResponse,
-    SaveSshHostRequest, SessionCapabilities, SessionLocation, SessionState, SessionSummary,
-    SessionTailResponse, SessionWorkload, SshHostEntry, UpdateProjectRequest, UpdateSessionRequest,
-    WsClientEvent, WsServerEvent,
+    SaveSshHostRequest, SessionCapabilities, SessionHistoryResponse, SessionLocation, SessionState,
+    SessionSummary, SessionTailResponse, SessionWorkload, SshHostEntry, UpdateProjectRequest,
+    UpdateSessionRequest, WsClientEvent, WsServerEvent,
 };
 use ts_rs::{Config, TS};
 
@@ -40,6 +40,7 @@ fn export_all_types(staging_dir: &Path) -> Result<(), Box<dyn std::error::Error>
     SessionState::export_all(&cfg)?;
     SessionSummary::export_all(&cfg)?;
     SessionTailResponse::export_all(&cfg)?;
+    SessionHistoryResponse::export_all(&cfg)?;
     CreateSessionRequest::export_all(&cfg)?;
     UpdateSessionRequest::export_all(&cfg)?;
     RestartSessionRequest::export_all(&cfg)?;
@@ -78,6 +79,7 @@ fn export_all_types(staging_dir: &Path) -> Result<(), Box<dyn std::error::Error>
     ApiError::export_all(&cfg)?;
     WsServerEvent::export_all(&cfg)?;
     WsClientEvent::export_all(&cfg)?;
+    PtySyncKind::export_all(&cfg)?;
 
     let mut exports: Vec<String> = fs::read_dir(staging_dir)?
         .filter_map(|entry| entry.ok())

@@ -16,7 +16,7 @@ When `harbor-daemon` starts, it writes a runtime manifest to:
   "host": "127.0.0.1",
   "port": 4747,
   "version": "0.2.1",
-  "protocol_version": 4,
+  "protocol_version": 5,
   "mode": "hub",
   "started_at": "2026-12-01T00:00:00Z"
 }
@@ -26,11 +26,11 @@ When `harbor-daemon` starts, it writes a runtime manifest to:
 
 A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node` (`HARBOR_MODE`):
 - **Hub (`--mode hub`)**: Persists abstract `Project`, remembered `locations` (including optional `forward_ssh_host`), and durable `Session` metadata (bound to `<NodeRef, root_path>` + optional `forward_ssh_host`) in SQLite via a dedicated worker thread, owns local PTYs via `NodeCore`, auto-bootstraps remote SSH `harbor-daemon --mode node` workers over OpenSSH `ssh -N -L` control tunnels, connects to `remote_daemon` nodes via deduplicated HTTP + WebSocket clients, and merges live + `stopped` sessions under globally unique UUIDs.
-- **Node (`--mode node`)**: Headless `NodeCore` worker exposing `/node/*` + `/api/health` (`mode: "node"`), protected by Bearer authentication (`--auth-token`, `--auth-token-file`, or explicit `--allow-unauthenticated` for trusted local tests), with optional `--idle-shutdown-secs` and `--orphan-timeout-secs` lifecycle guards. Owns remote PTYs in memory keyed by Hub-assigned `session_id` UUIDs so Hub restarts transparently re-sync live remote sessions and replay their scrollback buffers via cursor-aware `PtySync`.
+- **Node (`--mode node`)**: Headless `NodeCore` worker exposing `/node/*` + `/api/health` (`mode: "node"`), protected by Bearer authentication (`--auth-token`, `--auth-token-file`, or explicit `--allow-unauthenticated` for trusted local tests), with optional `--idle-shutdown-secs` and `--orphan-timeout-secs` lifecycle guards. Owns remote PTYs in memory alongside a single-thread `libghostty-vt` Shadow VT Actor and `512 KiB` raw delta ring keyed by Hub-assigned `session_id` UUIDs so Hub restarts transparently re-sync live remote sessions via compressed Shadow VT snapshots or warm delta streams (`PtySync`).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Daemon health, version, PID, uptime, `protocol_version: 4`, `mode` (`hub` \| `node`) |
+| `GET` | `/api/health` | Daemon health, version, PID, uptime, `protocol_version: 5`, `mode` (`hub` \| `node`) |
 | `GET` | `/api/runtime/status` | Live Hub runtime status including connected/offline Node state and active SSH hosts |
 | `GET` | `/api/presets` | Built-in and configured TUI agent presets (`claude-code`, `codex`, `agy`, `shell`) |
 | `GET` | `/api/ssh/hosts` | Concrete host aliases discovered from `~/.ssh/config` (including `identity_file`) |
@@ -50,7 +50,8 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `POST` | `/api/sessions/{id}/restart` | Respawn a stopped/exited Session with its original `id`, `<node, root_path>`, and optional `resume: true` |
 | `DELETE` | `/api/sessions/{id}` | Terminate PTY if live and permanently delete the Session record |
 | `POST` | `/api/sessions/{id}/paste` | Inject text into a PTY via terminal Bracketed Paste (`ESC[200~ ... ESC[201~`) |
-| `GET` | `/api/sessions/{id}/tail` | Read plain-text sanitized terminal scrollback tail (`SessionTailResponse`) for headless CLI/MCP inspection |
+| `GET` | `/api/sessions/{id}/tail` | Read Shadow VT plain-text (`strip_ansi=true`, via `libghostty-vt` `Format::Plain`) or bounded raw ANSI scrollback tail (`SessionTailResponse`) for headless CLI/MCP inspection |
+| `GET` | `/api/sessions/{id}/history` | Read full clean plain-text terminal history up to the `10 MiB` Shadow VT scrollback cap (`SessionHistoryResponse`) for UI `Open Full History` inspection |
 | `GET` | `/api/sessions/{id}/fs/list?path=...` | Browse files in the Session's `<node, root_path>` via `NodeCore` + `SafePath` (works even when `stopped`) |
 | `GET` | `/api/sessions/{id}/fs/read?path=...` | Preview file content (512 KiB cap & binary detection) in the Session's directory |
 | `GET` | `/api/sessions/{id}/fs/raw?path=...` | Stream raw workspace media/binary asset with HTTP `Range` support (10 MiB buffered images via `MAX_RAW_FILE_BYTES`; up to 512 MiB `Range`-streamed PDF/video/audio via `MAX_STREAM_FILE_BYTES`, safe relative path, Local or Harbor Node) |
@@ -77,11 +78,11 @@ A single `harbor-daemon` binary supports `--mode hub` (default) and `--mode node
 | `POST` | `/api/sessions/{id}/forwards/{name}/stop` | Stop an active `ssh -N -L` tunnel for the Session's `(ssh_host, root_path)` |
 | `POST` | `/api/hooks/agent` | Receive L1 CLI lifecycle hooks (`AgentHookRequest`: required `session_id`, `generation`, `state`, plus optional `turn_id` / `request_id` / `result` / `message` / `title`) |
 | `POST` | `/node/shutdown` | Request graceful shutdown of a `--mode node` worker (Bearer-authenticated) |
-| `*` | `/node/{health,shutdown,discover,fs/{list,read,raw,gallery-asset,files,search,write,paste-image},git/*,sessions*,hooks/agent,ws}` | Internal Bearer-authenticated `NodeCore` endpoints used by Hub `RemoteNodeClient` (`Authorization: Bearer <token>`) |
+| `*` | `/node/{health,shutdown,discover,fs/{list,read,raw,gallery-asset,files,search,write,paste-image},git/*,sessions*,sessions/{id}/{history,snapshot},hooks/agent,ws}` | Internal Bearer-authenticated `NodeCore` endpoints used by Hub `RemoteNodeClient` (`Authorization: Bearer <token>`) |
 
 ## 3. Three-Layer Agent State & OSC Protocol
 
-The execution owner (local Hub `NodeCore` or Remote Node) creates a new UUID `generation` on each spawn, including restart of the same Session ID. `SessionSummary` carries **mandatory** `facts: SessionFacts` and `capabilities: SessionCapabilities`, while WebSocket `session_state_changed` events carry `{ type, session_id, facts }` (no `capabilities`). Protocol v4 drops optional `facts` fallbacks. State changes also feed `TurnTransition` events in daemon internals for Phase 2 coordination.
+The execution owner (local Hub `NodeCore` or Remote Node) creates a new UUID `generation` on each spawn, including restart of the same Session ID. `SessionSummary` carries **mandatory** `facts: SessionFacts` and `capabilities: SessionCapabilities`, while WebSocket `session_state_changed` events carry `{ type, session_id, facts }` (no `capabilities`). Protocol v5 extends v4's mandatory `facts` contract with Shadow VT snapshot synchronization and credit flow control (see [ADR 0006](adr/0006-shadow-vt-snapshot-and-compressed-ws-transport.md)). State changes also feed `TurnTransition` events in daemon internals for Phase 2 coordination.
 
 ```
 facts = { generation, seq, process: running | stopped | exited, exit_code?,
@@ -130,15 +131,17 @@ facts = { generation, seq, process: running | stopped | exited, exit_code?,
 - **Conflicts:** Claude prefers observed hooks for starts/ends; Codex/agy prefer observed structured OSC. A repeated identified end or outstanding request emits one notification. A new explicit start allows another completion notification. Without a reliable start or provider ID, repeated primary-source Stops remain ambiguous and retain their native notifications. Ordinary output, activity-only updates and process exit do not emit completion notifications.
 - **Node transport:** Hub forwards live state/notification events and reads owner snapshots via `/node/sessions`. A failed list preserves the last known remote snapshot in the live Hub; use `nodes_changed` and runtime status to mark connectivity, not a fabricated `stopped`/`exited` event. Refresh snapshots on WS connection or Node connectivity change; never replay desktop notifications from snapshots. A live Node retains its generation across reconnections. SSH sessions run inside the auto-bootstrapped remote `harbor-daemon --mode node` and receive the same `HARBOR_SESSION_ID`, `HARBOR_GENERATION`, and `HARBOR_HOOK_URL` (pointing to the node's local hook endpoint) as direct Remote Nodes.
 
-## 4. WebSocket Data Plane (`/ws`)
+## 4. WebSocket Data Plane (`/ws` & `/node/ws`)
 
-The `/ws` endpoint multiplexes JSON control/status events (Text frames) and high-throughput terminal PTY streams (Binary frames) over a single connection. Handshake order is fixed: the daemon subscribes to broadcasts before emitting `hello { version, protocol_version: 4 }`; clients validate `protocol_version === 4` before marking ready and fetching initial REST snapshots.
+The `/ws` and `/node/ws` endpoints use `yawc` with RFC 7692 `permessage-deflate` compression (`zlib` + `context_takeover`) and multiplex JSON control/status events (Text frames) alongside high-throughput terminal PTY streams (Binary frames) under a 3-lane biased priority scheduler (`Control > Focused PTY > Background PTY`) and per-session credit flow control (`96 KiB` high / `16 KiB` low watermark; slow clients lagging `>512 KiB` recover cleanly via a fresh Shadow VT `Snapshot`). Handshake order is fixed: the daemon subscribes to broadcasts before emitting `hello { version, protocol_version: 5 }`; clients validate `protocol_version === 5` before marking ready and fetching initial REST snapshots.
 
 ### Text Frames (`WsServerEvent` / `WsClientEvent`)
 - Client → Server:
   - `ping`: Keepalive heartbeat (must be answered by matching `pong`, not ordinary PTY traffic)
-  - `subscribe_session` (optional `from_offset`): Emits `pty_sync { session_id, start_offset, end_offset, reset, already_attached }`, replays buffered PTY scrollback as chunked Binary `0x01` frames, then streams 4 ms coalesced live output
+  - `subscribe_session` (optional `from_offset`, optional `max_rows`): 3-tier attach/resume returning `pty_sync { session_id, kind ("snapshot" | "delta"), start_offset, end_offset, reset, cols, rows, snapshot_bytes, snapshot_rows, total_rows, truncated_history }`, followed by `snapshot_bytes` of compact `libghostty-vt` `Format::Vt` state (default `1,000` rows; explicit `max_rows` expands inline up to `10,000` rows) or warm raw deltas from the `512 KiB` ring, then `4 ms` coalesced live output; if a `PtyResize` triggers an `\x1b[3J`/burst (`>48 KiB`) redraw storm on the PTY owner, the stream absorbs the intermediate clear/replay frames into the Shadow VT and swaps once via a compact `PtySync(Snapshot)` instead of saturating the wire with raw clear-and-reprint bursts
   - `unsubscribe_session`: Detaches the client view without killing the daemon-owned PTY process
+  - `pty_ack { session_id, consumed_bytes }`: Returns flow-control credits after frontend `term.write(chunk, cb)` completes (~`8 KiB` threshold)
+  - `focus_session { session_id? }`: Marks the actively focused session so outbound PTY priority favors the user's visible foreground terminal
 - Server → Client:
   - `hello`, `pong`, `projects_changed`, `sessions_changed`, `session_state_changed`, `session_title_changed`, `port_forwards_changed`, `nodes_changed`, `resync_required`, `pty_sync`, `pty_input_error`, `session_notification`
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
 pub const DEFAULT_DAEMON_PORT: u16 = 4747;
 
@@ -333,6 +333,17 @@ pub struct SessionTailResponse {
     pub total_bytes: u64,
     pub truncated: bool,
     pub stripped_ansi: bool,
+}
+
+/// Read-only full plain-text history returned by `GET /api/sessions/{id}/history`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionHistoryResponse {
+    pub session_id: String,
+    pub content: String,
+    #[ts(type = "number")]
+    pub total_lines: u64,
+    pub truncated: bool,
 }
 
 /// Request payload for `POST /api/sessions`.
@@ -823,6 +834,15 @@ pub struct AgentHookRequest {
     pub title: Option<String>,
 }
 
+/// Whether a `PtySync` header introduces a clean Shadow VT snapshot or a raw byte delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PtySyncKind {
+    Snapshot,
+    Delta,
+}
+
 /// JSON WebSocket events pushed from `harbor-daemon` to clients.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -855,13 +875,19 @@ pub enum WsServerEvent {
     ResyncRequired,
     PtySync {
         session_id: String,
+        kind: PtySyncKind,
         #[ts(type = "number")]
         start_offset: u64,
         #[ts(type = "number")]
         end_offset: u64,
         reset: bool,
-        #[serde(default)]
-        already_attached: bool,
+        cols: u16,
+        rows: u16,
+        #[ts(type = "number")]
+        snapshot_bytes: u64,
+        snapshot_rows: u32,
+        total_rows: u32,
+        truncated_history: bool,
     },
     PtyInputError {
         session_id: String,
@@ -891,14 +917,26 @@ pub enum WsClientEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional, type = "number")]
         from_offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        max_rows: Option<u32>,
     },
     UnsubscribeSession {
         session_id: String,
     },
+    PtyAck {
+        session_id: String,
+        consumed_bytes: u32,
+    },
+    FocusSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
+    },
 }
 
 #[cfg(test)]
-mod protocol_v4_tests {
+mod protocol_v5_tests {
     use super::*;
 
     #[test]
@@ -995,5 +1033,66 @@ mod protocol_v4_tests {
             other => panic!("unexpected ws event: {other:?}"),
         }
         assert!(ws_evt_json.get("capabilities").is_none());
+    }
+
+    #[test]
+    fn v5_pty_sync_and_client_flow_control_contracts_serialize() {
+        assert_eq!(PROTOCOL_VERSION, 5);
+
+        let sync = serde_json::to_value(WsServerEvent::PtySync {
+            session_id: "s-1".into(),
+            kind: PtySyncKind::Snapshot,
+            start_offset: 1200,
+            end_offset: 1200,
+            reset: true,
+            cols: 120,
+            rows: 36,
+            snapshot_bytes: 4096,
+            snapshot_rows: 10000,
+            total_rows: 24500,
+            truncated_history: true,
+        })
+        .unwrap();
+        assert_eq!(sync["type"], "pty_sync");
+        assert_eq!(sync["kind"], "snapshot");
+        assert_eq!(sync["cols"], 120);
+        assert_eq!(sync["rows"], 36);
+        assert_eq!(sync["snapshot_bytes"], 4096);
+        assert_eq!(sync["truncated_history"], true);
+
+        let ack: WsClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "pty_ack",
+            "session_id": "s-1",
+            "consumed_bytes": 16384
+        }))
+        .unwrap();
+        assert!(matches!(
+            ack,
+            WsClientEvent::PtyAck {
+                consumed_bytes: 16384,
+                ..
+            }
+        ));
+
+        let focus: WsClientEvent = serde_json::from_value(serde_json::json!({
+            "type": "focus_session",
+            "session_id": "s-1"
+        }))
+        .unwrap();
+        assert!(matches!(
+            focus,
+            WsClientEvent::FocusSession {
+                session_id: Some(_)
+            }
+        ));
+
+        let hist = serde_json::to_value(SessionHistoryResponse {
+            session_id: "s-1".into(),
+            content: "line1\nline2".into(),
+            total_lines: 2,
+            truncated: false,
+        })
+        .unwrap();
+        assert_eq!(hist["total_lines"], 2);
     }
 }

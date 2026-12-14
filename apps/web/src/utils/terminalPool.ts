@@ -1,5 +1,5 @@
-export const MAX_HIDDEN_OPEN_TERMINALS = 6;
-export const MAX_HIDDEN_CLOSED_TERMINALS = 2;
+export const MAX_HIDDEN_OPEN_TERMINALS = 12;
+export const MAX_HIDDEN_CLOSED_TERMINALS = 8;
 
 export interface ComputeMountedTerminalIdsInput {
   /** Prior mounted session IDs in most-recently-used order (head = most recent). */
@@ -10,6 +10,8 @@ export interface ComputeMountedTerminalIdsInput {
   openTabSessionIds: ReadonlySet<string>;
   /** Non-archived existing session IDs. */
   aliveActiveIds: ReadonlySet<string>;
+  /** Optional filter of hidden sessions worth keeping warm (e.g., live sessions). */
+  warmableHiddenIds?: ReadonlySet<string>;
   maxHiddenOpen?: number;
   maxHiddenClosed?: number;
 }
@@ -17,9 +19,11 @@ export interface ComputeMountedTerminalIdsInput {
 /**
  * Keeps mounted xterm portal instances bounded via two-tier MRU eviction:
  * - Visible terminals are always kept and promoted to the front.
- * - Hidden open-tab terminals stay warm up to `maxHiddenOpen` (default 6).
- * - Closed-tab terminals stay warm up to `maxHiddenClosed` (default 2) so accidental closes
- *   reopen instantaneously while long-closed sessions free DOM and WS subscriptions cleanly.
+ * - Hidden open-tab terminals stay warm up to `maxHiddenOpen` (default 12).
+ * - Closed-tab terminals stay warm up to `maxHiddenClosed` (default 8) so single-click
+ *   ephemeral previews reopen instantaneously while long-closed sessions free DOM and WS subscriptions cleanly.
+ * - When `warmableHiddenIds` is provided, non-warmable (e.g., stopped) hidden sessions are
+ *   evicted immediately instead of consuming warm cache slots.
  * - Deleted or archived sessions are evicted immediately.
  */
 export function computeMountedTerminalIds({
@@ -27,6 +31,7 @@ export function computeMountedTerminalIds({
   visibleIds,
   openTabSessionIds,
   aliveActiveIds,
+  warmableHiddenIds,
   maxHiddenOpen = MAX_HIDDEN_OPEN_TERMINALS,
   maxHiddenClosed = MAX_HIDDEN_CLOSED_TERMINALS,
 }: ComputeMountedTerminalIdsInput): string[] {
@@ -45,6 +50,7 @@ export function computeMountedTerminalIds({
 
   for (const id of prevOrder) {
     if (seen.has(id) || !aliveActiveIds.has(id)) continue;
+    if (warmableHiddenIds && !warmableHiddenIds.has(id)) continue;
     if (openTabSessionIds.has(id)) {
       if (hiddenOpenCount < maxHiddenOpen) {
         seen.add(id);

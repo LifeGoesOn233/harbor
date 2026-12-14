@@ -117,6 +117,33 @@ function createWindow() {
     win.webContents.send("harbor:win-maximized", false);
   });
 
+  let windowResizing = false;
+  let resizeFallbackTimer = null;
+  const endWindowResize = () => {
+    if (resizeFallbackTimer !== null) {
+      clearTimeout(resizeFallbackTimer);
+      resizeFallbackTimer = null;
+    }
+    if (!windowResizing) return;
+    windowResizing = false;
+    if (!win.isDestroyed()) {
+      win.webContents.send("harbor:win-resize-state", false);
+    }
+  };
+  win.on("will-resize", () => {
+    if (!windowResizing) {
+      windowResizing = true;
+      if (!win.isDestroyed()) {
+        win.webContents.send("harbor:win-resize-state", true);
+      }
+    }
+    if (resizeFallbackTimer !== null) {
+      clearTimeout(resizeFallbackTimer);
+    }
+    resizeFallbackTimer = setTimeout(endWindowResize, 1500);
+  });
+  win.on("resized", endWindowResize);
+
   const prodHtmlPath = PROD_HTML_PATH;
 
   win.webContents.on("will-frame-navigate", (details) => {
@@ -195,6 +222,11 @@ function createWindow() {
   }
 
   win.on("closed", () => {
+    if (resizeFallbackTimer !== null) {
+      clearTimeout(resizeFallbackTimer);
+      resizeFallbackTimer = null;
+    }
+    windowResizing = false;
     if (mainWindow === win) {
       mainWindow = null;
     }

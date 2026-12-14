@@ -28,6 +28,7 @@ import type {
   RegisterProjectRequest,
   RuntimeStatusResponse,
   SaveSshHostRequest,
+  SessionHistoryResponse,
   SessionSummary,
   SessionTailResponse,
   SshHostEntry,
@@ -283,6 +284,13 @@ export class HubApiClient {
     return this.requestJson<SessionTailResponse>(
       `/api/sessions/${encodeURIComponent(id)}/tail${qs ? `?${qs}` : ""}`,
       { signal: opts?.signal },
+    );
+  }
+
+  getSessionHistory(id: string, signal?: AbortSignal): Promise<SessionHistoryResponse> {
+    return this.requestJson<SessionHistoryResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/history`,
+      { signal },
     );
   }
 

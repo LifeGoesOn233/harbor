@@ -17,7 +17,7 @@ function hubHealth(version: string) {
   return {
     status: "ok",
     mode: "hub",
-    protocol_version: 4,
+    protocol_version: 5,
     version,
     pid: 1,
     uptime_secs: 1,
@@ -69,7 +69,7 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
       });
 
       await page.routeWebSocket(/\/ws$/, (ws) => {
-        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
       });
       await page.route(
         (url) => url.pathname.startsWith("/api/"),
@@ -201,7 +201,7 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
       ];
       await page.routeWebSocket(/\/ws$/, (ws) => {
         sockets.push(ws);
-        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
       });
       await page.route(
         (url) => url.pathname.startsWith("/api/"),
@@ -308,7 +308,7 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
         const restrictedId = "11111111-1111-1111-1111-111111111111";
         const restrictedRequests: string[] = [];
         await page.routeWebSocket(/\/ws$/, (ws) => {
-          ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+          ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
         });
         await page.route(
           (url) => url.pathname.startsWith("/api/"),
@@ -426,7 +426,7 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
 
       await page.routeWebSocket(/\/ws$/, (ws) => {
         socket = ws;
-        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
       });
 
       await page.route(
@@ -600,7 +600,7 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
       // Session created in another window during the gap before delayed WS Hello completes.
       gapCreated = true;
       await expect.poll(() => Boolean(firstSocket)).toBe(true);
-      firstSocket!.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+      firstSocket!.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
 
       await expect(page.locator('.sidebar-session-row[data-session-id="s-gap-2"]')).toBeVisible();
     } finally {
@@ -665,7 +665,7 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
 
       await page.routeWebSocket(/\/ws$/, (ws) => {
         socket = ws;
-        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
       });
       await page.route(
         (url) => url.pathname.startsWith("/api/"),
@@ -787,7 +787,7 @@ test.describe("ADR 0004 Wave 1 acceptance", () => {
 
       await page.routeWebSocket(/\/ws$/, (ws) => {
         socket = ws;
-        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+        ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
       });
       await page.route(
         (url) => url.pathname.startsWith("/api/"),

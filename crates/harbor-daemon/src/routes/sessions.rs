@@ -914,7 +914,11 @@ pub(super) async fn tail_session(
     if let Ok(uuid) = Uuid::parse_str(&id)
         && state.local_core.session_summary(uuid).is_some()
     {
-        return match state.local_core.session_tail(&id, max_bytes, strip_ansi) {
+        return match state
+            .local_core
+            .session_tail(&id, max_bytes, strip_ansi)
+            .await
+        {
             Ok(tail) => (StatusCode::OK, Json(tail)).into_response(),
             Err(err) => err.into_response(),
         };
@@ -949,6 +953,50 @@ pub(super) async fn tail_session(
             ("max_bytes", max_str.as_str()),
             ("strip_ansi", strip_str.as_str()),
         ],
+        &headers,
+        Body::empty(),
+    )
+    .await
+}
+
+pub(super) async fn history_session(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Ok(uuid) = Uuid::parse_str(&id)
+        && state.local_core.session_summary(uuid).is_some()
+    {
+        return match state.local_core.session_history(&id).await {
+            Ok(hist) => (StatusCode::OK, Json(hist)).into_response(),
+            Err(err) => err.into_response(),
+        };
+    }
+
+    let target = match resolve_session_target(&state, &id).await {
+        Ok(t) => t,
+        Err(err) => return err.into_response(),
+    };
+    if matches!(target.node, NodeRef::Local) {
+        return api_err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Session '{id}' is not running locally"),
+        )
+        .into_response();
+    }
+
+    let client = match state.resolve_remote_client(&target.node).await {
+        Ok(c) => c,
+        Err(msg) => {
+            return api_err(StatusCode::BAD_GATEWAY, "node_history_error", msg).into_response();
+        }
+    };
+    forward_to_node(
+        &client,
+        Method::GET,
+        &format!("/node/sessions/{id}/history"),
+        &[],
         &headers,
         Body::empty(),
     )

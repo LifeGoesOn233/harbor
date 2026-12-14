@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use axum::Json;
-use axum::extract::ws::Message as WsMessage;
 use axum::http::StatusCode;
 use bytes::Bytes;
 use harbor_core::discovery::discover_project_repos;
@@ -21,16 +20,18 @@ use harbor_protocol::{
     GitDiscardRequest, GitFileLineChangesResponse, GitLogResponse, GitStageRequest,
     GitStructuredDiffResponse, GitSyncRequest, HealthResponse, NodeCreateSessionRequest,
     NodeDiscoverResponse, NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProjectGitStatusResponse,
-    SessionSummary, SessionTailResponse, WsServerEvent,
+    SessionHistoryResponse, SessionSummary, SessionTailResponse, WsServerEvent,
 };
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
+use yawc::Frame;
 
 use crate::pty::{PtyManager, PtySubscription, PtyWriteError, SpawnSessionTarget};
 use crate::transport::ws::{
-    WsBoxFuture, WsPtyError, WsPtyStream, WsPtySubscription, WsSessionBackend,
+    WsBoxFuture, WsPtyError, WsPtyStream, WsPtySubscription, WsPtySyncMeta, WsSessionBackend,
 };
 use crate::turn::TurnTransition;
+use crate::vt::{VtSnapshot, clamp_snapshot_max_rows};
 
 pub type NodeCoreErr = (StatusCode, Json<ApiError>);
 
@@ -404,7 +405,7 @@ impl NodeCore {
         self.pty.subscribe_transitions()
     }
 
-    pub fn session_tail(
+    pub async fn session_tail(
         &self,
         id: &str,
         max_bytes: usize,
@@ -419,6 +420,48 @@ impl NodeCore {
         })?;
         self.pty
             .read_scrollback_tail(uuid, max_bytes, strip_ansi)
+            .await
+            .ok_or_else(|| {
+                node_core_err(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("Session '{id}' not found"),
+                )
+            })
+    }
+
+    pub async fn session_history(&self, id: &str) -> Result<SessionHistoryResponse, NodeCoreErr> {
+        let uuid = Uuid::parse_str(id).map_err(|_| {
+            node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_id",
+                "Invalid session UUID",
+            )
+        })?;
+        self.pty.read_full_history(uuid).await.ok_or_else(|| {
+            node_core_err(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Session '{id}' not found"),
+            )
+        })
+    }
+
+    pub async fn session_snapshot_vt(
+        &self,
+        id: &str,
+        max_rows: Option<u32>,
+    ) -> Result<VtSnapshot, NodeCoreErr> {
+        let uuid = Uuid::parse_str(id).map_err(|_| {
+            node_core_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_id",
+                "Invalid session UUID",
+            )
+        })?;
+        self.pty
+            .snapshot_vt(uuid, clamp_snapshot_max_rows(max_rows))
+            .await
             .ok_or_else(|| {
                 node_core_err(
                     StatusCode::NOT_FOUND,
@@ -432,12 +475,13 @@ impl NodeCore {
         self.pty.apply_hook_state(id, req)
     }
 
-    pub fn subscribe_pty_from(
+    pub async fn subscribe_pty_from(
         &self,
         id: Uuid,
         from_offset: Option<u64>,
+        max_rows: Option<u32>,
     ) -> Option<PtySubscription> {
-        self.pty.subscribe_from(id, from_offset)
+        self.pty.subscribe_from(id, from_offset, max_rows).await
     }
 
     pub fn try_write_pty_input(&self, id: Uuid, data: &[u8]) -> Result<(), PtyWriteError> {
@@ -617,23 +661,61 @@ impl WsSessionBackend for NodeCore {
         &self,
         session_id: Uuid,
         from_offset: Option<u64>,
+        max_rows: Option<u32>,
     ) -> WsBoxFuture<'_, Result<WsPtySubscription, WsPtyError>> {
         Box::pin(async move {
             let sub = self
-                .subscribe_pty_from(session_id, from_offset)
+                .subscribe_pty_from(session_id, from_offset, max_rows)
+                .await
                 .ok_or(WsPtyError::NotFound)?;
+            let snapshot_bytes = if sub.kind == harbor_protocol::PtySyncKind::Snapshot {
+                sub.initial_bytes.len() as u64
+            } else {
+                0
+            };
             Ok(WsPtySubscription {
-                initial_sync: Some((
-                    sub.start_offset,
-                    sub.end_offset,
-                    sub.reset,
-                    sub.already_attached,
-                )),
-                snapshot: sub.snapshot,
-                is_first_subscriber: !sub.already_attached,
-                stream: WsPtyStream::Bytes(sub.live_rx),
+                initial_sync: Some(WsPtySyncMeta {
+                    kind: sub.kind,
+                    start_offset: sub.start_offset,
+                    end_offset: sub.end_offset,
+                    reset: sub.reset,
+                    cols: sub.cols,
+                    rows: sub.rows,
+                    snapshot_bytes,
+                    snapshot_rows: sub.snapshot_rows,
+                    total_rows: sub.total_rows,
+                    truncated_history: sub.truncated_history,
+                }),
+                initial_bytes: sub.initial_bytes,
+                stream: WsPtyStream::Local(sub.live_rx),
                 guard: None,
             })
+        })
+    }
+
+    fn snapshot_pty(
+        &self,
+        session_id: Uuid,
+    ) -> WsBoxFuture<'_, Result<(WsPtySyncMeta, Bytes), WsPtyError>> {
+        Box::pin(async move {
+            let snap = self
+                .pty
+                .snapshot_vt(session_id, clamp_snapshot_max_rows(None))
+                .await
+                .ok_or(WsPtyError::NotFound)?;
+            let meta = WsPtySyncMeta {
+                kind: harbor_protocol::PtySyncKind::Snapshot,
+                start_offset: snap.applied_offset,
+                end_offset: snap.applied_offset,
+                reset: true,
+                cols: snap.cols,
+                rows: snap.rows,
+                snapshot_bytes: snap.bytes.len() as u64,
+                snapshot_rows: snap.snapshot_rows,
+                total_rows: snap.total_rows,
+                truncated_history: snap.truncated_history,
+            };
+            Ok((meta, snap.bytes))
         })
     }
 
@@ -642,7 +724,7 @@ impl WsSessionBackend for NodeCore {
         session_id: Uuid,
         _raw_frame: Bytes,
         payload: Bytes,
-        _err_tx: mpsc::Sender<WsMessage>,
+        _err_tx: mpsc::Sender<Frame>,
     ) -> WsBoxFuture<'_, Result<(), WsPtyError>> {
         Box::pin(async move {
             self.try_write_pty_input(session_id, &payload)
@@ -656,7 +738,7 @@ impl WsSessionBackend for NodeCore {
         cols: u16,
         rows: u16,
         _raw_frame: Bytes,
-        _err_tx: mpsc::Sender<WsMessage>,
+        _err_tx: mpsc::Sender<Frame>,
     ) -> WsBoxFuture<'_, Result<(), WsPtyError>> {
         Box::pin(async move {
             self.resize_pty(session_id, cols, rows)

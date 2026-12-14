@@ -1,4 +1,4 @@
-import type { WsClientEvent, WsServerEvent } from "../generated";
+import type { PtySyncKind, WsClientEvent, WsServerEvent } from "../generated";
 import {
   SUPPORTED_PROTOCOL_VERSION,
   getActiveDaemonBase,
@@ -42,10 +42,16 @@ export type ProtocolErrorListener = (message: string) => void;
 export type InputWarningListener = (sessionId: string, message: string) => void;
 export type PtyOutputListener = (chunk: Uint8Array) => void;
 export type PtySyncEvent = {
+  kind: PtySyncKind;
   start_offset: number;
   end_offset: number;
   reset: boolean;
-  already_attached: boolean;
+  cols: number;
+  rows: number;
+  snapshot_bytes: number;
+  snapshot_rows: number;
+  total_rows: number;
+  truncated_history: boolean;
 };
 export type PtySyncListener = (sync: PtySyncEvent) => void;
 
@@ -85,6 +91,8 @@ export class HubWsClient {
   private ptySyncListeners = new Map<string, Set<PtySyncListener>>();
   private lastPtySize = new Map<string, { cols: number; rows: number }>();
   private ptyStreamOffsets = new Map<string, number>();
+  private snapshotBytesRemaining = new Map<string, number>();
+  private lastFocusedSessionId: string | null | undefined = undefined;
   private offlineInputBuffers = new Map<
     string,
     { generation: string; chunks: string[]; bytes: number }
@@ -335,14 +343,26 @@ export class HubWsClient {
             return;
           }
           if (parsed.type === "pty_sync") {
-            this.ptyStreamOffsets.set(parsed.session_id, parsed.start_offset);
+            if (parsed.kind === "snapshot") {
+              this.ptyStreamOffsets.set(parsed.session_id, parsed.end_offset);
+              this.snapshotBytesRemaining.set(parsed.session_id, parsed.snapshot_bytes);
+            } else {
+              this.ptyStreamOffsets.set(parsed.session_id, parsed.start_offset);
+              this.snapshotBytesRemaining.set(parsed.session_id, 0);
+            }
             const syncListeners = this.ptySyncListeners.get(parsed.session_id);
             if (syncListeners) {
               const info: PtySyncEvent = {
+                kind: parsed.kind,
                 start_offset: parsed.start_offset,
                 end_offset: parsed.end_offset,
                 reset: parsed.reset,
-                already_attached: Boolean(parsed.already_attached),
+                cols: parsed.cols,
+                rows: parsed.rows,
+                snapshot_bytes: parsed.snapshot_bytes,
+                snapshot_rows: parsed.snapshot_rows,
+                total_rows: parsed.total_rows,
+                truncated_history: parsed.truncated_history,
               };
               for (const cb of syncListeners) cb(info);
             }
@@ -360,9 +380,17 @@ export class HubWsClient {
         if (frameType === FRAME_PTY_OUTPUT) {
           const sessionId = bytesToUuid(view.subarray(1, 17));
           const payload = view.subarray(17);
-          const prevOffset = this.ptyStreamOffsets.get(sessionId);
-          if (prevOffset !== undefined) {
-            this.ptyStreamOffsets.set(sessionId, prevOffset + payload.byteLength);
+          const snapRemaining = this.snapshotBytesRemaining.get(sessionId) ?? 0;
+          const snapConsumed = Math.min(snapRemaining, payload.byteLength);
+          if (snapRemaining > 0) {
+            this.snapshotBytesRemaining.set(sessionId, snapRemaining - snapConsumed);
+          }
+          const liveDelta = payload.byteLength - snapConsumed;
+          if (liveDelta > 0) {
+            const prevOffset = this.ptyStreamOffsets.get(sessionId);
+            if (prevOffset !== undefined) {
+              this.ptyStreamOffsets.set(sessionId, prevOffset + liveDelta);
+            }
           }
           const listeners = this.ptyListeners.get(sessionId);
           if (listeners) {
@@ -381,6 +409,7 @@ export class HubWsClient {
       this.clearHeartbeatTimers();
       this.connected = false;
       this.socket = null;
+      this.lastFocusedSessionId = undefined;
       this.resolveReadyWaiters(false);
       if (wasConnected) {
         for (const cb of this.statusListeners) cb(false);
@@ -399,6 +428,8 @@ export class HubWsClient {
       this.ptySyncListeners.clear();
       this.lastPtySize.clear();
       this.ptyStreamOffsets.clear();
+      this.snapshotBytesRemaining.clear();
+      this.lastFocusedSessionId = undefined;
       this.offlineInputBuffers.clear();
       this.backoffMs = this.reconnectInitialMs;
     }
@@ -496,6 +527,7 @@ export class HubWsClient {
         this.ptySyncListeners.delete(sessionId);
         this.lastPtySize.delete(sessionId);
         this.ptyStreamOffsets.delete(sessionId);
+        this.snapshotBytesRemaining.delete(sessionId);
         this.offlineInputBuffers.delete(sessionId);
         this.sendControl({ type: "unsubscribe_session", session_id: sessionId });
       }
@@ -588,6 +620,39 @@ export class HubWsClient {
   sendPtyResize(sessionId: string, cols: number, rows: number) {
     this.lastPtySize.set(sessionId, { cols, rows });
     this.sendPtyResizeFrame(sessionId, cols, rows);
+  }
+
+  sendPtyAck(sessionId: string, consumedBytes: number) {
+    const bytes = Math.max(0, Math.floor(consumedBytes));
+    if (bytes <= 0) return;
+    this.sendControl({
+      type: "pty_ack",
+      session_id: sessionId,
+      consumed_bytes: bytes,
+    });
+  }
+
+  sendFocusSession(sessionId: string | null) {
+    if (!this.isConnected()) return;
+    if (this.lastFocusedSessionId === sessionId) return;
+    this.lastFocusedSessionId = sessionId;
+    this.sendControl(
+      sessionId
+        ? { type: "focus_session", session_id: sessionId }
+        : { type: "focus_session" },
+    );
+  }
+
+  requestExpandedSnapshot(sessionId: string, maxRows: number): boolean {
+    if (!this.isConnected() || !this.ptyListeners.has(sessionId)) {
+      return false;
+    }
+    this.sendControl({
+      type: "subscribe_session",
+      session_id: sessionId,
+      max_rows: Math.max(1, Math.floor(maxRows)),
+    });
+    return true;
   }
 }
 

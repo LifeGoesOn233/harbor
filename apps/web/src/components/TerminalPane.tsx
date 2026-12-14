@@ -10,6 +10,7 @@ import {
   Copy,
   Download,
   Eraser,
+  History,
   Play,
   RotateCcw,
   Rows2,
@@ -44,6 +45,7 @@ interface TerminalPaneProps {
     relPath: string,
     opts?: { startLine?: number; endLine?: number },
   ) => void;
+  onOpenFullHistory?: (session: SessionSummary) => void;
 }
 
 function shellQuotePath(rawPath: string): string {
@@ -66,6 +68,7 @@ export const TerminalPane = memo(function TerminalPane({
   onDelete,
   onSplitWithDirection,
   onOpenFileLink,
+  onOpenFullHistory,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -120,7 +123,7 @@ export const TerminalPane = memo(function TerminalPane({
     searchTriggerSeq,
   });
 
-  useTerminalLifecycle({
+  const { historyBanner, loadMoreHistory } = useTerminalLifecycle({
     session,
     visible,
     focused,
@@ -355,6 +358,17 @@ export const TerminalPane = memo(function TerminalPane({
             </>
           )}
           <div className="term-ctx-sep" />
+          {onOpenFullHistory && (
+            <MenuAction
+              icon={History}
+              onClick={() => {
+                setContextMenu(null);
+                onOpenFullHistory(session);
+              }}
+            >
+              Open Full History
+            </MenuAction>
+          )}
           <MenuAction icon={Download} onClick={handleExportLog}>
             Export Session Log (.log)
           </MenuAction>
@@ -362,6 +376,53 @@ export const TerminalPane = memo(function TerminalPane({
       )}
 
       {linkHint && <div className="term-link-hint">{linkHint}</div>}
+
+      {session.facts.process !== "stopped" &&
+        historyBanner &&
+        historyBanner.truncated &&
+        (historyBanner.atTop || historyBanner.loading) && (
+          <div
+            className="term-history-banner"
+            role="status"
+            aria-live="polite"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="term-history-label">
+              Showing latest {historyBanner.snapshotRows.toLocaleString()} /{" "}
+              {historyBanner.totalRows.toLocaleString()} lines
+            </span>
+            {historyBanner.snapshotRows < 10_000 &&
+              historyBanner.totalRows > historyBanner.snapshotRows && (
+                <button
+                  type="button"
+                  className="term-history-btn term-history-btn-primary"
+                  disabled={historyBanner.loading}
+                  onClick={loadMoreHistory}
+                >
+                  <ChevronUp size={12} aria-hidden="true" />
+                  <span>
+                    {historyBanner.loading
+                      ? "Loading…"
+                      : `Load +${Math.min(
+                          2000,
+                          Math.min(10_000, historyBanner.totalRows) - historyBanner.snapshotRows,
+                        ).toLocaleString()}`}
+                  </span>
+                </button>
+              )}
+            {onOpenFullHistory && (
+              <button
+                type="button"
+                className="term-history-btn"
+                onClick={() => onOpenFullHistory(session)}
+              >
+                <History size={12} aria-hidden="true" />
+                <span>Full History</span>
+              </button>
+            )}
+          </div>
+        )}
 
       {search.searchOpen && (
         <div

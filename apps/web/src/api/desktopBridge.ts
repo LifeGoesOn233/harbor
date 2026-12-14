@@ -37,6 +37,7 @@ interface HarborDesktopBridge {
     close: () => void;
     isMaximized: () => Promise<boolean>;
     onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
+    onResizeStateChange?: (cb: (resizing: boolean) => void) => () => void;
   };
   zoom?: {
     getFactor: () => number;

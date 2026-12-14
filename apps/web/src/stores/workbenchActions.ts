@@ -311,6 +311,20 @@ export const workbenchActions = {
       );
   },
 
+  openSessionHistory: (s: SessionSummary) => {
+    const ctx = getActiveContextSnapshot();
+    const layoutKey = ctx.activeLayoutKey ?? s.project_id;
+    useWorkbenchStore
+      .getState()
+      .openPreviewInWorkbench(
+        s.id,
+        layoutKey,
+        { kind: "history", sessionId: s.id, title: s.title },
+        useHubStore.getState().sessions,
+        { resetView: true, preview: false },
+      );
+  },
+
   toggleDiffStaged: (sid: string, repoRelPath: string, filePath: string | undefined, staged: boolean) => {
     const ctx = getActiveContextSnapshot();
     const { sessions, focusedSession } = resolveActiveLayoutKey();

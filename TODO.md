@@ -78,9 +78,13 @@
   - 清理本地残留的 `.claude/worktrees/`（4 个已合入旧 worktree）与 `artifacts/` 目录。
 - [x] **架构与契约文档全量同步**
   - 同步更新 [README.md](README.md)、[protocol.md](docs/protocol.md)、[architecture.md](docs/architecture.md)、[ADR 0005](docs/adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)、[HANDOFF.md](docs/HANDOFF.md)、[roadmap.md](docs/roadmap.md)、[DESIGN.md](docs/DESIGN.md) 与 [e2e-baseline.md](docs/e2e-baseline.md)，消除 v3/SFTP、`/api/fonts`、不存在文件路径及协议默认值漂移。
+- [x] **Gate 4 实机验收阻断修复（Mac 远端连 Hub 验收暴露，方案见 [gate4-terminal-reattach-and-transport-plan.md](docs/gate4-terminal-reattach-and-transport-plan.md) 与 [ADR 0006](docs/adr/0006-shadow-vt-snapshot-and-compressed-ws-transport.md)）**
+  - [x] **终端退出重开全量重放 / `agy` 从头滚到尾（P0）**：已干净升级 `PROTOCOL_VERSION = 5`；引入基于 `libghostty-vt`（`10 MiB` 干净历史 + `?1049h`/`DECSCUSR`/`DECTCEM` `?25h`/`?25l`/`?2026` 保护）的 [Shadow VT Actor](crates/harbor-daemon/src/vt/ghostty.rs) 与 `yawc 0.5`（`permessage-deflate` + 3 通道优先级 + `96/16/8 KiB` 按会话信用流控 + `>512 KiB` 慢客户端快照追平）[transport/ws.rs](crates/harbor-daemon/src/transport/ws.rs)；采用方案 2A（冷重连 `≤ 1,000` 行压缩 VT 快照免信用停顿一次性水合 + 在线 `scrollback: 10000` + 顶部轻量历史横幅 `Showing latest X / Y` / `Load +2,000` / `Full History` + 右键 `Open Full History` 只读预览 Tab [TerminalPane.tsx](apps/web/src/components/TerminalPane.tsx)）。
+  - [x] **Resize 拖动屏闪、松手延迟与 `agy` 主屏错乱（P1）**：已在 [resizeDragState.ts](apps/web/src/utils/resizeDragState.ts)、[useTerminalSizing.ts](apps/web/src/hooks/useTerminalSizing.ts)、[useTerminalLifecycle.ts](apps/web/src/hooks/useTerminalLifecycle.ts)、[terminalFit.ts](apps/web/src/utils/terminalFit.ts) 与 Electron `will-resize`/`resized` 移除 `60ms + 100ms` 串联重置，实现分屏/侧栏/窗口拖动期同步冻结前后端 resize 与松手 `0ms` 提交、`150ms` OS 窗口防抖、`PtySync` 前零多余 `SIGWINCH`、后端 `PrebufferHold` 三段式 `agy` resize 吸收（`25ms / 45ms / 1500ms`，`RESIZE_WATCH_WINDOW = 2000ms`）、前端 `proposeTerminalDimensionsSafely` 延迟 `term.resize()` 原子切换（`1800ms` 兜底）、`rAF` 合并写入与 [webglPool.ts](apps/web/src/api/webglPool.ts) 图集刷新。
+  - [x] **macOS Markdown 超链接 `Ctrl+Click` 不跳转与链接交互对齐（P1）**：[MarkdownPreviewBody.tsx](apps/web/src/components/preview/MarkdownPreviewBody.tsx) 保持原生单击/`Cmd+Click` 跳转与 `Ctrl+Click` 右键菜单，补充解析路径悬停 `title` 提示及远端 Hub 越界外链可见 toast 提示。
 - [ ] **Gate 4 最终退出签收**
-  - [x] 全套本地自动化门禁全绿（`cargo fmt --check`、Clippy `-D warnings`、Rust 单测 178 项、Vitest 23 文件 / 93 项、桌面单测 15 项、`check:e2e`、生产包体 `930.82 kB / 1100 kB`、`check-versions`、5 套 Playwright 基线共 73 项 + UI 画廊 2 项）；
-  - [ ] 完成终端架构收口后的 **Linux 物理桌面真机 IME 复核**，以及 GitHub Actions `ubuntu-latest` 上真实 `x86_64-unknown-linux-musl` 构建与 SSH 部署冒烟验收。
+  - [x] 全套本地自动化门禁全绿（`cargo fmt --check`、Clippy `-D warnings`、Rust 单测 197 项、Vitest 25 文件 / 98 项、桌面单测 15 项、`check:e2e`、生产包体 `940.05 kB / 1100 kB`、`check-versions`、静态 `x86_64-unknown-linux-musl` `harbor-daemon` 构建与 `--version` 验证、Playwright `terminal-resize-workbench` + `terminal-reattach-workbench` 共 6 项全过，含模拟 `45 KB/s + 200ms RTT` 弱网 `414ms` / `1820 wire bytes` 冷重连与三段式 `agy` 延迟重排验证）；
+  - [ ] 完成终端架构收口后的 **Linux 物理桌面真机 IME 复核**、GitHub Actions CI/Release `x86_64-unknown-linux-musl` + Zig `0.17.1` 构建验证，以及 **Mac/Hub 双端重连/Resize 实机复核签收**。
 
 ---
 

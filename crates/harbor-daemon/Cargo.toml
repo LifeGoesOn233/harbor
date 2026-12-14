@@ -10,6 +10,7 @@ bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+ghostty-vt.workspace = true
 harbor-core.workspace = true
 harbor-protocol.workspace = true
 png = "0.18.1"
@@ -19,12 +20,12 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tokio-tungstenite.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 vte.workspace = true
+yawc.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

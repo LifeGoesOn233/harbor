@@ -194,6 +194,12 @@ export const usePreviewStore = create<PreviewStoreState>((set, get) => ({
           kind: "file",
           data: await harborApi.readSessionFile(sessionId, descriptor.relPath, controller.signal),
         };
+      } else if (descriptor.kind === "history") {
+        nextTarget = {
+          kind: "history",
+          data: await harborApi.getSessionHistory(descriptor.sessionId, controller.signal),
+          title: descriptor.title,
+        };
       } else {
         try {
           const structured = await harborApi.getSessionGitStructuredDiff(

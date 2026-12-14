@@ -362,7 +362,7 @@ test.describe("Harbor Electron Desktop Shell", () => {
   for (const [label, healthPayload, expectedFragment] of [
     [
       "rejects a Harbor Node endpoint without issuing business requests",
-      { status: "ok", mode: "node", protocol_version: 4, version: "0.2.1", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
+      { status: "ok", mode: "node", protocol_version: 5, version: "0.2.1", pid: 1, uptime_secs: 1, data_dir: "/tmp" },
       "mode",
     ],
     [

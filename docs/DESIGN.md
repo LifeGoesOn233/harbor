@@ -91,7 +91,7 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 │◈│  ● Codex │ › Ask Codex to inspect…         │ @pty.rs#L422    │   ● pty.rs│
 │Aa│  ◐ Claude│                                 │                 │   · node  │
 ├─┴──────────┴─────────────────────────────────┴─────────────────┴───────────┤
-│ ● daemon v0.2.1 · Hub v4   local:main   Maple Mono NF CN · 13.5px    100%  │ 24px Status Bar
+│ ● daemon v0.2.1 · Hub v5   local:main   Maple Mono NF CN · 13.5px    100%  │ 24px Status Bar
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -103,8 +103,8 @@ Harbor is an Agent-First ADE where terminal TUIs (`claude`, `codex`, `agy`, `ssh
 ## 5. Terminal Reattach & Layout Invariants & Global Shortcuts
 
 ### Full-Screen TUI Reattach & Resize Stability (`agy` / `codex` / `claude`)
-1. **Fit Before Subscribe**: Mount `@xterm/xterm` and compute real `cols × rows` via `fitTerminalSafely` before sending `subscribe_session`, avoiding 80×24 scrollback distortion; host resize uses ~100 ms trailing-edge debounce for backend `PtyResize` while cancelling stale timers on dimension revert.
-2. **Cursor-Scoped Replay Query Guard**: `PtySync` suppresses automated terminal query responses (`DA` / `DSR` / `DECRPM` / `OSC 10/11`) strictly for non-empty history replay snapshots (and skips suppression on fresh zero-history sessions or trailing live frames) so live TUI capability probes succeed without echoing stale responses.
+1. **Fit Local Before Subscribe & Zero Spurious `SIGWINCH`**: Mount `@xterm/xterm` and call `fitLocalOnly()` before `subscribe_session`, deferring `sendPtyResize` until `PtySync` reports server `(cols, rows)`; sash drags freeze both `term.resize()` and `sendPtyResize()` with `0ms` synchronous commit on pointer release, while OS window resize uses a single `150ms` trailing-edge debounce.
+2. **Shadow VT Snapshot Hydration & Flow Control**: Cold reattach transfers at most `1,000` clean `Format::Vt` rows compressed via `permessage-deflate` (keeping `scrollback: 10000` while attached), suppresses automated query echoes cleanly (`hydratingRef` + server `had_detached_reply`), acknowledges live writes every `8 KiB`, coalesces live chunks per `rAF`, and refreshes WebGL texture atlases (`clearTextureAtlas()` + `refresh()`) on visibility/context recovery; full `10 MiB` clean history opens read-only via `Open Full History`.
 3. **Layout-Preserving Hidden Terminal Dock**: Background kept-alive terminals hide with `visibility: hidden; pointer-events: none; position: absolute` while preserving dimensions and `scrollTop`, preventing `display: none` reflow glitches and tab-switch flicker.
 
 ### Standard Workbench Shortcuts

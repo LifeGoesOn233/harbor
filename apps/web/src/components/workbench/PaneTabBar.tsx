@@ -1,6 +1,7 @@
 import {
   Columns2,
   GitCompareArrows,
+  History,
   Maximize2,
   Minimize2,
   Plus,
@@ -70,7 +71,9 @@ const PreviewTabButton = memo(function PreviewTabButton({
   const fullTitle =
     (tab.descriptor.kind === "file"
       ? tab.descriptor.relPath
-      : `${tab.descriptor.repoRelPath}${tab.descriptor.filePath ? `/${tab.descriptor.filePath}` : ""}`) +
+      : tab.descriptor.kind === "history"
+        ? `${tab.descriptor.title} (Full History)`
+        : `${tab.descriptor.repoRelPath}${tab.descriptor.filePath ? `/${tab.descriptor.filePath}` : ""}`) +
     sizeText +
     (isEphemeral ? " (Preview — double-click to keep open)" : "");
 
@@ -122,6 +125,8 @@ const PreviewTabButton = memo(function PreviewTabButton({
     >
       {tab.descriptor.kind === "diff" ? (
         <GitCompareArrows size={12} color="var(--status-warn)" />
+      ) : tab.descriptor.kind === "history" ? (
+        <History size={12} />
       ) : (
         <FileTypeIcon path={tab.descriptor.relPath} size={13} />
       )}

@@ -12,7 +12,7 @@ function hubHealth(version: string, overrides: Record<string, unknown> = {}) {
   return {
     status: "ok",
     mode: "hub",
-    protocol_version: 4,
+    protocol_version: 5,
     version,
     pid: 1,
     uptime_secs: 1,
@@ -25,7 +25,7 @@ async function mockHub(page: Page, intercept?: (route: Route) => Promise<boolean
   const sockets: string[] = [];
   await page.routeWebSocket(/\/ws$/, (ws) => {
     sockets.push(ws.url());
-    ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 4 }));
+    ws.send(JSON.stringify({ type: "hello", version: "0.2.1", protocol_version: 5 }));
     onSocket?.(ws);
   });
   await page.route(url => url.pathname.startsWith("/api/"), async (route) => {

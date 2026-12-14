@@ -97,6 +97,7 @@ interface PreviewBodyRouterProps {
   onDiffContextMenu: (ctx: DiffSelectionContext) => void;
   onMarkdownContextMenu: (x: number, y: number, selectedText: string) => void;
   onOpenFileLink?: (relPath: string, opts?: { startLine?: number; endLine?: number }) => void;
+  onShowToast?: (msg: string) => void;
 }
 
 export function PreviewBodyRouter({
@@ -142,6 +143,7 @@ export function PreviewBodyRouter({
   onDiffContextMenu,
   onMarkdownContextMenu,
   onOpenFileLink,
+  onShowToast,
 }: PreviewBodyRouterProps) {
   if (loading) {
     return <div className="empty-state">Loading preview…</div>;
@@ -233,6 +235,7 @@ export function PreviewBodyRouter({
                 onOpenFileLink={onOpenFileLink}
                 onImageLightbox={onImageLightbox}
                 onContextMenu={onMarkdownContextMenu}
+                onShowToast={onShowToast}
               />
             );
           }}
@@ -309,6 +312,35 @@ export function PreviewBodyRouter({
         />
       );
     }
+  } else if (target.kind === "history") {
+    body = (
+      <LazyViewerSlot
+        title="session history viewer"
+        resetKey={`${viewKey ?? "hist"}::cm`}
+        render={(attempt) => {
+          const CodeMirrorDocumentView = lazyCodeMirrorDoc.getComponent(attempt);
+          return (
+            <CodeMirrorDocumentView
+              relPath={`${target.data.session_id}.log`}
+              value={target.data.content}
+              editable={false}
+              lineChanges={null}
+              selStart={selStart}
+              selEnd={selEnd}
+              scrollToLineReq={scrollToLineReq}
+              onScrollToLineConsumed={onScrollToLineConsumed}
+              initialScrollTop={initialScrollTop}
+              onChange={() => {}}
+              onSave={() => {}}
+              onTextSelection={onTextSelection}
+              onLineClick={onLineClick}
+              onScrollChange={onScrollChange}
+              onContextMenuSelection={onDocumentContextMenu}
+            />
+          );
+        }}
+      />
+    );
   } else {
     const structuredDiff = target.structured ?? null;
     if (structuredDiff && structuredDiff.files.length > 0) {

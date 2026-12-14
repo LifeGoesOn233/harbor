@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -18,16 +17,17 @@ use harbor_protocol::{
     GitBranchesResponse, GitCheckoutRequest, GitCommitRequest, GitDiffResponse, GitDiscardRequest,
     GitFileLineChangesResponse, GitLogResponse, GitStageRequest, GitStructuredDiffResponse,
     GitSyncRequest, HealthResponse, NodeCreateSessionRequest, NodeDiscoverResponse,
-    PasteSessionRequest, ProjectGitStatusResponse, SessionSummary, SessionTailResponse,
-    WsServerEvent,
+    PasteSessionRequest, ProjectGitStatusResponse, SessionHistoryResponse, SessionSummary,
+    SessionTailResponse, WsServerEvent,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tower_http::trace::TraceLayer;
+use yawc::IncomingUpgrade;
 
 use crate::node_core::{NodeCore, NodeCoreErr};
-use crate::transport::ws::serve_ws;
+use crate::transport::ws::{harbor_ws_options, serve_ws};
 
 /// Configuration for `harbor-daemon --mode node`.
 #[derive(Debug, Clone, Default)]
@@ -285,6 +285,8 @@ pub fn build_node_router(state: NodeRuntime) -> Router {
         .route("/node/sessions/{id}", delete(node_delete_session))
         .route("/node/sessions/{id}/paste", post(node_paste_session))
         .route("/node/sessions/{id}/tail", get(node_tail_session))
+        .route("/node/sessions/{id}/history", get(node_history_session))
+        .route("/node/sessions/{id}/snapshot", get(node_snapshot_session))
         .route("/node/hooks/agent", post(node_agent_hook))
         .route("/api/hooks/agent", post(node_agent_hook))
         .route("/node/ws", get(node_ws_handler))
@@ -662,7 +664,51 @@ async fn node_tail_session(
     state
         .core
         .session_tail(&id, max_bytes, strip_ansi)
+        .await
         .map(Json)
+}
+
+async fn node_history_session(
+    State(state): State<NodeRuntime>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionHistoryResponse>, NodeCoreErr> {
+    state.core.session_history(&id).await.map(Json)
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotQuery {
+    max_rows: Option<u32>,
+}
+
+async fn node_snapshot_session(
+    State(state): State<NodeRuntime>,
+    Path(id): Path<String>,
+    Query(query): Query<SnapshotQuery>,
+) -> Result<Response, NodeCoreErr> {
+    let snap = state.core.session_snapshot_vt(&id, query.max_rows).await?;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-harbor-cols", snap.cols.into());
+    headers.insert("x-harbor-rows", snap.rows.into());
+    headers.insert("x-harbor-snapshot-rows", snap.snapshot_rows.into());
+    headers.insert("x-harbor-total-rows", snap.total_rows.into());
+    headers.insert(
+        "x-harbor-truncated-history",
+        if snap.truncated_history {
+            "true"
+        } else {
+            "false"
+        }
+        .parse()
+        .expect("static header"),
+    );
+    headers.insert(
+        "x-harbor-applied-offset",
+        snap.applied_offset
+            .to_string()
+            .parse()
+            .expect("numeric header"),
+    );
+    Ok((StatusCode::OK, headers, snap.bytes).into_response())
 }
 
 async fn node_paste_session(
@@ -685,13 +731,25 @@ async fn node_agent_hook(
 }
 
 async fn node_ws_handler(
-    ws: WebSocketUpgrade,
+    ws: IncomingUpgrade,
     State(state): State<NodeRuntime>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| async move {
-        let _guard = WsConnectionGuard::new(state.clone());
-        serve_ws(socket, std::sync::Arc::new(state.core.clone())).await;
-    })
+    match ws.upgrade(harbor_ws_options()) {
+        Ok((resp, fut)) => {
+            tokio::spawn(async move {
+                let _guard = WsConnectionGuard::new(state.clone());
+                if let Ok(socket) = fut.await {
+                    serve_ws(socket, std::sync::Arc::new(state.core.clone())).await;
+                }
+            });
+            resp.into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            format!("WebSocket upgrade failed: {err}"),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-export const SUPPORTED_PROTOCOL_VERSION = 4;
+export const SUPPORTED_PROTOCOL_VERSION = 5;
 
 export function findDaemonBinary({
   devUrl,

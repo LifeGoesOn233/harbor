@@ -87,6 +87,18 @@ export function PreviewHeaderActions({
           truncated
         </span>
       )}
+      {target?.kind === "history" && (
+        <>
+          <span className="tag" style={{ flexShrink: 0 }}>
+            {target.data.total_lines} lines
+          </span>
+          {target.data.truncated && (
+            <span className="tag tag-accent" style={{ flexShrink: 0 }}>
+              truncated
+            </span>
+          )}
+        </>
+      )}
       {target?.kind === "diff" && target.data.commit && (
         <span className="tag tag-accent" style={{ flexShrink: 0 }}>
           {target.data.commit.slice(0, 7)}

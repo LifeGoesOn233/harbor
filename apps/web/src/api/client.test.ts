@@ -179,17 +179,23 @@ describe("api client daemon profiles", () => {
         () => eventsOrder.push("chunk"),
         (sync) =>
           eventsOrder.push(
-            `sync:${sync.start_offset}:${sync.end_offset}:${sync.reset}:${sync.already_attached}`,
+            `sync:${sync.kind}:${sync.start_offset}:${sync.end_offset}:${sync.reset}:${sync.cols}x${sync.rows}`,
           ),
       );
       ws1.onmessage?.({
         data: JSON.stringify({
           type: "pty_sync",
           session_id: syncSessionId,
+          kind: "delta",
           start_offset: 100,
           end_offset: 250,
           reset: false,
-          already_attached: true,
+          cols: 120,
+          rows: 36,
+          snapshot_bytes: 0,
+          snapshot_rows: 0,
+          total_rows: 0,
+          truncated_history: false,
         }),
       });
       const binFrame = new Uint8Array(17 + 2);
@@ -199,7 +205,17 @@ describe("api client daemon profiles", () => {
       binFrame[17] = 65;
       binFrame[18] = 66;
       ws1.onmessage?.({ data: binFrame.buffer });
-      expect(eventsOrder).toEqual(["sync:100:250:false:true", "chunk"]);
+      expect(eventsOrder).toEqual(["sync:delta:100:250:false:120x36", "chunk"]);
+
+      ws1.sent.length = 0;
+      expect(client.harborWs.requestExpandedSnapshot(syncSessionId, 3000)).toBe(true);
+      expect(ws1.sent).toEqual([
+        JSON.stringify({
+          type: "subscribe_session",
+          session_id: syncSessionId,
+          max_rows: 3000,
+        }),
+      ]);
       unsubSync();
 
       // Incompatible protocol in Hello disconnects immediately and notifies onProtocolError.
@@ -432,22 +448,40 @@ describe("api client daemon profiles", () => {
         .map((buf) => decoder.decode(new Uint8Array(buf).subarray(17)));
       expect(sentTexts).toEqual(["off-1", "off-2", "live-3"]);
 
-      // PTY subscription tracks stream offsets and sends from_offset across transient reconnects.
+      // PTY subscription tracks stream offsets (ignoring snapshot payload bytes) across transient reconnects.
       const unsubPtyOffset = client.subscribeSession(sid, () => {});
       ws5.onmessage?.({
         data: JSON.stringify({
           type: "pty_sync",
           session_id: sid,
+          kind: "snapshot",
           start_offset: 100,
           end_offset: 105,
-          reset: false,
-          already_attached: true,
+          reset: true,
+          cols: 120,
+          rows: 36,
+          snapshot_bytes: 12,
+          snapshot_rows: 10,
+          total_rows: 10,
+          truncated_history: false,
         }),
       });
-      const outA = new Uint8Array(17 + 8);
-      outA[0] = 0x01;
-      outA[16] = 0x77;
-      ws5.onmessage?.({ data: outA.buffer });
+      const snapA = new Uint8Array(17 + 12);
+      snapA[0] = 0x01;
+      snapA[16] = 0x77;
+      ws5.onmessage?.({ data: snapA.buffer });
+      const liveA = new Uint8Array(17 + 8);
+      liveA[0] = 0x01;
+      liveA[16] = 0x77;
+      ws5.onmessage?.({ data: liveA.buffer });
+      client.sendPtyAck(sid, 8192);
+      client.sendFocusSession(sid);
+      expect(ws5.sent).toContain(
+        JSON.stringify({ type: "pty_ack", session_id: sid, consumed_bytes: 8192 }),
+      );
+      expect(ws5.sent).toContain(
+        JSON.stringify({ type: "focus_session", session_id: sid }),
+      );
       ws5.close();
       await vi.advanceTimersByTimeAsync(500);
       const ws6 = FakeWs.instances[5]!;
@@ -461,7 +495,7 @@ describe("api client daemon profiles", () => {
         }),
       });
       expect(ws6.sent).toContain(
-        JSON.stringify({ type: "subscribe_session", session_id: sid, from_offset: 108 }),
+        JSON.stringify({ type: "subscribe_session", session_id: sid, from_offset: 113 }),
       );
       unsubPtyOffset();
 

@@ -296,16 +296,19 @@ fn looks_like_shell_prompt_title(s: &str) -> bool {
 
 /// Stateful plain-text extractor that strips ANSI CSI/OSC/ESC sequences across arbitrary chunk
 /// boundaries and appends readable UTF-8 bytes (`print` chars + `\n`, `\r`, `\t`).
+#[cfg(test)]
 pub struct PlainTextExtractor {
     parser: Parser,
 }
 
+#[cfg(test)]
 impl Default for PlainTextExtractor {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl PlainTextExtractor {
     pub fn new() -> Self {
         Self {

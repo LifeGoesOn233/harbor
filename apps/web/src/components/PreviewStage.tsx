@@ -67,6 +67,26 @@ export const PreviewStage = memo(function PreviewStage({
   const [sent, setSent] = useState(false);
   const [sendingReview, setSendingReview] = useState(false);
   const [deliveryError, setDeliveryError] = useState<string | null>(null);
+  const [noticeToast, setNoticeToast] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const showNoticeToast = useCallback((msg: string) => {
+    setNoticeToast(msg);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setNoticeToast(null);
+    }, 3500);
+  }, []);
+  useEffect(
+    () => () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    },
+    [],
+  );
   const [reviewSent, setReviewSent] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const [mediaLoadErr, setMediaLoadErr] = useState(false);
@@ -189,6 +209,7 @@ export const PreviewStage = memo(function PreviewStage({
     setAnnotatingRef(null);
     setAnnotationDraft("");
     setDeliveryError(null);
+    setNoticeToast(null);
     setContextMenu(null);
   }, [viewKey, rawFileUrl, isControlledDraft]);
 
@@ -290,6 +311,14 @@ export const PreviewStage = memo(function PreviewStage({
       }
       return `@${target.data.rel_path}`;
     }
+    if (target.kind === "history") {
+      if (selStart !== null) {
+        const a = Math.min(selStart, selEnd ?? selStart);
+        const b = Math.max(selStart, selEnd ?? selStart);
+        return a === b ? `session-history#L${a}` : `session-history#L${a}-L${b}`;
+      }
+      return `session-history (${target.title})`;
+    }
     const repoPrefix =
       target.data.repo_rel_path === "." ? "" : `${target.data.repo_rel_path}/`;
     if (target.data.commit) {
@@ -386,7 +415,22 @@ export const PreviewStage = memo(function PreviewStage({
 
   const handleDocumentContextMenu = useCallback(
     (ctx: CodeMirrorSelectionContext) => {
-      if (!fileRelPath) return;
+      if (!fileRelPath) {
+        if (target?.kind === "history") {
+          const lineRef =
+            ctx.startLine === ctx.endLine
+              ? `session-history#L${ctx.startLine}`
+              : `session-history#L${ctx.startLine}-L${ctx.endLine}`;
+          setContextMenu({
+            x: ctx.x,
+            y: ctx.y,
+            refString: lineRef,
+            selectedText: ctx.selectedText,
+            langHint: "text",
+          });
+        }
+        return;
+      }
       const lineRef =
         ctx.startLine === ctx.endLine
           ? `@${fileRelPath}#L${ctx.startLine}`
@@ -399,7 +443,7 @@ export const PreviewStage = memo(function PreviewStage({
         langHint: languageFenceName(fileRelPath),
       });
     },
-    [fileRelPath],
+    [fileRelPath, target?.kind],
   );
 
   const handleDiffContextMenu = useCallback((ctx: DiffSelectionContext) => {
@@ -517,6 +561,11 @@ export const PreviewStage = memo(function PreviewStage({
         : null}
 
       {deliveryError && <div role="alert" className="error-banner">{deliveryError}</div>}
+      {noticeToast && (
+        <div role="status" className="error-banner" style={{ margin: "6px 10px 0" }}>
+          {noticeToast}
+        </div>
+      )}
       {saveError && (
         <div className="error-banner" style={{ margin: "6px 10px 0" }}>
           {saveError}
@@ -579,6 +628,7 @@ export const PreviewStage = memo(function PreviewStage({
         onDiffContextMenu={handleDiffContextMenu}
         onMarkdownContextMenu={handleMarkdownContextMenu}
         onOpenFileLink={onOpenFileLink}
+        onShowToast={showNoticeToast}
       />
 
       <SendToSessionMenu

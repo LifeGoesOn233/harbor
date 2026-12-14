@@ -3,4 +3,4 @@
 /**
  * JSON WebSocket events sent from clients to `harbor-daemon`.
  */
-export type WsClientEvent = { "type": "ping", timestamp_ms: number, } | { "type": "subscribe_session", session_id: string, from_offset?: number, } | { "type": "unsubscribe_session", session_id: string, };
+export type WsClientEvent = { "type": "ping", timestamp_ms: number, } | { "type": "subscribe_session", session_id: string, from_offset?: number, max_rows?: number, } | { "type": "unsubscribe_session", session_id: string, } | { "type": "pty_ack", session_id: string, consumed_bytes: number, } | { "type": "focus_session", session_id?: string, };

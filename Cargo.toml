@@ -13,12 +13,13 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-axum = { version = "0.8", features = ["ws"] }
+axum = "0.8"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
 futures-util = "0.3"
+ghostty-vt = { version = "0.9.0", default-features = false }
 portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -26,7 +27,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.29"
 toml = "0.8"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
@@ -34,6 +34,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ts-rs = "12"
 uuid = { version = "1", features = ["v4", "serde"] }
 vte = "0.15"
+yawc = { version = "0.5", default-features = false, features = ["axum", "zlib", "rustls-ring"] }
 
 harbor-protocol = { path = "crates/harbor-protocol" }
 harbor-core = { path = "crates/harbor-core" }

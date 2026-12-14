@@ -16,11 +16,13 @@ import { usePreviewStore } from "./stores/previewStore";
 import { workbenchActions } from "./stores/workbenchActions";
 import { useFocusedSession } from "./stores/workbenchSelectors";
 import { useWorkbenchStore } from "./stores/workbenchStore";
+import { bindDesktopWindowResizeDrag } from "./utils/resizeDragState";
 
 export function App() {
   const activeProfile = useHubStore((s) => s.activeProfile);
   useEffect(() => onDesktopNotificationClick(handleDesktopNotificationTarget), []);
   useEffect(() => useHubStore.getState().connectSubscriptions(), []);
+  useEffect(() => bindDesktopWindowResizeDrag(), []);
   return <HubWorkbench key={`${activeProfile.id}:${activeProfile.url}`} />;
 }
 

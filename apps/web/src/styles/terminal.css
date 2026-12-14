@@ -84,6 +84,97 @@
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
   }
 
+  /* Top-edge truncated history floating pill (visible only when scrolled to top) */
+  .term-history-banner {
+    position: absolute;
+    top: 8px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 15;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: calc(100% - 24px);
+    padding: 4px 8px 4px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: rgba(26, 24, 22, 0.92);
+    backdrop-filter: blur(8px);
+    color: var(--text-secondary);
+    font-family: var(--font-ui-detail);
+    font-size: var(--ui-text-11);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+
+  .term-history-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .term-history-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-family: var(--font-ui-detail);
+    font-size: var(--ui-text-11);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background 150ms cubic-bezier(0.2, 0, 0, 1),
+      border-color 150ms cubic-bezier(0.2, 0, 0, 1),
+      transform 150ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .term-history-btn-primary {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  @media (hover: hover) {
+    .term-history-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+
+    .term-history-btn-primary:hover:not(:disabled) {
+      background: rgba(var(--accent-rgb), 0.24);
+      border-color: var(--accent);
+    }
+  }
+
+  .term-history-btn:not(:disabled):active {
+    transform: scale(0.96);
+  }
+
+  .term-history-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .term-history-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .term-history-btn {
+      transition: none;
+    }
+
+    .term-history-btn:not(:disabled):active {
+      transform: none;
+    }
+  }
+
   /* Terminal Right-Click Context Menu & File Drop Overlay */
   .term-drop-overlay {
     position: absolute;

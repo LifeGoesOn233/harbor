@@ -169,7 +169,7 @@ function makeHealth(): HealthResponse {
     status: "ok",
     mode: "hub",
     version: "0.2.1",
-    protocol_version: 4,
+    protocol_version: 5,
     pid: 1234,
     uptime_secs: 10,
     data_dir: "/tmp/harbor",

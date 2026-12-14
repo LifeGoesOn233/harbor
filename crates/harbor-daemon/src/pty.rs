@@ -11,17 +11,22 @@ use harbor_core::adapter::{find_adapter, primary_turn_source_for_preset};
 use harbor_core::path::expand_home_path;
 use harbor_protocol::{
     AgentHookRequest, CommandSpec, CreateSessionRequest, GitRepoRef, NodeRef, PortForwardSpec,
-    ProcessState, SessionCapabilities, SessionState, SessionSummary, SessionTailResponse,
-    SessionWorkload, TurnResult, TurnSource, TurnState, WsServerEvent,
+    ProcessState, PtySyncKind, SessionCapabilities, SessionHistoryResponse, SessionState,
+    SessionSummary, SessionTailResponse, SessionWorkload, TurnResult, TurnSource, TurnState,
+    WsServerEvent,
 };
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::osc::{OscEvent, OscScanner, OscSignal, PlainTextExtractor};
+use crate::osc::{OscEvent, OscScanner, OscSignal};
 use crate::turn::{TurnTracker, TurnTransition, legacy};
+use crate::vt::{
+    DEFAULT_VT_MAX_SCROLLBACK_BYTES, VtActorHandle, VtSnapshot, clamp_snapshot_max_rows,
+};
 
-const MAX_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RAW_DELTA_RING_BYTES: usize = 512 * 1024;
+const INITIAL_RAW_ATTACH_MAX_BYTES: usize = 16 * 1024;
 pub const MAX_TAIL_BYTES: usize = 256 * 1024;
 const PTY_WRITER_QUEUE_CAP: usize = 256;
 
@@ -91,33 +96,42 @@ struct PtyWriteReq {
     ack: Option<oneshot::Sender<Result<(), String>>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PtyLiveChunk {
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub bytes: Bytes,
+}
+
 pub struct PtySubscription {
-    pub snapshot: Bytes,
-    pub live_rx: broadcast::Receiver<Bytes>,
+    pub kind: PtySyncKind,
+    pub initial_bytes: Bytes,
+    pub live_rx: broadcast::Receiver<PtyLiveChunk>,
     pub start_offset: u64,
     pub end_offset: u64,
     pub reset: bool,
-    pub already_attached: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub snapshot_rows: u32,
+    pub total_rows: u32,
+    pub truncated_history: bool,
 }
 
-struct ScrollbackBuffer {
+struct RawDeltaRing {
     buf: VecDeque<u8>,
     total_bytes: u64,
-    plain_buf: VecDeque<u8>,
-    plain_total_bytes: u64,
-    plain_extractor: PlainTextExtractor,
 }
 
 fn push_bounded_deque(buf: &mut VecDeque<u8>, total_bytes: &mut u64, data: &[u8]) {
     *total_bytes = total_bytes.saturating_add(data.len() as u64);
-    if data.len() >= MAX_SCROLLBACK_BYTES {
+    if data.len() >= MAX_RAW_DELTA_RING_BYTES {
         buf.clear();
-        buf.extend(&data[data.len() - MAX_SCROLLBACK_BYTES..]);
+        buf.extend(&data[data.len() - MAX_RAW_DELTA_RING_BYTES..]);
         return;
     }
     buf.extend(data);
-    if buf.len() > MAX_SCROLLBACK_BYTES {
-        let excess = buf.len() - MAX_SCROLLBACK_BYTES;
+    if buf.len() > MAX_RAW_DELTA_RING_BYTES {
+        let excess = buf.len() - MAX_RAW_DELTA_RING_BYTES;
         buf.drain(..excess);
     }
 }
@@ -149,68 +163,49 @@ fn tail_from_deque(buf: &VecDeque<u8>, total_bytes: u64, max_bytes: usize) -> (V
     (out, total_bytes, truncated)
 }
 
-impl ScrollbackBuffer {
+impl RawDeltaRing {
     fn new() -> Self {
         Self {
             buf: VecDeque::with_capacity(64 * 1024),
             total_bytes: 0,
-            plain_buf: VecDeque::with_capacity(32 * 1024),
-            plain_total_bytes: 0,
-            plain_extractor: PlainTextExtractor::new(),
         }
     }
 
     fn push(&mut self, data: &[u8]) {
         push_bounded_deque(&mut self.buf, &mut self.total_bytes, data);
-        let mut plain = Vec::with_capacity(data.len());
-        self.plain_extractor.advance_into(data, &mut plain);
-        if !plain.is_empty() {
-            push_bounded_deque(&mut self.plain_buf, &mut self.plain_total_bytes, &plain);
-            let mut trimmed = 0;
-            while trimmed < 3 && self.plain_buf.front().is_some_and(|b| (b & 0xC0) == 0x80) {
-                self.plain_buf.pop_front();
-                trimmed += 1;
-            }
-        }
     }
 
-    fn slice_from(&self, from_offset: Option<u64>) -> (Bytes, u64, u64, bool) {
+    fn slice_from(&self, from_offset: u64) -> Option<(Vec<u8>, u64)> {
         let end_offset = self.total_bytes;
         let start_offset = end_offset.saturating_sub(self.buf.len() as u64);
-        let (a, b) = self.buf.as_slices();
-        match from_offset {
-            Some(c) if c >= start_offset && c <= end_offset => {
-                let skip = (c - start_offset) as usize;
-                let mut vec = Vec::with_capacity(self.buf.len().saturating_sub(skip));
-                if skip < a.len() {
-                    vec.extend_from_slice(&a[skip..]);
-                    vec.extend_from_slice(b);
-                } else {
-                    vec.extend_from_slice(&b[skip - a.len()..]);
-                }
-                (Bytes::from(vec), c, end_offset, false)
-            }
-            Some(_) => {
-                let mut vec = Vec::with_capacity(self.buf.len());
-                vec.extend_from_slice(a);
-                vec.extend_from_slice(b);
-                (Bytes::from(vec), start_offset, end_offset, true)
-            }
-            None => {
-                let mut vec = Vec::with_capacity(self.buf.len());
-                vec.extend_from_slice(a);
-                vec.extend_from_slice(b);
-                (Bytes::from(vec), start_offset, end_offset, false)
-            }
+        if from_offset < start_offset || from_offset > end_offset {
+            return None;
         }
+        let skip = (from_offset - start_offset) as usize;
+        let (a, b) = self.buf.as_slices();
+        let mut vec = Vec::with_capacity(self.buf.len().saturating_sub(skip));
+        if skip < a.len() {
+            vec.extend_from_slice(&a[skip..]);
+            vec.extend_from_slice(b);
+        } else {
+            vec.extend_from_slice(&b[skip - a.len()..]);
+        }
+        Some((vec, end_offset))
+    }
+
+    fn all_raw_if_small(&self, limit: usize) -> Option<(Vec<u8>, u64)> {
+        if self.total_bytes > limit as u64 || self.buf.len() as u64 != self.total_bytes {
+            return None;
+        }
+        let (a, b) = self.buf.as_slices();
+        let mut vec = Vec::with_capacity(self.buf.len());
+        vec.extend_from_slice(a);
+        vec.extend_from_slice(b);
+        Some((vec, self.total_bytes))
     }
 
     fn raw_tail(&self, max_bytes: usize) -> (Vec<u8>, u64, bool) {
         tail_from_deque(&self.buf, self.total_bytes, max_bytes)
-    }
-
-    fn plain_tail(&self, max_bytes: usize) -> (Vec<u8>, u64, bool) {
-        tail_from_deque(&self.plain_buf, self.plain_total_bytes, max_bytes)
     }
 }
 
@@ -223,8 +218,10 @@ struct ManagedSession {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     killed_explicitly: AtomicBool,
     had_subscriber: AtomicBool,
-    scrollback: Mutex<ScrollbackBuffer>,
-    output_tx: broadcast::Sender<Bytes>,
+    had_detached_reply: AtomicBool,
+    ring: Mutex<RawDeltaRing>,
+    vt: VtActorHandle,
+    output_tx: broadcast::Sender<PtyLiveChunk>,
 }
 
 impl ManagedSession {
@@ -306,7 +303,7 @@ impl PtyManager {
             .and_then(|s| s.child_pid)
     }
 
-    pub fn read_scrollback_tail(
+    pub async fn read_scrollback_tail(
         &self,
         id: Uuid,
         max_bytes: usize,
@@ -316,13 +313,21 @@ impl PtyManager {
             let map = self.sessions.lock().expect("sessions map lock");
             map.get(&id).cloned()?
         };
+        let cap = max_bytes.clamp(1, MAX_TAIL_BYTES);
+        if strip_ansi {
+            let plain = session.vt.export_plain(Some(cap)).await.ok()?;
+            let total_bytes = plain.content.len() as u64;
+            return Some(SessionTailResponse {
+                session_id: id.to_string(),
+                content: plain.content,
+                total_bytes,
+                truncated: plain.truncated,
+                stripped_ansi: true,
+            });
+        }
         let (bytes, total_bytes, truncated) = {
-            let sb = session.scrollback.lock().expect("scrollback lock");
-            if strip_ansi {
-                sb.plain_tail(max_bytes)
-            } else {
-                sb.raw_tail(max_bytes)
-            }
+            let ring = session.ring.lock().expect("ring lock");
+            ring.raw_tail(cap)
         };
         let content = String::from_utf8_lossy(&bytes).into_owned();
         Some(SessionTailResponse {
@@ -330,8 +335,30 @@ impl PtyManager {
             content,
             total_bytes,
             truncated,
-            stripped_ansi: strip_ansi,
+            stripped_ansi: false,
         })
+    }
+
+    pub async fn read_full_history(&self, id: Uuid) -> Option<SessionHistoryResponse> {
+        let session = {
+            let map = self.sessions.lock().expect("sessions map lock");
+            map.get(&id).cloned()?
+        };
+        let plain = session.vt.export_plain(None).await.ok()?;
+        Some(SessionHistoryResponse {
+            session_id: id.to_string(),
+            content: plain.content,
+            total_lines: plain.total_lines,
+            truncated: plain.truncated,
+        })
+    }
+
+    pub async fn snapshot_vt(&self, id: Uuid, max_rows: u32) -> Option<VtSnapshot> {
+        let session = {
+            let map = self.sessions.lock().expect("sessions map lock");
+            map.get(&id).cloned()?
+        };
+        session.vt.snapshot_vt(max_rows).await.ok()
     }
 
     pub fn live_session_count(&self) -> usize {
@@ -484,7 +511,9 @@ impl PtyManager {
             })
             .map_err(|e| format!("failed to spawn PTY writer thread: {e}"))?;
 
-        let (output_tx, _) = broadcast::channel(256);
+        let vt =
+            VtActorHandle::spawn(&id.to_string(), cols, rows, DEFAULT_VT_MAX_SCROLLBACK_BYTES)?;
+        let (output_tx, _) = broadcast::channel::<PtyLiveChunk>(512);
         let title = req.title.unwrap_or(default_title);
         let created_at = Utc::now().to_rfc3339();
         let parent_session_id = req
@@ -529,7 +558,9 @@ impl PtyManager {
             killer: Mutex::new(killer),
             killed_explicitly: AtomicBool::new(false),
             had_subscriber: AtomicBool::new(false),
-            scrollback: Mutex::new(ScrollbackBuffer::new()),
+            had_detached_reply: AtomicBool::new(false),
+            ring: Mutex::new(RawDeltaRing::new()),
+            vt,
             output_tx,
         });
 
@@ -549,16 +580,46 @@ impl PtyManager {
             .spawn(move || {
                 let mut buf = [0u8; 8192];
                 let mut osc_scanner = OscScanner::new();
+                let mut next_offset: u64 = 0;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             let chunk = Bytes::copy_from_slice(&buf[..n]);
+                            let start_offset = next_offset;
+                            let end_offset = start_offset.saturating_add(n as u64);
+                            next_offset = end_offset;
+
+                            let vt_res = reader_session.vt.feed_blocking(chunk.clone(), end_offset);
+                            if reader_session.output_tx.receiver_count() == 0
+                                && !vt_res.pty_replies.is_empty()
                             {
-                                let mut sb =
-                                    reader_session.scrollback.lock().expect("scrollback lock");
-                                sb.push(&buf[..n]);
-                                let _ = reader_session.output_tx.send(chunk);
+                                reader_session
+                                    .had_detached_reply
+                                    .store(true, Ordering::SeqCst);
+                                if let Some(tx) = reader_session
+                                    .writer_tx
+                                    .lock()
+                                    .expect("writer tx lock")
+                                    .clone()
+                                {
+                                    for reply in vt_res.pty_replies {
+                                        let _ = tx.try_send(PtyWriteReq {
+                                            data: Bytes::from(reply),
+                                            ack: None,
+                                        });
+                                    }
+                                }
+                            }
+
+                            {
+                                let mut ring = reader_session.ring.lock().expect("ring lock");
+                                ring.push(&buf[..n]);
+                                let _ = reader_session.output_tx.send(PtyLiveChunk {
+                                    start_offset,
+                                    end_offset,
+                                    bytes: chunk,
+                                });
                             }
 
                             let osc_events = osc_scanner.advance(&buf[..n]);
@@ -669,33 +730,103 @@ impl PtyManager {
         Ok(())
     }
 
-    /// Returns a cursor-aware scrollback slice + live broadcast receiver for a session.
-    pub fn subscribe_from(&self, id: Uuid, from_offset: Option<u64>) -> Option<PtySubscription> {
+    /// Returns 3-tier reattach state (Tier 1 raw startup, Tier 2 warm ring delta, Tier 3 Shadow VT snapshot)
+    /// plus a live broadcast receiver with non-overlapping offset boundaries. When `max_rows` is explicitly
+    /// provided, always returns a fresh Shadow VT snapshot clamped to `[1, MAX_INLINE_SNAPSHOT_ROWS]`.
+    pub async fn subscribe_from(
+        &self,
+        id: Uuid,
+        from_offset: Option<u64>,
+        max_rows: Option<u32>,
+    ) -> Option<PtySubscription> {
         let session = {
             let map = self.sessions.lock().expect("sessions map lock");
             map.get(&id).cloned()?
         };
-        let is_running = session
-            .meta
-            .lock()
-            .expect("meta lock")
-            .tracker
-            .facts
-            .process
-            == ProcessState::Running;
-        // Append+broadcast uses this same lock, so no chunk is both replayed and received live.
-        let sb = session.scrollback.lock().expect("scrollback lock");
+        let (is_running, (cols, rows)) = {
+            let m = session.meta.lock().expect("meta lock");
+            (
+                m.tracker.facts.process == ProcessState::Running,
+                m.last_size,
+            )
+        };
+        // Subscribe before reading ring or taking a VT snapshot so no live chunk is missed across the boundary.
         let live_rx = session.output_tx.subscribe();
-        let (snapshot, start_offset, end_offset, reset) = sb.slice_from(from_offset);
         let had_prev = session.had_subscriber.swap(true, Ordering::SeqCst);
-        let already_attached = had_prev || !is_running || from_offset.is_some();
+
+        // Tier 1: first fresh attach with small startup output -> preserve raw bytes for capability
+        // probes ONLY when the detached VT responder hasn't already answered them (avoids duplicate
+        // DECRPM/DA1 replies when xterm connects).
+        if max_rows.is_none()
+            && from_offset.is_none()
+            && !had_prev
+            && is_running
+            && !session.had_detached_reply.load(Ordering::SeqCst)
+        {
+            let small = {
+                let ring = session.ring.lock().expect("ring lock");
+                ring.all_raw_if_small(INITIAL_RAW_ATTACH_MAX_BYTES)
+            };
+            if let Some((raw, end_offset)) = small {
+                return Some(PtySubscription {
+                    kind: PtySyncKind::Delta,
+                    initial_bytes: Bytes::from(raw),
+                    live_rx,
+                    start_offset: 0,
+                    end_offset,
+                    reset: false,
+                    cols,
+                    rows,
+                    snapshot_rows: 0,
+                    total_rows: 0,
+                    truncated_history: false,
+                });
+            }
+        }
+
+        // Tier 2: warm reconnect within bounded 512 KiB delta ring -> zero-reset delta replay.
+        if max_rows.is_none()
+            && let Some(off) = from_offset
+        {
+            let delta = {
+                let ring = session.ring.lock().expect("ring lock");
+                ring.slice_from(off)
+            };
+            if let Some((bytes, end_offset)) = delta {
+                return Some(PtySubscription {
+                    kind: PtySyncKind::Delta,
+                    initial_bytes: Bytes::from(bytes),
+                    live_rx,
+                    start_offset: off,
+                    end_offset,
+                    reset: false,
+                    cols,
+                    rows,
+                    snapshot_rows: 0,
+                    total_rows: 0,
+                    truncated_history: false,
+                });
+            }
+        }
+
+        // Tier 3: cold attach, explicit max_rows expansion, exited session, or evicted cursor -> atomic Shadow VT snapshot.
+        let snap = session
+            .vt
+            .snapshot_vt(clamp_snapshot_max_rows(max_rows))
+            .await
+            .ok()?;
         Some(PtySubscription {
-            snapshot,
+            kind: PtySyncKind::Snapshot,
+            initial_bytes: snap.bytes,
             live_rx,
-            start_offset,
-            end_offset,
-            reset,
-            already_attached,
+            start_offset: snap.applied_offset,
+            end_offset: snap.applied_offset,
+            reset: true,
+            cols: snap.cols,
+            rows: snap.rows,
+            snapshot_rows: snap.snapshot_rows,
+            total_rows: snap.total_rows,
+            truncated_history: snap.truncated_history,
         })
     }
 
@@ -784,27 +915,31 @@ impl PtyManager {
         };
         let cols = cols.max(10);
         let rows = rows.max(2);
-        let changed = {
+        let prev_size = {
             let mut m = session.meta.lock().expect("meta lock");
             if m.last_size == (cols, rows) {
-                false
-            } else {
-                m.last_size = (cols, rows);
-                true
+                return Ok(());
             }
+            let prev = m.last_size;
+            m.last_size = (cols, rows);
+            prev
         };
-        if !changed {
-            return Ok(());
-        }
+        // Enqueue Shadow VT resize before TIOCSWINSZ so the FIFO actor updates grid dimensions
+        // strictly before SIGWINCH-triggered child output is fed.
+        session.vt.resize_blocking(cols, rows);
         let master = session.master.lock().expect("master lock");
-        master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| PtyWriteError::Io(format!("PTY resize failed: {e}")))
+        if let Err(e) = master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            drop(master);
+            session.meta.lock().expect("meta lock").last_size = prev_size;
+            session.vt.resize_blocking(prev_size.0, prev_size.1);
+            return Err(PtyWriteError::Io(format!("PTY resize failed: {e}")));
+        }
+        Ok(())
     }
 
     pub fn rename_session(
@@ -1228,10 +1363,12 @@ mod tests {
         assert!(activity.last_input_ms.is_some() && activity.last_output_ms.is_some());
 
         // Tail returns ANSI or stripped text cleanly.
-        let raw_tail = manager.read_scrollback_tail(id, 4096, false).unwrap();
+        let raw_tail = manager.read_scrollback_tail(id, 4096, false).await.unwrap();
         assert!(!raw_tail.stripped_ansi);
-        let clean_tail = manager.read_scrollback_tail(id, 4096, true).unwrap();
+        let clean_tail = manager.read_scrollback_tail(id, 4096, true).await.unwrap();
         assert!(clean_tail.stripped_ansi);
+        let history = manager.read_full_history(id).await.unwrap();
+        assert_eq!(history.session_id, id.to_string());
 
         // Same-dimension resize is a clean no-op without throwing.
         manager.resize(id, 120, 36).unwrap();
@@ -1291,34 +1428,169 @@ mod tests {
     }
 
     #[test]
-    fn plain_tail_is_immune_to_cuts_inside_osc_csi_and_utf8() {
-        use super::{MAX_SCROLLBACK_BYTES, ScrollbackBuffer};
+    fn raw_delta_ring_slices_until_eviction_and_trims_utf8_raw_tail() {
+        use super::{MAX_RAW_DELTA_RING_BYTES, RawDeltaRing};
 
-        let mut sb = ScrollbackBuffer::new();
-        sb.push(b"\x1b]0;VERY-LONG-FAKE-TITLE\x07visible");
-        let (tail_15, _, _) = sb.plain_tail(15);
-        assert_eq!(String::from_utf8(tail_15).unwrap(), "visible");
+        let mut ring = RawDeltaRing::new();
+        ring.push(b"hello-world");
+        let (slice, end) = ring.slice_from(6).unwrap();
+        assert_eq!(slice, b"world");
+        assert_eq!(end, 11);
 
-        sb.push(b"\x1b[38;2;255;128;64mhello\x1b[0m");
-        let (tail_5, _, _) = sb.plain_tail(5);
-        assert_eq!(String::from_utf8(tail_5).unwrap(), "hello");
-        let (tail_12, _, _) = sb.plain_tail(12);
-        assert_eq!(String::from_utf8(tail_12).unwrap(), "visiblehello");
+        let (tail_utf8, _, _) = ring.raw_tail(5);
+        assert_eq!(String::from_utf8(tail_utf8).unwrap(), "world");
 
-        sb.push("中文测试🚀ok".as_bytes());
-        let (tail_utf8, _, _) = sb.plain_tail(3);
-        let s = String::from_utf8(tail_utf8).unwrap();
-        assert_eq!(s, "ok");
-
-        // Rollover past MAX_SCROLLBACK_BYTES with an OSC right before visible tail.
-        let filler = vec![b'A'; MAX_SCROLLBACK_BYTES];
-        sb.push(&filler);
-        sb.push(b"\x1b]0;HIDDEN_OSC_TITLE\x07ROLLOVER_OK");
-        let (tail_roll, _, truncated) = sb.plain_tail(32);
+        ring.push("中文测试🚀ok".as_bytes());
+        let (utf8_safe, _, truncated) = ring.raw_tail(4);
         assert!(truncated);
-        let roll_str = String::from_utf8(tail_roll).unwrap();
-        assert!(roll_str.ends_with("ROLLOVER_OK"));
-        assert!(!roll_str.contains("HIDDEN_OSC_TITLE"));
+        assert!(String::from_utf8(utf8_safe).is_ok());
+
+        let filler = vec![b'A'; MAX_RAW_DELTA_RING_BYTES];
+        ring.push(&filler);
+        assert!(
+            ring.slice_from(0).is_none(),
+            "evicted offset must fall back to VT snapshot"
+        );
+        assert!(ring.slice_from(ring.total_bytes - 10).is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn three_tier_subscribe_and_clean_history_fold_in_place_redraws() {
+        use super::*;
+
+        let (tx, _) = broadcast::channel(64);
+        let manager = PtyManager::new(tx, String::new());
+        let id = Uuid::new_v4();
+        manager
+            .spawn_session(
+                SpawnSessionTarget {
+                    forced_session_id: Some(id),
+                    node: NodeRef::Local,
+                    root_path: "/tmp".into(),
+                    forward_ssh_host: None,
+                    title_locked: false,
+                    repos: vec![],
+                    commands: vec![],
+                    forwards: vec![],
+                    parent_session_id: None,
+                    role: None,
+                },
+                serde_json::from_value(serde_json::json!({
+                    "project_id": "p-vt",
+                    "command": "/bin/sh",
+                    "args": ["-c", "printf 'first\\r\\nsecond\\r\\n\\033[1A\\033[0JUPDATED\\r\\n'; sleep 2"]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(tail) = manager.read_scrollback_tail(id, 4096, true).await
+                    && tail.content.contains("UPDATED")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Tier 1: first subscriber gets compact raw startup slice.
+        let sub1 = manager.subscribe_from(id, None, None).await.unwrap();
+        assert_eq!(sub1.kind, PtySyncKind::Delta);
+        assert!(!sub1.reset);
+        let warm_off = sub1.end_offset;
+
+        // Tier 2: warm reconnect within 512 KiB ring gets Delta without reset.
+        let sub2 = manager
+            .subscribe_from(id, Some(warm_off), None)
+            .await
+            .unwrap();
+        assert_eq!(sub2.kind, PtySyncKind::Delta);
+        assert!(!sub2.reset);
+
+        // Tier 3: cold reconnect (from_offset: None after prior attach) gets compact Shadow VT Snapshot.
+        let sub3 = manager.subscribe_from(id, None, None).await.unwrap();
+        assert_eq!(sub3.kind, PtySyncKind::Snapshot);
+        assert!(sub3.reset);
+        assert!(sub3.initial_bytes.ends_with(b"\x1b[?2026l"));
+        let snap_text = String::from_utf8_lossy(&sub3.initial_bytes);
+        assert!(snap_text.contains("UPDATED"));
+        assert!(!snap_text.contains("second"));
+
+        let hist = manager.read_full_history(id).await.unwrap();
+        assert!(hist.content.contains("UPDATED"));
+        assert!(!hist.content.contains("second"));
+
+        let _ = manager.kill_session(id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscribe_from_respects_custom_max_rows_expansion() {
+        use super::*;
+
+        let (tx, _) = broadcast::channel(64);
+        let manager = PtyManager::new(tx, String::new());
+        let id = Uuid::new_v4();
+        manager
+            .spawn_session(
+                SpawnSessionTarget {
+                    forced_session_id: Some(id),
+                    node: NodeRef::Local,
+                    root_path: "/tmp".into(),
+                    forward_ssh_host: None,
+                    title_locked: false,
+                    repos: vec![],
+                    commands: vec![],
+                    forwards: vec![],
+                    parent_session_id: None,
+                    role: None,
+                },
+                serde_json::from_value(serde_json::json!({
+                    "project_id": "p-expand",
+                    "command": "/bin/sh",
+                    "args": ["-c", "i=1; while [ $i -le 1300 ]; do printf 'EXP_ROW_%04d\\r\\n' $i; i=$((i+1)); done; sleep 2"]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(hist) = manager.read_full_history(id).await
+                    && hist.content.contains("EXP_ROW_1300")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Warm first subscriber then test default vs expanded cold snapshot.
+        let _ = manager.subscribe_from(id, None, None).await.unwrap();
+        let default_snap = manager.subscribe_from(id, None, None).await.unwrap();
+        assert_eq!(default_snap.kind, PtySyncKind::Snapshot);
+        assert_eq!(default_snap.snapshot_rows, 1_000);
+        assert!(default_snap.truncated_history);
+        let default_text = String::from_utf8_lossy(&default_snap.initial_bytes);
+        assert!(default_text.contains("EXP_ROW_1300"));
+        assert!(!default_text.contains("EXP_ROW_0050"));
+
+        let expanded = manager.subscribe_from(id, None, Some(3_000)).await.unwrap();
+        assert_eq!(expanded.kind, PtySyncKind::Snapshot);
+        assert!(expanded.snapshot_rows > 1_000);
+        assert!(!expanded.truncated_history);
+        let expanded_text = String::from_utf8_lossy(&expanded.initial_bytes);
+        assert!(expanded_text.contains("EXP_ROW_0050"));
+        assert!(expanded_text.contains("EXP_ROW_1300"));
+
+        let _ = manager.kill_session(id);
     }
 
     #[cfg(unix)]

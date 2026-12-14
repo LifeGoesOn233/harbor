@@ -2,7 +2,12 @@ import type { FitAddon } from "@xterm/addon-fit";
 import type { Terminal } from "@xterm/xterm";
 import { useCallback, useRef, type MutableRefObject } from "react";
 import { harborWs } from "../api/client";
-import { fitTerminalSafely } from "../utils/terminalFit";
+import { refreshTerminalRenderer } from "../api/webglPool";
+import { isResizeDragging, subscribeResizeDragEnd } from "../utils/resizeDragState";
+import { fitTerminalSafely, proposeTerminalDimensionsSafely } from "../utils/terminalFit";
+
+const OS_WINDOW_RESIZE_DEBOUNCE_MS = 150;
+const DEFERRED_LOCAL_RESIZE_FALLBACK_MS = 1800;
 
 interface UseTerminalSizingArgs {
   sessionId: string;
@@ -11,11 +16,13 @@ interface UseTerminalSizingArgs {
   fitRef: MutableRefObject<FitAddon | null>;
   visibleRef: MutableRefObject<boolean>;
   canAcceptInputRef?: MutableRefObject<boolean>;
+  deferLocalResizeRef?: MutableRefObject<boolean>;
 }
 
 /**
- * Coordinates safe viewport fitting, font/DPR refits, ResizeObserver settling,
- * and 100ms trailing-edge debounced backend `sendPtyResize` (canceling obsolete intermediate targets).
+ * Coordinates safe viewport fitting, font/DPR refits, sash drag freeze with 0ms commit
+ * on pointer release, single-stage 150ms trailing OS window resize debounce, and zero
+ * redundant SIGWINCH when container dimensions match the server's tracked size.
  */
 export function useTerminalSizing({
   sessionId,
@@ -24,12 +31,69 @@ export function useTerminalSizing({
   fitRef,
   visibleRef,
   canAcceptInputRef,
+  deferLocalResizeRef,
 }: UseTerminalSizingArgs) {
+  const hasServerSizeRef = useRef(false);
   const lastSentSizeRef = useRef<{ cols: number; rows: number } | null>(null);
-  const ptyResizeTimerRef = useRef<number | null>(null);
+  const osResizeTimerRef = useRef<number | null>(null);
+  const pendingLocalResizeRef = useRef<{ cols: number; rows: number } | null>(null);
+  const pendingLocalResizeTimerRef = useRef<number | null>(null);
+
+  const clearPendingLocalResize = useCallback(() => {
+    if (pendingLocalResizeTimerRef.current !== null) {
+      window.clearTimeout(pendingLocalResizeTimerRef.current);
+      pendingLocalResizeTimerRef.current = null;
+    }
+    pendingLocalResizeRef.current = null;
+  }, []);
+
+  const flushPendingLocalResize = useCallback(() => {
+    if (pendingLocalResizeTimerRef.current !== null) {
+      window.clearTimeout(pendingLocalResizeTimerRef.current);
+      pendingLocalResizeTimerRef.current = null;
+    }
+    const pending = pendingLocalResizeRef.current;
+    pendingLocalResizeRef.current = null;
+    const term = termRef.current;
+    if (pending && term && (term.cols !== pending.cols || term.rows !== pending.rows)) {
+      term.resize(pending.cols, pending.rows);
+    }
+  }, [termRef]);
+
+  const setServerSize = useCallback((cols: number, rows: number) => {
+    hasServerSizeRef.current = true;
+    if (cols > 0 && rows > 0) {
+      lastSentSizeRef.current = { cols, rows };
+    }
+  }, []);
+
+  const resetServerSize = useCallback(() => {
+    hasServerSizeRef.current = false;
+    lastSentSizeRef.current = null;
+    clearPendingLocalResize();
+  }, [clearPendingLocalResize]);
+
+  const fitLocalOnly = useCallback(() => {
+    if (isResizeDragging()) {
+      return null;
+    }
+    const el = containerRef.current;
+    const fit = fitRef.current;
+    const term = termRef.current;
+    if (!visibleRef.current || !el || !fit || !term) return null;
+    if (el.offsetWidth === 0 || el.offsetHeight === 0) return null;
+    try {
+      return fitTerminalSafely(term, fit, el);
+    } catch {
+      return null;
+    }
+  }, [containerRef, termRef, fitRef, visibleRef]);
 
   const fitAndResize = useCallback(
-    (forceRefresh = false, immediateBackendResize = false) => {
+    (clearAtlas = false, _immediateBackendResize = false) => {
+      if (isResizeDragging()) {
+        return;
+      }
       const el = containerRef.current;
       const fit = fitRef.current;
       const term = termRef.current;
@@ -37,60 +101,86 @@ export function useTerminalSizing({
       if (el.offsetWidth === 0 || el.offsetHeight === 0) return;
 
       try {
-        // Cancel any stale pending resize target before measuring the current viewport.
-        if (ptyResizeTimerRef.current !== null) {
-          window.clearTimeout(ptyResizeTimerRef.current);
-          ptyResizeTimerRef.current = null;
+        if (osResizeTimerRef.current !== null) {
+          window.clearTimeout(osResizeTimerRef.current);
+          osResizeTimerRef.current = null;
         }
-        const fitted = fitTerminalSafely(term, fit, el);
-        if (!fitted) return;
-        const canSendResize = canAcceptInputRef ? canAcceptInputRef.current : true;
-        const last = lastSentSizeRef.current;
-        const sizeChanged = !last || last.cols !== fitted.cols || last.rows !== fitted.rows;
+        const proposed = proposeTerminalDimensionsSafely(term, fit, el);
+        if (!proposed) return;
 
-        if (canSendResize && (!last || immediateBackendResize)) {
-          if (immediateBackendResize || sizeChanged) {
+        const canSendResize = canAcceptInputRef ? canAcceptInputRef.current : true;
+        const deferLocal =
+          Boolean(deferLocalResizeRef?.current) &&
+          hasServerSizeRef.current &&
+          canSendResize &&
+          !clearAtlas;
+
+        let fitted = proposed;
+        if (deferLocal) {
+          if (term.cols !== proposed.cols || term.rows !== proposed.rows) {
+            const pendingChanged =
+              !pendingLocalResizeRef.current ||
+              pendingLocalResizeRef.current.cols !== proposed.cols ||
+              pendingLocalResizeRef.current.rows !== proposed.rows;
+            pendingLocalResizeRef.current = proposed;
+            if (pendingChanged || pendingLocalResizeTimerRef.current === null) {
+              if (pendingLocalResizeTimerRef.current !== null) {
+                window.clearTimeout(pendingLocalResizeTimerRef.current);
+              }
+              pendingLocalResizeTimerRef.current = window.setTimeout(() => {
+                pendingLocalResizeTimerRef.current = null;
+                flushPendingLocalResize();
+              }, DEFERRED_LOCAL_RESIZE_FALLBACK_MS);
+            }
+          } else {
+            clearPendingLocalResize();
+          }
+        } else {
+          clearPendingLocalResize();
+          const applied = fitTerminalSafely(term, fit, el);
+          if (!applied) return;
+          fitted = applied;
+        }
+
+        if (hasServerSizeRef.current) {
+          const last = lastSentSizeRef.current;
+          const sizeChanged = !last || last.cols !== fitted.cols || last.rows !== fitted.rows;
+
+          if (canSendResize && sizeChanged) {
             lastSentSizeRef.current = { cols: fitted.cols, rows: fitted.rows };
             harborWs.sendPtyResize(sessionId, fitted.cols, fitted.rows);
           }
-        } else if (canSendResize && sizeChanged) {
-          // Debounce backend SIGWINCH on continuous drag resizes and read live term size when firing.
-          ptyResizeTimerRef.current = window.setTimeout(() => {
-            ptyResizeTimerRef.current = null;
-            const liveTerm = termRef.current;
-            if (!liveTerm || !visibleRef.current) return;
-            if (canAcceptInputRef && !canAcceptInputRef.current) return;
-            const targetCols = liveTerm.cols;
-            const targetRows = liveTerm.rows;
-            const prevSent = lastSentSizeRef.current;
-            if (!prevSent || prevSent.cols !== targetCols || prevSent.rows !== targetRows) {
-              lastSentSizeRef.current = { cols: targetCols, rows: targetRows };
-              harborWs.sendPtyResize(sessionId, targetCols, targetRows);
-            }
-          }, 100);
         }
 
-        if (forceRefresh) {
-          term.refresh(0, Math.max(0, term.rows - 1));
+        if (clearAtlas) {
+          refreshTerminalRenderer(term, true);
         }
       } catch {
         // ignore transient fit errors while container is hidden
       }
     },
-    [sessionId, containerRef, termRef, fitRef, visibleRef, canAcceptInputRef],
+    [
+      sessionId,
+      containerRef,
+      termRef,
+      fitRef,
+      visibleRef,
+      canAcceptInputRef,
+      deferLocalResizeRef,
+      clearPendingLocalResize,
+      flushPendingLocalResize,
+    ],
   );
 
   const attachObservers = useCallback(
     (el: HTMLElement, onBeforeFontRefit: () => void) => {
-      let resizeTimer: number | null = null;
-      let resizeRaf: number | null = null;
       let fontsCancelled = false;
 
       const scheduleFontRefit = () => {
         window.requestAnimationFrame(() => {
-          if (!visibleRef.current) return;
+          if (!visibleRef.current || isResizeDragging()) return;
           onBeforeFontRefit();
-          fitAndResize(true, false);
+          fitAndResize(true, true);
         });
       };
 
@@ -105,6 +195,9 @@ export function useTerminalSizing({
 
       let dprMedia: MediaQueryList | null = null;
       const onDprChange = () => {
+        if (termRef.current) {
+          refreshTerminalRenderer(termRef.current, true);
+        }
         scheduleFontRefit();
         armDprListener();
       };
@@ -115,22 +208,31 @@ export function useTerminalSizing({
       };
       armDprListener();
 
+      const unsubDragEnd = subscribeResizeDragEnd(() => {
+        if (!visibleRef.current) return;
+        // Commit frontend term.resize() + backend sendPtyResize() synchronously (0ms) on release
+        // without flushing WebGL glyph textures on routine layout resizes.
+        fitAndResize(false, true);
+      });
+
       const ro = new ResizeObserver(() => {
         if (!visibleRef.current) return;
-        if (resizeRaf !== null) {
-          window.cancelAnimationFrame(resizeRaf);
+        if (isResizeDragging()) {
+          // Freeze both term.resize() and backend SIGWINCH while dragging internal sashes.
+          if (osResizeTimerRef.current !== null) {
+            window.clearTimeout(osResizeTimerRef.current);
+            osResizeTimerRef.current = null;
+          }
+          return;
         }
-        resizeRaf = window.requestAnimationFrame(() => {
-          resizeRaf = null;
-          fitAndResize(false, false);
-        });
-        if (resizeTimer !== null) {
-          window.clearTimeout(resizeTimer);
+        if (osResizeTimerRef.current !== null) {
+          window.clearTimeout(osResizeTimerRef.current);
         }
-        resizeTimer = window.setTimeout(() => {
-          resizeTimer = null;
-          fitAndResize(false, false);
-        }, 60);
+        osResizeTimerRef.current = window.setTimeout(() => {
+          osResizeTimerRef.current = null;
+          if (!visibleRef.current || isResizeDragging()) return;
+          fitAndResize(false, true);
+        }, OS_WINDOW_RESIZE_DEBOUNCE_MS);
       });
       ro.observe(el);
 
@@ -138,18 +240,28 @@ export function useTerminalSizing({
         fontsCancelled = true;
         fonts?.removeEventListener?.("loadingdone", onFontsLoaded);
         dprMedia?.removeEventListener("change", onDprChange);
-        if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
-        if (resizeTimer !== null) window.clearTimeout(resizeTimer);
-        if (ptyResizeTimerRef.current !== null) {
-          window.clearTimeout(ptyResizeTimerRef.current);
-          ptyResizeTimerRef.current = null;
+        unsubDragEnd();
+        if (osResizeTimerRef.current !== null) {
+          window.clearTimeout(osResizeTimerRef.current);
+          osResizeTimerRef.current = null;
         }
         ro.disconnect();
+        hasServerSizeRef.current = false;
         lastSentSizeRef.current = null;
+        clearPendingLocalResize();
       };
     },
-    [fitAndResize, visibleRef],
+    [fitAndResize, visibleRef, termRef, clearPendingLocalResize],
   );
 
-  return { fitAndResize, attachObservers };
+  return {
+    fitLocalOnly,
+    fitAndResize,
+    setServerSize,
+    resetServerSize,
+    clearPendingLocalResize,
+    flushPendingLocalResize,
+    hasPendingLocalResize: () => pendingLocalResizeRef.current !== null,
+    attachObservers,
+  };
 }

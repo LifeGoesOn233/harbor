@@ -10,20 +10,21 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use harbor_protocol::{
     AgentHookRequest, ApiError, FRAME_PTY_OUTPUT, NodeCreateSessionRequest, NodeDiscoverResponse,
-    NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProcessState, SessionCapabilities,
+    NodeRef, PROTOCOL_VERSION, PasteSessionRequest, ProcessState, PtySyncKind, SessionCapabilities,
     SessionSummary, WsClientEvent, WsServerEvent,
 };
 use reqwest::header;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
+use yawc::{Frame, OpCode, WebSocket};
 
 use super::snapshots::NodeSnapshots;
+use crate::pty::PtyLiveChunk;
+use crate::transport::ws::{WsPtySyncMeta, harbor_ws_options};
 
-const MAX_HUB_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HUB_DELTA_RING_BYTES: usize = 512 * 1024;
+const REMOTE_PTY_ACK_THRESHOLD_BYTES: u32 = 16 * 1024;
 const NODE_RESYNC_RETRY_DELAY: Duration = Duration::from_millis(500);
 const NODE_WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const NODE_WS_PONG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,86 +63,132 @@ pub(crate) use crate::transport::ws::WsPtyEvent as RemotePtyEvent;
 /// Shared session-keyed remote PTY stream state managed by `NodeManager` so SSH tunnel/client
 /// replacement never strands open browser subscribers or duplicates scrollback history.
 pub(crate) struct PtyChannel {
-    pub scrollback: VecDeque<u8>,
+    pub raw_ring: VecDeque<u8>,
     pub output_tx: broadcast::Sender<RemotePtyEvent>,
     pub active_subscribers: usize,
     pub epoch: u64,
     pub subscribed_endpoint: Option<String>,
     pub synced_offset: Option<u64>,
     pub target_end_offset: u64,
+    pub pending_snapshot_bytes: u64,
+    pub last_meta: Option<WsPtySyncMeta>,
 }
 
 impl PtyChannel {
     pub fn new() -> Self {
         let (output_tx, _) = broadcast::channel(512);
         Self {
-            scrollback: VecDeque::with_capacity(64 * 1024),
+            raw_ring: VecDeque::with_capacity(64 * 1024),
             output_tx,
             active_subscribers: 0,
             epoch: 0,
             subscribed_endpoint: None,
             synced_offset: None,
             target_end_offset: 0,
+            pending_snapshot_bytes: 0,
+            last_meta: None,
         }
     }
 
-    pub fn append(&mut self, chunk: &[u8]) {
-        if self.scrollback.len() + chunk.len() > MAX_HUB_SCROLLBACK_BYTES {
-            let overflow = (self.scrollback.len() + chunk.len()) - MAX_HUB_SCROLLBACK_BYTES;
-            let drain = overflow.min(self.scrollback.len());
-            self.scrollback.drain(..drain);
+    pub fn push_live_or_snapshot(&mut self, bytes: Bytes) -> Vec<PtyLiveChunk> {
+        if self.pending_snapshot_bytes > 0 {
+            let take = bytes.len().min(self.pending_snapshot_bytes as usize);
+            self.pending_snapshot_bytes -= take as u64;
+            let anchor = self.synced_offset.unwrap_or(self.target_end_offset);
+            let mut out = vec![PtyLiveChunk {
+                start_offset: anchor,
+                end_offset: anchor,
+                bytes: bytes.slice(..take),
+            }];
+            if take < bytes.len() {
+                out.extend(self.push_live_raw(bytes.slice(take..)));
+            }
+            return out;
         }
-        let slice = if chunk.len() > MAX_HUB_SCROLLBACK_BYTES {
-            &chunk[chunk.len() - MAX_HUB_SCROLLBACK_BYTES..]
+        self.push_live_raw(bytes)
+    }
+
+    fn push_live_raw(&mut self, chunk: Bytes) -> Vec<PtyLiveChunk> {
+        let slice = if chunk.len() > MAX_HUB_DELTA_RING_BYTES {
+            &chunk[chunk.len() - MAX_HUB_DELTA_RING_BYTES..]
         } else {
-            chunk
+            &chunk[..]
         };
-        self.scrollback.extend(slice.iter().copied());
-        if let Some(off) = self.synced_offset.as_mut() {
-            *off = off.saturating_add(chunk.len() as u64);
+        if self.raw_ring.len() + slice.len() > MAX_HUB_DELTA_RING_BYTES {
+            let overflow = (self.raw_ring.len() + slice.len()) - MAX_HUB_DELTA_RING_BYTES;
+            let drain = overflow.min(self.raw_ring.len());
+            self.raw_ring.drain(..drain);
         }
+        self.raw_ring.extend(slice.iter().copied());
+        let start = self.synced_offset.unwrap_or(0);
+        let end = start.saturating_add(chunk.len() as u64);
+        self.synced_offset = Some(end);
+        self.target_end_offset = self.target_end_offset.max(end);
+        vec![PtyLiveChunk {
+            start_offset: start,
+            end_offset: end,
+            bytes: chunk,
+        }]
     }
 
-    pub fn apply_sync(&mut self, start_offset: u64, end_offset: u64, reset: bool) {
-        if reset {
-            self.scrollback.clear();
-            self.synced_offset = Some(start_offset);
-        } else if let Some(prev) = self.synced_offset {
-            if start_offset != prev {
-                self.scrollback.clear();
-                self.synced_offset = Some(start_offset);
-            }
-        } else {
-            self.synced_offset = Some(start_offset);
+    pub fn apply_sync(&mut self, meta: WsPtySyncMeta) {
+        self.last_meta = Some(meta);
+        if meta.kind == PtySyncKind::Snapshot {
+            self.raw_ring.clear();
+            self.pending_snapshot_bytes = meta.snapshot_bytes;
+            self.synced_offset = Some(meta.end_offset);
+            self.target_end_offset = meta.end_offset;
+            return;
         }
-        self.target_end_offset = end_offset;
+        self.pending_snapshot_bytes = 0;
+        if meta.reset || self.synced_offset != Some(meta.start_offset) {
+            self.raw_ring.clear();
+            self.synced_offset = Some(meta.start_offset);
+        }
+        self.target_end_offset = meta.end_offset;
     }
 
-    pub fn snapshot_bytes(&self) -> Bytes {
-        let mut out = Vec::with_capacity(self.scrollback.len());
-        let (a, b) = self.scrollback.as_slices();
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        Bytes::from(out)
-    }
-
-    /// Slices cached scrollback relative to `from_offset`, returning `(bytes, start, end, reset)`.
-    pub fn slice_from(&self, from_offset: Option<u64>) -> Option<(Bytes, u64, u64, bool)> {
+    /// Slices cached raw delta ring relative to `from_offset`.
+    pub fn slice_from(&self, from_offset: u64) -> Option<(WsPtySyncMeta, Bytes)> {
+        if self.pending_snapshot_bytes > 0 {
+            return None;
+        }
         let end_offset = self.synced_offset?;
-        let base_offset = end_offset.saturating_sub(self.scrollback.len() as u64);
-        let logical_end = end_offset.max(self.target_end_offset);
-        match from_offset {
-            None => Some((self.snapshot_bytes(), base_offset, logical_end, false)),
-            Some(off) if off >= base_offset && off <= end_offset => {
-                let skip = (off - base_offset) as usize;
-                let mut out = Vec::with_capacity(self.scrollback.len().saturating_sub(skip));
-                for &b in self.scrollback.iter().skip(skip) {
-                    out.push(b);
-                }
-                Some((Bytes::from(out), off, logical_end, false))
-            }
-            Some(_) => Some((self.snapshot_bytes(), base_offset, logical_end, true)),
+        let base_offset = end_offset.saturating_sub(self.raw_ring.len() as u64);
+        if from_offset < base_offset || from_offset > end_offset {
+            return None;
         }
+        let skip = (from_offset - base_offset) as usize;
+        let mut out = Vec::with_capacity(self.raw_ring.len().saturating_sub(skip));
+        for &b in self.raw_ring.iter().skip(skip) {
+            out.push(b);
+        }
+        let base_meta = self.last_meta.unwrap_or(WsPtySyncMeta {
+            kind: PtySyncKind::Delta,
+            start_offset: from_offset,
+            end_offset: end_offset.max(self.target_end_offset),
+            reset: false,
+            cols: 80,
+            rows: 24,
+            snapshot_bytes: 0,
+            snapshot_rows: 0,
+            total_rows: 0,
+            truncated_history: false,
+        });
+        Some((
+            WsPtySyncMeta {
+                kind: PtySyncKind::Delta,
+                start_offset: from_offset,
+                end_offset: end_offset.max(self.target_end_offset),
+                reset: false,
+                snapshot_bytes: 0,
+                snapshot_rows: 0,
+                total_rows: 0,
+                truncated_history: false,
+                ..base_meta
+            },
+            Bytes::from(out),
+        ))
     }
 }
 
@@ -220,7 +267,7 @@ impl fmt::Display for RemoteNodeError {
 impl std::error::Error for RemoteNodeError {}
 
 pub(crate) struct OutboundItem {
-    pub msg: TungsteniteMsg,
+    pub frame: Frame,
     pub ack: Option<oneshot::Sender<Result<(), String>>>,
 }
 
@@ -243,14 +290,15 @@ fn update_generations_from_sessions(
 /// Shared helper to read and validate the initial `Hello` frame on a Hub→Node WS connection.
 async fn read_node_hello<S>(stream: &mut S) -> Result<u32, String>
 where
-    S: futures_util::Stream<Item = Result<TungsteniteMsg, tokio_tungstenite::tungstenite::Error>>
-        + Unpin,
+    S: futures_util::Stream<Item = Frame> + Unpin,
 {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(frame) = stream.next().await {
-            match frame {
-                Ok(TungsteniteMsg::Text(txt)) => {
-                    let evt = serde_json::from_str::<WsServerEvent>(&txt)
+            match frame.opcode() {
+                OpCode::Text => {
+                    let txt = std::str::from_utf8(frame.payload())
+                        .map_err(|e| format!("Invalid UTF-8 in Node hello: {e}"))?;
+                    let evt = serde_json::from_str::<WsServerEvent>(txt)
                         .map_err(|e| format!("Invalid Node hello payload: {e}"))?;
                     if let WsServerEvent::Hello {
                         protocol_version, ..
@@ -260,17 +308,16 @@ where
                     }
                     return Err("Expected Hello frame from Node WebSocket".to_string());
                 }
-                Ok(TungsteniteMsg::Ping(_) | TungsteniteMsg::Pong(_)) => continue,
-                Ok(TungsteniteMsg::Close(cf)) => {
-                    let reason = cf.map(|c| c.reason.to_string()).unwrap_or_default();
+                OpCode::Ping | OpCode::Pong => continue,
+                OpCode::Close => {
+                    let reason = frame.close_reason().ok().flatten().unwrap_or("");
                     return Err(if reason.is_empty() {
                         "Node WebSocket closed before Hello".to_string()
                     } else {
-                        reason
+                        reason.to_string()
                     });
                 }
-                Ok(_) => return Err("Unexpected binary frame before Node Hello".to_string()),
-                Err(e) => return Err(format!("Node WebSocket handshake error: {e}")),
+                _ => return Err("Unexpected binary frame before Node Hello".to_string()),
             }
         }
         Err("Node WebSocket closed before Hello".to_string())
@@ -279,20 +326,15 @@ where
     .map_err(|_| "Timed out waiting for Node WebSocket Hello".to_string())?
 }
 
-fn build_ws_request(
-    ws_url: &str,
-    auth_token: Option<&str>,
-) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
-    let mut req = ws_url
-        .into_client_request()
-        .map_err(|e| format!("Invalid WS URL '{ws_url}': {e}"))?;
+fn build_ws_request(auth_token: Option<&str>) -> Result<yawc::HttpRequestBuilder, String> {
+    let mut builder = yawc::HttpRequest::builder();
     if let Some(tok) = auth_token {
         let val = format!("Bearer {tok}")
-            .parse()
+            .parse::<header::HeaderValue>()
             .map_err(|e| format!("Invalid auth header value: {e}"))?;
-        req.headers_mut().insert(header::AUTHORIZATION, val);
+        builder = builder.header(header::AUTHORIZATION, val);
     }
-    Ok(req)
+    Ok(builder)
 }
 
 /// Deduplicated Hub-side client for one remote `harbor-daemon --mode node` instance.
@@ -402,7 +444,15 @@ impl RemoteNodeClient {
         let task = tokio::spawn(async move {
             let mut backoff_ms = BACKOFF_INITIAL_MS;
             loop {
-                let ws_req = match build_ws_request(&ws_url, control_auth.as_deref()) {
+                let parsed_ws_url = match reqwest::Url::parse(&ws_url) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let mut slot = last_error_task.lock().expect("node error lock");
+                        *slot = Some(format!("Invalid WS URL '{ws_url}': {e}"));
+                        break;
+                    }
+                };
+                let ws_req = match build_ws_request(control_auth.as_deref()) {
                     Ok(r) => r,
                     Err(msg) => {
                         let mut slot = last_error_task.lock().expect("node error lock");
@@ -410,8 +460,12 @@ impl RemoteNodeClient {
                         break;
                     }
                 };
-                let ws_stream = match connect_async(ws_req).await {
-                    Ok((ws_stream, _)) => ws_stream,
+                let ws_stream = match WebSocket::connect(parsed_ws_url)
+                    .with_options(harbor_ws_options())
+                    .with_request(ws_req)
+                    .await
+                {
+                    Ok(ws_stream) => ws_stream,
                     Err(err) => {
                         ready_task.store(false, Ordering::Release);
                         let was_connected = connected_task.swap(false, Ordering::Release);
@@ -516,8 +570,9 @@ impl RemoteNodeClient {
                     if let Ok(txt) = serde_json::to_string(&WsClientEvent::SubscribeSession {
                         session_id: uuid.to_string(),
                         from_offset,
+                        max_rows: None,
                     }) {
-                        if sink.send(TungsteniteMsg::Text(txt.into())).await.is_err() {
+                        if sink.send(Frame::text(txt)).await.is_err() {
                             resub_failed = true;
                             break;
                         }
@@ -600,6 +655,7 @@ impl RemoteNodeClient {
                 let pong_sleep = tokio::time::sleep(NODE_WS_PONG_TIMEOUT);
                 tokio::pin!(pong_sleep);
 
+                let mut unacked_pty_bytes: HashMap<Uuid, u32> = HashMap::new();
                 loop {
                     tokio::select! {
                         () = &mut retry_sleep, if resync_pending => {
@@ -639,7 +695,7 @@ impl RemoteNodeClient {
                             }
                         }
                         _ = ping_interval.tick() => {
-                            if sink.send(TungsteniteMsg::Ping(Bytes::new())).await.is_err() {
+                            if sink.send(Frame::ping(Bytes::new())).await.is_err() {
                                 break;
                             }
                             if !waiting_pong {
@@ -655,7 +711,7 @@ impl RemoteNodeClient {
                             break;
                         }
                         Some(item) = out_rx.recv() => {
-                            match sink.send(item.msg).await {
+                            match sink.send(item.frame).await {
                                 Ok(()) => {
                                     if let Some(ack) = item.ack {
                                         let _ = ack.send(Ok(()));
@@ -674,42 +730,79 @@ impl RemoteNodeClient {
                         }
                         incoming = stream.next() => {
                             match incoming {
-                                Some(Ok(TungsteniteMsg::Binary(bin))) => {
+                                Some(frame) if frame.opcode() == OpCode::Binary => {
+                                    let bin = frame.into_payload();
                                     if bin.first() == Some(&FRAME_PTY_OUTPUT) && bin.len() >= 17
                                         && let Ok(uuid) = Uuid::from_slice(&bin[1..17])
                                     {
                                         let chunk = bin.slice(17..);
-                                        let mut hub = pty_hub.lock().expect("pty hub lock");
-                                        if let Some(ch) = hub.get_mut(&uuid)
-                                            && ch.active_subscribers > 0
-                                        {
-                                            ch.append(&chunk);
-                                            let _ = ch.output_tx.send(RemotePtyEvent::Chunk(chunk));
-                                        }
-                                    }
-                                }
-                                Some(Ok(TungsteniteMsg::Text(txt))) => {
-                                    if let Ok(evt) = serde_json::from_str::<WsServerEvent>(&txt) {
-                                        if let WsServerEvent::PtySync {
-                                            ref session_id,
-                                            start_offset,
-                                            end_offset,
-                                            reset,
-                                            already_attached,
-                                        } = evt
-                                            && let Ok(uuid) = Uuid::parse_str(session_id)
+                                        let chunk_len = chunk.len() as u32;
+                                        let mut flush_ack: u32 = 0;
                                         {
                                             let mut hub = pty_hub.lock().expect("pty hub lock");
                                             if let Some(ch) = hub.get_mut(&uuid)
                                                 && ch.active_subscribers > 0
                                             {
-                                                ch.apply_sync(start_offset, end_offset, reset);
-                                                let _ = ch.output_tx.send(RemotePtyEvent::Sync {
-                                                    start_offset,
-                                                    end_offset,
-                                                    reset,
-                                                    already_attached,
-                                                });
+                                                for live_chunk in ch.push_live_or_snapshot(chunk) {
+                                                    let _ = ch.output_tx.send(RemotePtyEvent::Chunk(live_chunk));
+                                                }
+                                                let acc = unacked_pty_bytes.entry(uuid).or_insert(0);
+                                                *acc = acc.saturating_add(chunk_len);
+                                                if *acc >= REMOTE_PTY_ACK_THRESHOLD_BYTES {
+                                                    flush_ack = *acc;
+                                                    *acc = 0;
+                                                }
+                                            }
+                                        }
+                                        if flush_ack > 0
+                                            && let Ok(txt) = serde_json::to_string(&WsClientEvent::PtyAck {
+                                                session_id: uuid.to_string(),
+                                                consumed_bytes: flush_ack,
+                                            })
+                                            && sink.send(Frame::text(txt)).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(frame) if frame.opcode() == OpCode::Text => {
+                                    let Ok(txt) = std::str::from_utf8(frame.payload()) else {
+                                        continue;
+                                    };
+                                    if let Ok(evt) = serde_json::from_str::<WsServerEvent>(txt) {
+                                        if let WsServerEvent::PtySync {
+                                            ref session_id,
+                                            kind,
+                                            start_offset,
+                                            end_offset,
+                                            reset,
+                                            cols,
+                                            rows,
+                                            snapshot_bytes,
+                                            snapshot_rows,
+                                            total_rows,
+                                            truncated_history,
+                                        } = evt
+                                            && let Ok(uuid) = Uuid::parse_str(session_id)
+                                        {
+                                            let meta = WsPtySyncMeta {
+                                                kind,
+                                                start_offset,
+                                                end_offset,
+                                                reset,
+                                                cols,
+                                                rows,
+                                                snapshot_bytes,
+                                                snapshot_rows,
+                                                total_rows,
+                                                truncated_history,
+                                            };
+                                            let mut hub = pty_hub.lock().expect("pty hub lock");
+                                            if let Some(ch) = hub.get_mut(&uuid)
+                                                && ch.active_subscribers > 0
+                                            {
+                                                ch.apply_sync(meta);
+                                                let _ = ch.output_tx.send(RemotePtyEvent::Sync(meta));
                                             }
                                             continue;
                                         }
@@ -777,25 +870,22 @@ impl RemoteNodeClient {
                                         }
                                     }
                                 }
-                                Some(Ok(TungsteniteMsg::Pong(_))) => {
+                                Some(frame) if frame.opcode() == OpCode::Pong => {
                                     waiting_pong = false;
                                 }
-                                Some(Ok(TungsteniteMsg::Ping(payload))) => {
-                                    let _ = sink.send(TungsteniteMsg::Pong(payload)).await;
+                                Some(frame) if frame.opcode() == OpCode::Ping => {
+                                    let _ = sink.send(Frame::pong(frame.into_payload())).await;
                                 }
-                                Some(Ok(TungsteniteMsg::Close(frame))) => {
-                                    if let Some(cf) = frame && !cf.reason.is_empty() {
+                                Some(frame) if frame.opcode() == OpCode::Close => {
+                                    if let Ok(Some(reason)) = frame.close_reason()
+                                        && !reason.is_empty()
+                                    {
                                         let mut slot = last_error_task.lock().expect("node error lock");
-                                        *slot = Some(cf.reason.to_string());
+                                        *slot = Some(reason.to_string());
                                     }
                                     break;
                                 }
-                                Some(Err(err)) => {
-                                    let mut slot = last_error_task.lock().expect("node error lock");
-                                    *slot = Some(err.to_string());
-                                    break;
-                                }
-                                Some(Ok(TungsteniteMsg::Frame(_))) => {}
+                                Some(_) => {}
                                 None => break,
                             }
                         }
@@ -1133,6 +1223,62 @@ impl RemoteNodeClient {
         Ok(true)
     }
 
+    pub async fn fetch_session_snapshot(
+        &self,
+        id: Uuid,
+        max_rows: Option<u32>,
+    ) -> Result<(WsPtySyncMeta, Bytes), String> {
+        let mut http_req = self
+            .http
+            .get(format!("{}/node/sessions/{id}/snapshot", self.endpoint))
+            .timeout(Duration::from_secs(5));
+        if let Some(rows) = max_rows {
+            http_req = http_req.query(&[("max_rows", rows.to_string())]);
+        }
+        let res = self
+            .apply_auth(http_req)
+            .send()
+            .await
+            .map_err(|e| format!("Node snapshot failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("Node snapshot HTTP {}", res.status()));
+        }
+        let header_u64 = |name: &str| -> u64 {
+            res.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let cols = header_u64("x-harbor-cols").max(1) as u16;
+        let rows = header_u64("x-harbor-rows").max(1) as u16;
+        let snapshot_rows = header_u64("x-harbor-snapshot-rows") as u32;
+        let total_rows = header_u64("x-harbor-total-rows") as u32;
+        let truncated_history = res
+            .headers()
+            .get("x-harbor-truncated-history")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s == "true");
+        let applied_offset = header_u64("x-harbor-applied-offset");
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed reading node snapshot body: {e}"))?;
+        let meta = WsPtySyncMeta {
+            kind: PtySyncKind::Snapshot,
+            start_offset: applied_offset,
+            end_offset: applied_offset,
+            reset: true,
+            cols,
+            rows,
+            snapshot_bytes: bytes.len() as u64,
+            snapshot_rows,
+            total_rows,
+            truncated_history,
+        };
+        Ok((meta, bytes))
+    }
+
     /// Sends a control event (`SubscribeSession` / `UnsubscribeSession`) using async backpressure.
     pub async fn send_control_event(&self, evt: WsClientEvent) -> Result<(), String> {
         let txt = serde_json::to_string(&evt)
@@ -1140,7 +1286,7 @@ impl RemoteNodeClient {
         tokio::time::timeout(
             OUTBOUND_SEND_TIMEOUT,
             self.out_tx.send(OutboundItem {
-                msg: TungsteniteMsg::Text(txt.into()),
+                frame: Frame::text(txt),
                 ack: None,
             }),
         )
@@ -1161,7 +1307,7 @@ impl RemoteNodeClient {
         tokio::time::timeout(
             OUTBOUND_SEND_TIMEOUT,
             self.out_tx.send(OutboundItem {
-                msg: TungsteniteMsg::Binary(frame),
+                frame: Frame::binary(frame),
                 ack: Some(ack_tx),
             }),
         )

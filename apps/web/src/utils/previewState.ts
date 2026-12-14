@@ -19,7 +19,8 @@ export interface PreviewViewMeta {
 
 export type PreviewDescriptor =
   | { kind: "file"; relPath: string }
-  | { kind: "diff"; repoRelPath: string; filePath?: string; staged: boolean; commit?: string };
+  | { kind: "diff"; repoRelPath: string; filePath?: string; staged: boolean; commit?: string }
+  | { kind: "history"; sessionId: string; title: string };
 
 export interface PreviewDocumentEntry {
   sessionId: string;
@@ -48,6 +49,9 @@ export function descriptorShortLabel(d: PreviewDescriptor): string {
     const parts = d.relPath.split("/");
     return parts[parts.length - 1] || d.relPath;
   }
+  if (d.kind === "history") {
+    return `${d.title || "session"} (history)`;
+  }
   if (d.commit) {
     return `${d.repoRelPath === "." ? "git" : d.repoRelPath}@${d.commit.slice(0, 7)}`;
   }
@@ -70,6 +74,9 @@ export function previewDescriptorKey(d: PreviewDescriptor | null): string | null
   if (d.kind === "file") {
     return `file::${d.relPath}`;
   }
+  if (d.kind === "history") {
+    return `history::${d.sessionId}`;
+  }
   return `diff::${d.repoRelPath}::${d.filePath ?? ""}::${d.staged ? "1" : "0"}::${d.commit ?? ""}`;
 }
 
@@ -91,6 +98,14 @@ export function previewTargetsEqual(
       a.data.rel_path === b.data.rel_path &&
       a.data.size === b.data.size &&
       a.data.is_binary === b.data.is_binary &&
+      a.data.truncated === b.data.truncated &&
+      a.data.content === b.data.content
+    );
+  }
+  if (a.kind === "history" && b.kind === "history") {
+    return (
+      a.data.session_id === b.data.session_id &&
+      a.data.total_lines === b.data.total_lines &&
       a.data.truncated === b.data.truncated &&
       a.data.content === b.data.content
     );
@@ -136,6 +151,9 @@ function isValidDescriptor(value: unknown): value is PreviewDescriptor {
   if (v.kind === "file") {
     return typeof v.relPath === "string" && v.relPath.length > 0;
   }
+  if (v.kind === "history") {
+    return typeof v.sessionId === "string" && typeof v.title === "string";
+  }
   if (v.kind === "diff") {
     return (
       typeof v.repoRelPath === "string" &&
@@ -150,6 +168,9 @@ function isValidDescriptor(value: unknown): value is PreviewDescriptor {
 function sanitizeDescriptor(d: PreviewDescriptor): PreviewDescriptor {
   if (d.kind === "file") {
     return { kind: "file", relPath: d.relPath };
+  }
+  if (d.kind === "history") {
+    return { kind: "history", sessionId: d.sessionId, title: d.title };
   }
   return {
     kind: "diff",
@@ -286,6 +307,7 @@ export function savePersistedPreviewEntries(
     const bySession = new Map<string, PersistedPreviewTabEntry[]>();
     for (const entry of Object.values(entries)) {
       if (!entry.sessionId || entry.sessionId === "__none__") continue;
+      if (entry.descriptor.kind === "history") continue;
       const scrollKey = previewEntryId(entry.sessionId, entry.previewKey);
       const scrollTop = scrollMap[scrollKey] ?? entry.view.scrollTop;
       const list = bySession.get(entry.sessionId) ?? [];

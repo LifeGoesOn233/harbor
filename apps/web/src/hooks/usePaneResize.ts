@@ -1,4 +1,5 @@
 import { useCallback, type MouseEvent, type RefObject } from "react";
+import { beginResizeDrag, endResizeDrag } from "../utils/resizeDragState";
 
 export function usePaneResize(
   leftWrapRef: RefObject<HTMLDivElement | null>,
@@ -38,21 +39,31 @@ export function usePaneResize(
         const prevCursor = document.body.style.cursor;
         document.body.style.userSelect = "none";
         document.body.style.cursor = "col-resize";
+        beginResizeDrag();
 
+        let ended = false;
         const onMove = (ev: globalThis.MouseEvent) => {
           latestWidth = Math.max(min, Math.min(maxW, startWidth + (ev.clientX - startX) * sign));
           if (wrapRef.current) wrapRef.current.style.width = `${latestWidth}px`;
         };
         const onUp = () => {
+          if (ended) return;
+          ended = true;
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
+          window.removeEventListener("blur", onUp);
           resizerEl.classList.remove("dragging");
           document.body.style.userSelect = prevSelect;
           document.body.style.cursor = prevCursor;
-          onCommit(latestWidth);
+          try {
+            onCommit(latestWidth);
+          } finally {
+            endResizeDrag();
+          }
         };
         window.addEventListener("mousemove", onMove);
         window.addEventListener("mouseup", onUp);
+        window.addEventListener("blur", onUp);
       },
     [leftWrapRef, rightWrapRef, showLeft, showRight, leftWidth, rightWidth],
   );

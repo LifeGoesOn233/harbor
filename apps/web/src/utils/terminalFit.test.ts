@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { Terminal } from "@xterm/xterm";
-import { fitTerminalSafely } from "./terminalFit";
+import { fitTerminalSafely, proposeTerminalDimensionsSafely } from "./terminalFit";
 
 describe("fitTerminalSafely", () => {
   it("keeps column calculation stable when viewport scrollbar toggles between 0 and 8px", () => {
@@ -55,5 +55,39 @@ describe("fitTerminalSafely", () => {
     viewportDiff = 8;
     const second = fitTerminalSafely(term, fit, mountEl);
     expect(second).toEqual({ cols: 79, rows: 20 });
+  });
+
+  it("proposeTerminalDimensionsSafely computes clamped size without mutating term", () => {
+    const mountEl = {
+      clientWidth: 800,
+      clientHeight: 400,
+      querySelector: () => null,
+    } as unknown as HTMLElement;
+
+    const resize = vi.fn();
+    const term = {
+      cols: 80,
+      rows: 24,
+      options: { scrollback: 10000 },
+      resize,
+      _core: {
+        _renderService: {
+          dimensions: {
+            css: {
+              cell: { width: 10, height: 20 },
+            },
+          },
+        },
+      },
+    } as unknown as Terminal;
+
+    const fit = {
+      proposeDimensions: () => ({ cols: 80, rows: 20 }),
+    } as unknown as FitAddon;
+
+    expect(proposeTerminalDimensionsSafely(term, fit, mountEl)).toEqual({ cols: 79, rows: 20 });
+    expect(resize).not.toHaveBeenCalled();
+    expect(term.cols).toBe(80);
+    expect(term.rows).toBe(24);
   });
 });

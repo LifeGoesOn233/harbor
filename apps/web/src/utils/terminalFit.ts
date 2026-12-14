@@ -48,7 +48,7 @@ function measurePlatformScrollbarWidth(): number {
  * Safely computes and applies terminal cols/rows against an unpadded mount container,
  * clamping FitAddon's proposal to avoid bottom prompt clipping and right-edge overflow.
  */
-export function fitTerminalSafely(
+export function proposeTerminalDimensionsSafely(
   term: Terminal,
   fit: FitAddon,
   mountEl: HTMLElement,
@@ -81,8 +81,21 @@ export function fitTerminalSafely(
     cols = Math.max(2, Math.min(cols, maxCols));
   }
 
-  if (term.cols !== cols || term.rows !== rows) {
-    term.resize(cols, rows);
+  return { cols, rows };
+}
+
+export function fitTerminalSafely(
+  term: Terminal,
+  fit: FitAddon,
+  mountEl: HTMLElement,
+): { cols: number; rows: number } | null {
+  const next = proposeTerminalDimensionsSafely(term, fit, mountEl);
+  if (!next) {
+    return null;
+  }
+
+  if (term.cols !== next.cols || term.rows !== next.rows) {
+    term.resize(next.cols, next.rows);
   }
 
   return { cols: term.cols, rows: term.rows };

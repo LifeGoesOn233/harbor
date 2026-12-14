@@ -3,17 +3,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use axum::extract::ws::Message as WsMessage;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use harbor_protocol::{FRAME_PTY_INPUT, SessionSummary, WsClientEvent, WsServerEvent};
 use tokio::sync::{Notify, broadcast, mpsc};
 use uuid::Uuid;
+use yawc::Frame;
 
 use super::client::{
     PtyChannel, RemoteNodeClient, RemotePtyEvent, SharedLockedTitles, SharedPtyHub,
     SharedSessionGenerations, SharedSessionRoutes, normalize_endpoint,
 };
+use crate::transport::ws::WsPtySyncMeta;
 
 const DEFAULT_OUTBOUND_QUEUE_CAP: usize = 512;
 const REMOTE_SESSION_INPUT_QUEUE_CAP: usize = 256;
@@ -22,7 +23,7 @@ const REMOTE_RECONNECT_INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 struct QueuedRemoteFrame {
     frame: Bytes,
     expected_generation: Option<String>,
-    err_tx: Option<mpsc::Sender<WsMessage>>,
+    err_tx: Option<mpsc::Sender<Frame>>,
 }
 
 /// Drop guard releasing the subscriber refcount on `NodeManager`'s shared `pty_hub`.
@@ -89,9 +90,8 @@ impl Drop for PtyUnsubGuard {
 
 /// Multiplexed Hub-side subscription to one remote Node PTY stream.
 pub struct RemotePtySubscription {
-    pub initial_sync: Option<(u64, u64, bool, bool)>,
-    pub snapshot: Bytes,
-    pub is_first_subscriber: bool,
+    pub initial_sync: Option<WsPtySyncMeta>,
+    pub initial_bytes: Bytes,
     pub live_rx: broadcast::Receiver<RemotePtyEvent>,
     pub guard: PtyUnsubGuard,
 }
@@ -534,7 +534,7 @@ impl NodeManager {
         session_id: Uuid,
         client: &RemoteNodeClient,
     ) -> Result<RemotePtySubscription, String> {
-        self.subscribe_remote_pty_from(session_id, None, client)
+        self.subscribe_remote_pty_from(session_id, None, None, client)
             .await
     }
 
@@ -543,12 +543,35 @@ impl NodeManager {
         &self,
         session_id: Uuid,
         from_offset: Option<u64>,
+        max_rows: Option<u32>,
         client: &RemoteNodeClient,
     ) -> Result<RemotePtySubscription, String> {
         let op_lock = self.pty_op_lock(session_id);
         let _op_guard = op_lock.lock().await;
         self.register_session(session_id, &client.endpoint);
-        let (initial_sync, snapshot, is_first_subscriber, live_rx, need_sub_from, guard_epoch) = {
+        enum SubPlan {
+            SendSubscribe {
+                from: Option<u64>,
+                live_rx: broadcast::Receiver<RemotePtyEvent>,
+                guard_epoch: u64,
+            },
+            ImmediateDelta {
+                meta: WsPtySyncMeta,
+                bytes: Bytes,
+                live_rx: broadcast::Receiver<RemotePtyEvent>,
+                guard_epoch: u64,
+            },
+            SharePending {
+                live_rx: broadcast::Receiver<RemotePtyEvent>,
+                guard_epoch: u64,
+            },
+            FetchFreshSnapshot {
+                live_rx: broadcast::Receiver<RemotePtyEvent>,
+                guard_epoch: u64,
+            },
+        }
+
+        let plan = {
             let mut hub = self.pty_hub.lock().expect("pty hub lock");
             let ch = hub.entry(session_id).or_insert_with(PtyChannel::new);
             let is_first_subscriber = ch.active_subscribers == 0;
@@ -558,63 +581,108 @@ impl NodeManager {
             let guard_epoch = ch.epoch;
             ch.active_subscribers += 1;
             let live_rx = ch.output_tx.subscribe();
-            let need = if ch.subscribed_endpoint.as_deref() != Some(client.endpoint.as_str()) {
-                Some(ch.synced_offset.or(from_offset))
-            } else {
-                None
-            };
-            if let Some((snap, start_offset, end_offset, reset)) = ch.slice_from(from_offset) {
-                (
-                    Some((start_offset, end_offset, reset, !is_first_subscriber)),
-                    snap,
-                    is_first_subscriber,
+            let endpoint_matches =
+                ch.subscribed_endpoint.as_deref() == Some(client.endpoint.as_str());
+
+            if !endpoint_matches || is_first_subscriber {
+                SubPlan::SendSubscribe {
+                    from: if is_first_subscriber {
+                        from_offset
+                    } else {
+                        ch.synced_offset.or(from_offset)
+                    },
                     live_rx,
-                    need,
                     guard_epoch,
-                )
-            } else {
-                (
-                    None,
-                    Bytes::new(),
-                    is_first_subscriber,
+                }
+            } else if max_rows.is_none()
+                && let Some(off) = from_offset
+                && let Some((meta, bytes)) = ch.slice_from(off)
+            {
+                SubPlan::ImmediateDelta {
+                    meta,
+                    bytes,
                     live_rx,
-                    need,
                     guard_epoch,
-                )
+                }
+            } else if max_rows.is_none() && ch.synced_offset.is_none() {
+                SubPlan::SharePending {
+                    live_rx,
+                    guard_epoch,
+                }
+            } else {
+                SubPlan::FetchFreshSnapshot {
+                    live_rx,
+                    guard_epoch,
+                }
             }
         };
 
-        if let Some(sub_offset) = need_sub_from {
-            if let Err(err) = client
-                .send_control_event(WsClientEvent::SubscribeSession {
-                    session_id: session_id.to_string(),
-                    from_offset: sub_offset,
-                })
-                .await
-            {
+        let (initial_sync, initial_bytes, live_rx, guard_epoch) = match plan {
+            SubPlan::SharePending {
+                live_rx,
+                guard_epoch,
+            } => (None, Bytes::new(), live_rx, guard_epoch),
+            SubPlan::ImmediateDelta {
+                meta,
+                bytes,
+                live_rx,
+                guard_epoch,
+            } => (Some(meta), bytes, live_rx, guard_epoch),
+            SubPlan::FetchFreshSnapshot {
+                live_rx,
+                guard_epoch,
+            } => match client.fetch_session_snapshot(session_id, max_rows).await {
+                Ok((meta, bytes)) => (Some(meta), bytes, live_rx, guard_epoch),
+                Err(err) => {
+                    let mut hub = self.pty_hub.lock().expect("pty hub lock");
+                    if let Some(ch) = hub.get_mut(&session_id)
+                        && ch.epoch == guard_epoch
+                    {
+                        ch.active_subscribers = ch.active_subscribers.saturating_sub(1);
+                        if ch.active_subscribers == 0 {
+                            hub.remove(&session_id);
+                        }
+                    }
+                    return Err(err);
+                }
+            },
+            SubPlan::SendSubscribe {
+                from,
+                live_rx,
+                guard_epoch,
+            } => {
+                if let Err(err) = client
+                    .send_control_event(WsClientEvent::SubscribeSession {
+                        session_id: session_id.to_string(),
+                        from_offset: from,
+                        max_rows,
+                    })
+                    .await
+                {
+                    let mut hub = self.pty_hub.lock().expect("pty hub lock");
+                    if let Some(ch) = hub.get_mut(&session_id)
+                        && ch.epoch == guard_epoch
+                    {
+                        ch.active_subscribers = ch.active_subscribers.saturating_sub(1);
+                        if ch.active_subscribers == 0 {
+                            hub.remove(&session_id);
+                        }
+                    }
+                    return Err(err);
+                }
                 let mut hub = self.pty_hub.lock().expect("pty hub lock");
                 if let Some(ch) = hub.get_mut(&session_id)
                     && ch.epoch == guard_epoch
                 {
-                    ch.active_subscribers = ch.active_subscribers.saturating_sub(1);
-                    if ch.active_subscribers == 0 {
-                        hub.remove(&session_id);
-                    }
+                    ch.subscribed_endpoint = Some(client.endpoint.clone());
                 }
-                return Err(err);
+                (None, Bytes::new(), live_rx, guard_epoch)
             }
-            let mut hub = self.pty_hub.lock().expect("pty hub lock");
-            if let Some(ch) = hub.get_mut(&session_id)
-                && ch.epoch == guard_epoch
-            {
-                ch.subscribed_endpoint = Some(client.endpoint.clone());
-            }
-        }
+        };
 
         Ok(RemotePtySubscription {
             initial_sync,
-            snapshot,
-            is_first_subscriber,
+            initial_bytes,
             live_rx,
             guard: PtyUnsubGuard {
                 session_id,
@@ -643,7 +711,7 @@ impl NodeManager {
         &self,
         session_id: Uuid,
         frame: Bytes,
-        err_tx: Option<mpsc::Sender<WsMessage>>,
+        err_tx: Option<mpsc::Sender<Frame>>,
     ) -> Result<bool, String> {
         if !self.has_session_route(session_id) {
             return Ok(false);
@@ -774,7 +842,7 @@ impl NodeManager {
 }
 
 fn emit_remote_input_error(
-    err_tx: Option<&mpsc::Sender<WsMessage>>,
+    err_tx: Option<&mpsc::Sender<Frame>>,
     session_id: Uuid,
     code: &str,
     message: String,
@@ -788,7 +856,7 @@ fn emit_remote_input_error(
         message,
     };
     if let Ok(txt) = serde_json::to_string(&evt) {
-        let _ = tx.try_send(WsMessage::Text(txt.into()));
+        let _ = tx.try_send(Frame::text(txt));
     }
 }
 
@@ -914,19 +982,19 @@ mod tests {
     use std::time::Duration;
 
     use axum::extract::State;
-    use axum::extract::ws::WebSocketUpgrade;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
     use harbor_protocol::{
-        AgentHookRequest, ApiError, NodeRef, PROTOCOL_VERSION, SessionCapabilities, TurnState,
-        WsClientEvent, WsServerEvent,
+        AgentHookRequest, ApiError, NodeRef, PROTOCOL_VERSION, PtySyncKind, SessionCapabilities,
+        TurnState, WsClientEvent, WsServerEvent,
     };
+    use yawc::{Frame, IncomingUpgrade, OpCode};
 
     use crate::node::{NodeRuntime, NodeServerConfig};
-    use crate::transport::ws::encode_pty_output_frame;
+    use crate::transport::ws::{encode_pty_output_frame, harbor_ws_options};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -973,23 +1041,23 @@ mod tests {
             .with_state(node.clone())
             .route(
                 "/node/ws",
-                get(move |ws: WebSocketUpgrade| {
+                get(move |ws: IncomingUpgrade| {
                     let mut available = sockets.clone();
                     available.borrow_and_update();
                     let ws_node = ws_node.clone();
                     async move {
-                        ws.on_upgrade(move |mut socket| async move {
+                        let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                        tokio::spawn(async move {
+                            let Ok(mut socket) = fut.await else {
+                                return;
+                            };
                             let mut events = ws_node.core.events_tx.subscribe();
                             let hello = serde_json::to_string(&WsServerEvent::Hello {
                                 version: "test".into(),
                                 protocol_version: PROTOCOL_VERSION,
                             })
                             .unwrap();
-                            if socket
-                                .send(axum::extract::ws::Message::Text(hello.into()))
-                                .await
-                                .is_err()
-                            {
+                            if socket.send(Frame::text(hello)).await.is_err() {
                                 return;
                             }
                             loop {
@@ -997,13 +1065,14 @@ mod tests {
                                     _ = available.changed() => break,
                                     Ok(event) = events.recv() => {
                                         let text = serde_json::to_string(&event).unwrap();
-                                        if socket.send(axum::extract::ws::Message::Text(text.into())).await.is_err() {
+                                        if socket.send(Frame::text(text)).await.is_err() {
                                             break;
                                         }
                                     }
                                 }
                             }
-                        })
+                        });
+                        resp
                     }
                 }),
             );
@@ -1159,25 +1228,27 @@ mod tests {
             )
             .route(
                 "/node/ws",
-                get(move |ws: WebSocketUpgrade| {
+                get(move |ws: IncomingUpgrade| {
                     let sub_c = sub_c.clone();
                     let unsub_c = unsub_c.clone();
                     let done_tx = done_tx.clone();
                     async move {
-                        ws.on_upgrade(move |mut socket| async move {
+                        let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                        tokio::spawn(async move {
+                            let Ok(mut socket) = fut.await else {
+                                return;
+                            };
                             let hello = serde_json::to_string(&WsServerEvent::Hello {
                                 version: "test".into(),
                                 protocol_version: PROTOCOL_VERSION,
                             })
                             .unwrap();
-                            socket
-                                .send(axum::extract::ws::Message::Text(hello.into()))
-                                .await
-                                .unwrap();
+                            socket.send(Frame::text(hello)).await.unwrap();
 
-                            while let Some(Ok(msg)) = socket.next().await {
-                                if let axum::extract::ws::Message::Text(txt) = msg
-                                    && let Ok(evt) = serde_json::from_str::<WsClientEvent>(&txt)
+                            while let Some(msg) = socket.next().await {
+                                if msg.opcode() == OpCode::Text
+                                    && let Ok(evt) =
+                                        serde_json::from_str::<WsClientEvent>(msg.as_str())
                                 {
                                     match evt {
                                         WsClientEvent::SubscribeSession { .. } => {
@@ -1194,7 +1265,8 @@ mod tests {
                                     }
                                 }
                             }
-                        })
+                        });
+                        resp
                     }
                 }),
             );
@@ -1263,51 +1335,57 @@ mod tests {
                 )
                 .route(
                     "/node/ws",
-                    get(move |ws: WebSocketUpgrade| {
+                    get(move |ws: IncomingUpgrade| {
                         let offsets_clone = offsets_clone.clone();
                         async move {
-                            ws.on_upgrade(move |mut socket| async move {
+                            let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                            tokio::spawn(async move {
+                                let Ok(mut socket) = fut.await else {
+                                    return;
+                                };
                                 let hello = serde_json::to_string(&WsServerEvent::Hello {
                                     version: "test".into(),
                                     protocol_version: PROTOCOL_VERSION,
                                 })
                                 .unwrap();
-                                let _ = socket
-                                    .send(axum::extract::ws::Message::Text(hello.into()))
-                                    .await;
+                                let _ = socket.send(Frame::text(hello)).await;
 
-                                while let Some(Ok(msg)) = socket.next().await {
-                                    if let axum::extract::ws::Message::Text(txt) = msg
+                                while let Some(msg) = socket.next().await {
+                                    if msg.opcode() == OpCode::Text
                                         && let Ok(WsClientEvent::SubscribeSession {
                                             session_id,
                                             from_offset,
-                                        }) = serde_json::from_str::<WsClientEvent>(&txt)
+                                            ..
+                                        }) = serde_json::from_str::<WsClientEvent>(msg.as_str())
                                     {
                                         offsets_clone.lock().unwrap().push(from_offset);
                                         let cursor = from_offset.unwrap_or(0);
                                         let sync = serde_json::to_string(&WsServerEvent::PtySync {
                                             session_id,
+                                            kind: PtySyncKind::Delta,
                                             start_offset: cursor,
                                             end_offset: chunks.last().map(|c| c.2).unwrap_or(0),
                                             reset: false,
-                                            already_attached: false,
+                                            cols: 80,
+                                            rows: 24,
+                                            snapshot_bytes: 0,
+                                            snapshot_rows: 0,
+                                            total_rows: 0,
+                                            truncated_history: false,
                                         })
                                         .unwrap();
-                                        let _ = socket
-                                            .send(axum::extract::ws::Message::Text(sync.into()))
-                                            .await;
+                                        let _ = socket.send(Frame::text(sync)).await;
                                         for (text, _start, end) in chunks {
                                             if *end > cursor {
                                                 let frame =
                                                     encode_pty_output_frame(sid, text.as_bytes());
-                                                let _ = socket
-                                                    .send(axum::extract::ws::Message::Binary(frame))
-                                                    .await;
+                                                let _ = socket.send(Frame::binary(frame)).await;
                                             }
                                         }
                                     }
                                 }
-                            })
+                            });
+                            resp
                         }
                     }),
                 );
@@ -1335,8 +1413,8 @@ mod tests {
         async fn recv_chunk(rx: &mut broadcast::Receiver<RemotePtyEvent>) -> Bytes {
             loop {
                 match rx.recv().await.unwrap() {
-                    RemotePtyEvent::Chunk(b) => return b,
-                    RemotePtyEvent::Sync { .. } => continue,
+                    RemotePtyEvent::Chunk(b) => return b.bytes,
+                    RemotePtyEvent::Sync(_) => continue,
                 }
             }
         }
@@ -1384,18 +1462,21 @@ mod tests {
             )
             .route(
                 "/node/ws",
-                get(|ws: WebSocketUpgrade| async move {
-                    ws.on_upgrade(|mut socket| async move {
+                get(|ws: IncomingUpgrade| async move {
+                    let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                    tokio::spawn(async move {
+                        let Ok(mut socket) = fut.await else {
+                            return;
+                        };
                         let hello = serde_json::to_string(&WsServerEvent::Hello {
                             version: "test".into(),
                             protocol_version: PROTOCOL_VERSION,
                         })
                         .unwrap();
-                        let _ = socket
-                            .send(axum::extract::ws::Message::Text(hello.into()))
-                            .await;
-                        while let Some(Ok(_)) = socket.next().await {}
-                    })
+                        let _ = socket.send(Frame::text(hello)).await;
+                        while socket.next().await.is_some() {}
+                    });
+                    resp
                 }),
             );
         let server = tokio::spawn(async move {
@@ -1459,18 +1540,21 @@ mod tests {
             )
             .route(
                 "/node/ws",
-                get(|ws: WebSocketUpgrade| async move {
-                    ws.on_upgrade(|mut socket| async move {
+                get(|ws: IncomingUpgrade| async move {
+                    let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                    tokio::spawn(async move {
+                        let Ok(mut socket) = fut.await else {
+                            return;
+                        };
                         let bad_hello = serde_json::to_string(&WsServerEvent::Hello {
                             version: "0.2.0".into(),
                             protocol_version: PROTOCOL_VERSION - 1,
                         })
                         .unwrap();
-                        let _ = socket
-                            .send(axum::extract::ws::Message::Text(bad_hello.into()))
-                            .await;
+                        let _ = socket.send(Frame::text(bad_hello)).await;
                         tokio::time::sleep(Duration::from_secs(2)).await;
-                    })
+                    });
+                    resp
                 }),
             );
         let server = tokio::spawn(async move {
@@ -1556,26 +1640,27 @@ mod tests {
             )
             .route(
                 "/node/ws",
-                get(move |ws: WebSocketUpgrade| {
+                get(move |ws: IncomingUpgrade| {
                     let mut ws_cmd_rx = ws_cmd_rx.clone();
                     async move {
-                        ws.on_upgrade(move |mut socket| async move {
+                        let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                        tokio::spawn(async move {
+                            let Ok(mut socket) = fut.await else {
+                                return;
+                            };
                             let hello = serde_json::to_string(&WsServerEvent::Hello {
                                 version: "0.2.1".into(),
                                 protocol_version: PROTOCOL_VERSION,
                             })
                             .unwrap();
-                            let _ = socket
-                                .send(axum::extract::ws::Message::Text(hello.into()))
-                                .await;
+                            let _ = socket.send(Frame::text(hello)).await;
                             let _ = ws_cmd_rx.wait_for(|v| *v).await;
                             let resync =
                                 serde_json::to_string(&WsServerEvent::ResyncRequired).unwrap();
-                            let _ = socket
-                                .send(axum::extract::ws::Message::Text(resync.into()))
-                                .await;
+                            let _ = socket.send(Frame::text(resync)).await;
                             tokio::time::sleep(Duration::from_secs(5)).await;
-                        })
+                        });
+                        resp
                     }
                 }),
             );
@@ -1663,27 +1748,33 @@ mod tests {
             )
             .route(
                 "/node/ws",
-                get(move |ws: WebSocketUpgrade| {
+                get(move |ws: IncomingUpgrade| {
                     let recv_ws = Arc::clone(&recv_ws);
                     async move {
-                        ws.on_upgrade(move |mut socket| async move {
+                        let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                        tokio::spawn(async move {
+                            let Ok(mut socket) = fut.await else {
+                                return;
+                            };
                             let hello = serde_json::to_string(&WsServerEvent::Hello {
                                 version: "test".into(),
                                 protocol_version: PROTOCOL_VERSION,
                             })
                             .unwrap();
-                            let _ = socket
-                                .send(axum::extract::ws::Message::Text(hello.into()))
-                                .await;
-                            while let Some(Ok(msg)) = socket.next().await {
-                                if let axum::extract::ws::Message::Binary(bin) = msg
-                                    && bin.first() == Some(&FRAME_PTY_INPUT)
-                                    && bin.len() >= 17
+                            let _ = socket.send(Frame::text(hello)).await;
+                            while let Some(msg) = socket.next().await {
+                                if msg.opcode() == OpCode::Binary
+                                    && msg.payload().first() == Some(&FRAME_PTY_INPUT)
+                                    && msg.payload().len() >= 17
                                 {
-                                    recv_ws.lock().unwrap().extend_from_slice(&bin[17..]);
+                                    recv_ws
+                                        .lock()
+                                        .unwrap()
+                                        .extend_from_slice(&msg.payload()[17..]);
                                 }
                             }
-                        })
+                        });
+                        resp
                     }
                 }),
             );
@@ -1800,10 +1891,8 @@ mod tests {
             .await
             .expect("timed out waiting for PtyInputError")
             .expect("channel closed");
-        let WsMessage::Text(txt) = msg else {
-            panic!("expected text frame");
-        };
-        let evt: WsServerEvent = serde_json::from_str(&txt).unwrap();
+        assert_eq!(msg.opcode(), OpCode::Text);
+        let evt: WsServerEvent = serde_json::from_str(msg.as_str()).unwrap();
         match evt {
             WsServerEvent::PtyInputError {
                 session_id, code, ..
@@ -1843,21 +1932,24 @@ mod tests {
             )
             .route(
                 "/node/ws",
-                get(move |ws: WebSocketUpgrade| {
+                get(move |ws: IncomingUpgrade| {
                     let seen_clone = seen_clone.clone();
                     async move {
-                        ws.on_upgrade(move |mut socket| async move {
+                        let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                        tokio::spawn(async move {
+                            let Ok(mut socket) = fut.await else {
+                                return;
+                            };
                             let hello = serde_json::to_string(&WsServerEvent::Hello {
                                 version: "test".into(),
                                 protocol_version: PROTOCOL_VERSION,
                             })
                             .unwrap();
-                            let _ = socket
-                                .send(axum::extract::ws::Message::Text(hello.into()))
-                                .await;
-                            while let Some(Ok(msg)) = socket.next().await {
-                                if let axum::extract::ws::Message::Text(txt) = msg
-                                    && let Ok(evt) = serde_json::from_str::<WsClientEvent>(&txt)
+                            let _ = socket.send(Frame::text(hello)).await;
+                            while let Some(msg) = socket.next().await {
+                                if msg.opcode() == OpCode::Text
+                                    && let Ok(evt) =
+                                        serde_json::from_str::<WsClientEvent>(msg.as_str())
                                 {
                                     match evt {
                                         WsClientEvent::SubscribeSession { session_id, .. } => {
@@ -1866,22 +1958,22 @@ mod tests {
                                                 let sync = serde_json::to_string(
                                                     &WsServerEvent::PtySync {
                                                         session_id,
+                                                        kind: PtySyncKind::Delta,
                                                         start_offset: 0,
                                                         end_offset: 5,
                                                         reset: false,
-                                                        already_attached: false,
+                                                        cols: 80,
+                                                        rows: 24,
+                                                        snapshot_bytes: 0,
+                                                        snapshot_rows: 0,
+                                                        total_rows: 0,
+                                                        truncated_history: false,
                                                     },
                                                 )
                                                 .unwrap();
-                                                let _ = socket
-                                                    .send(axum::extract::ws::Message::Text(
-                                                        sync.into(),
-                                                    ))
-                                                    .await;
+                                                let _ = socket.send(Frame::text(sync)).await;
                                                 let frame = encode_pty_output_frame(uuid, b"HELLO");
-                                                let _ = socket
-                                                    .send(axum::extract::ws::Message::Binary(frame))
-                                                    .await;
+                                                let _ = socket.send(Frame::binary(frame)).await;
                                             }
                                         }
                                         WsClientEvent::UnsubscribeSession { session_id } => {
@@ -1889,16 +1981,15 @@ mod tests {
                                             if let Ok(uuid) = Uuid::parse_str(&session_id) {
                                                 // Emit late frames after unsub to ensure no zombie channel is created.
                                                 let late = encode_pty_output_frame(uuid, b"ZOMBIE");
-                                                let _ = socket
-                                                    .send(axum::extract::ws::Message::Binary(late))
-                                                    .await;
+                                                let _ = socket.send(Frame::binary(late)).await;
                                             }
                                         }
-                                        WsClientEvent::Ping { .. } => {}
+                                        _ => {}
                                     }
                                 }
                             }
-                        })
+                        });
+                        resp
                     }
                 }),
             );
@@ -1925,8 +2016,8 @@ mod tests {
         let got = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match sub2.live_rx.recv().await.unwrap() {
-                    RemotePtyEvent::Chunk(b) => break b,
-                    RemotePtyEvent::Sync { .. } => continue,
+                    RemotePtyEvent::Chunk(b) => break b.bytes,
+                    RemotePtyEvent::Sync(_) => continue,
                 }
             }
         })
@@ -1936,11 +2027,15 @@ mod tests {
 
         // Second subscriber arriving after initial output with from_offset slices only the delta.
         let sub3 = mgr
-            .subscribe_remote_pty_from(sid, Some(2), &client)
+            .subscribe_remote_pty_from(sid, Some(2), None, &client)
             .await
             .unwrap();
-        assert_eq!(sub3.initial_sync, Some((2, 5, false, true)));
-        assert_eq!(sub3.snapshot.as_ref(), b"LLO");
+        assert_eq!(
+            sub3.initial_sync
+                .map(|m| (m.start_offset, m.end_offset, m.reset)),
+            Some((2, 5, false))
+        );
+        assert_eq!(sub3.initial_bytes.as_ref(), b"LLO");
         drop(sub3);
         drop(sub2);
 
@@ -1969,18 +2064,21 @@ mod tests {
             )
             .route(
                 "/node/ws",
-                get(|ws: WebSocketUpgrade| async move {
-                    ws.on_upgrade(|mut socket| async move {
+                get(|ws: IncomingUpgrade| async move {
+                    let (resp, fut) = ws.upgrade(harbor_ws_options()).unwrap();
+                    tokio::spawn(async move {
+                        let Ok(mut socket) = fut.await else {
+                            return;
+                        };
                         let hello = serde_json::to_string(&WsServerEvent::Hello {
                             version: "test".into(),
                             protocol_version: PROTOCOL_VERSION,
                         })
                         .unwrap();
-                        let _ = socket
-                            .send(axum::extract::ws::Message::Text(hello.into()))
-                            .await;
-                        while let Some(Ok(_)) = socket.next().await {}
-                    })
+                        let _ = socket.send(Frame::text(hello)).await;
+                        while socket.next().await.is_some() {}
+                    });
+                    resp
                 }),
             );
         let server = tokio::spawn(async move {

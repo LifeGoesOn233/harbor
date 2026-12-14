@@ -10,6 +10,7 @@ mod state;
 mod store;
 mod transport;
 mod turn;
+mod vt;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

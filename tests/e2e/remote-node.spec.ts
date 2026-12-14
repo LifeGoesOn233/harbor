@@ -79,7 +79,7 @@ test.describe("Harbor Docker remote-node workbench", () => {
     expect(healthRes.status).toBe(200);
     expect((await healthRes.json()) as { mode: string; protocol_version: number }).toMatchObject({
       mode: "node",
-      protocol_version: 4,
+      protocol_version: 5,
     });
 
     const unauthSessions = await fetch(`${endpoint}/node/sessions`);

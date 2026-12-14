@@ -85,6 +85,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/sessions/{id}/paste", post(sessions::paste_session))
         .route("/api/sessions/{id}/tail", get(sessions::tail_session))
+        .route("/api/sessions/{id}/history", get(sessions::history_session))
         .route("/api/sessions/{id}/fs/list", get(fs::list_session_files))
         .route("/api/sessions/{id}/fs/read", get(fs::read_session_file))
         .route("/api/sessions/{id}/fs/raw", get(fs::read_session_raw_file))
@@ -296,13 +297,15 @@ mod tests {
     use axum::http::Request;
     use futures_util::{SinkExt, StreamExt};
     use harbor_protocol::{
-        FRAME_PTY_OUTPUT, ProcessState, RegisterProjectRequest, SessionCapabilities, SessionFacts,
-        SessionSummary, SessionWorkload, TurnSource, TurnState, WsClientEvent, WsServerEvent,
+        FRAME_PTY_OUTPUT, ProcessState, PtySyncKind, RegisterProjectRequest, SessionCapabilities,
+        SessionFacts, SessionHistoryResponse, SessionSummary, SessionWorkload, TurnSource,
+        TurnState, WsClientEvent, WsServerEvent,
     };
-    use tokio_tungstenite::connect_async;
-    use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
     use tower::ServiceExt;
     use uuid::Uuid;
+    use yawc::{Frame, OpCode, WebSocket};
+
+    use crate::transport::ws::harbor_ws_options;
 
     #[tokio::test]
     async fn enforces_capabilities_including_decoupled_forward_ssh_host() {
@@ -586,22 +589,25 @@ mod tests {
         assert_eq!(err_json.code, "fs_error");
 
         // 2. Two independent browser WebSocket tabs subscribe to the same remote session via 1 Hub->Node WS.
-        let (mut ws1, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
-        let (mut ws2, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
+        let mut ws1 = WebSocket::connect(format!("ws://{hub_addr}/ws").parse().unwrap())
+            .with_options(harbor_ws_options())
+            .await
+            .unwrap();
+        let mut ws2 = WebSocket::connect(format!("ws://{hub_addr}/ws").parse().unwrap())
+            .with_options(harbor_ws_options())
+            .await
+            .unwrap();
         let _ = ws1.next().await;
         let _ = ws2.next().await;
 
         let sub_msg = serde_json::to_string(&WsClientEvent::SubscribeSession {
             session_id: created.id.clone(),
             from_offset: None,
+            max_rows: None,
         })
         .unwrap();
-        ws1.send(TungsteniteMsg::Text(sub_msg.clone().into()))
-            .await
-            .unwrap();
-        ws2.send(TungsteniteMsg::Text(sub_msg.into()))
-            .await
-            .unwrap();
+        ws1.send(Frame::text(sub_msg.clone())).await.unwrap();
+        ws2.send(Frame::text(sub_msg)).await.unwrap();
 
         assert_eq!(node_runtime.active_ws_count(), 1);
 
@@ -609,15 +615,17 @@ mod tests {
         for ws in [&mut ws1, &mut ws2] {
             let found = tokio::time::timeout(std::time::Duration::from_secs(4), async {
                 let mut acc = Vec::new();
-                while let Some(Ok(msg)) = ws.next().await {
-                    if let TungsteniteMsg::Binary(bin) = msg
-                        && bin.first() == Some(&FRAME_PTY_OUTPUT)
-                        && bin.len() >= 17
-                        && bin[1..17] == *sid_bytes.as_bytes()
-                    {
-                        acc.extend_from_slice(&bin[17..]);
-                        if String::from_utf8_lossy(&acc).contains("MULTIPLEX_OK") {
-                            return true;
+                while let Some(msg) = ws.next().await {
+                    if msg.opcode() == OpCode::Binary {
+                        let bin = msg.payload();
+                        if bin.first() == Some(&FRAME_PTY_OUTPUT)
+                            && bin.len() >= 17
+                            && bin[1..17] == *sid_bytes.as_bytes()
+                        {
+                            acc.extend_from_slice(&bin[17..]);
+                            if String::from_utf8_lossy(&acc).contains("MULTIPLEX_OK") {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1508,8 +1516,6 @@ mod tests {
         use harbor_protocol::{
             FRAME_PTY_INPUT, FRAME_PTY_OUTPUT, SessionTailResponse, WsClientEvent,
         };
-        use tokio_tungstenite::connect_async;
-        use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
 
         let dir = std::env::temp_dir().join(format!("hb-remote-sync-{}", Uuid::new_v4()));
         let remote_root = dir.join("remote-ws");
@@ -1585,58 +1591,59 @@ mod tests {
         .await
         .unwrap();
 
-        // First subscribe over Hub WS must receive non-zero PtySync BEFORE HIST_LINE_1 binary frames.
-        let (mut ws1, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
+        // First subscribe over Hub WS must receive PtySync BEFORE HIST_LINE_1 binary frames.
+        let mut ws1 = WebSocket::connect(format!("ws://{hub_addr}/ws").parse().unwrap())
+            .with_options(harbor_ws_options())
+            .await
+            .unwrap();
         let _ = ws1.next().await;
-        ws1.send(TungsteniteMsg::Text(
+        ws1.send(Frame::text(
             serde_json::to_string(&WsClientEvent::SubscribeSession {
                 session_id: created.id.clone(),
                 from_offset: None,
+                max_rows: None,
             })
-            .unwrap()
-            .into(),
+            .unwrap(),
         ))
         .await
         .unwrap();
 
         let (first_sync_end, seen_hist_in_ws1) =
             tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                let mut sync_info: Option<(u64, u64, bool)> = None;
+                let mut sync_info: Option<(PtySyncKind, u64, u64)> = None;
                 let mut buf = Vec::new();
-                while let Some(Ok(msg)) = ws1.next().await {
-                    match msg {
-                        TungsteniteMsg::Text(txt) => {
+                while let Some(msg) = ws1.next().await {
+                    match msg.opcode() {
+                        OpCode::Text => {
                             if let Ok(WsServerEvent::PtySync {
                                 session_id,
+                                kind,
                                 start_offset,
                                 end_offset,
-                                already_attached,
                                 ..
-                            }) = serde_json::from_str::<WsServerEvent>(&txt)
+                            }) = serde_json::from_str::<WsServerEvent>(msg.as_str())
                                 && session_id == created.id
                             {
                                 assert!(
                                     buf.is_empty(),
                                     "PtySync must arrive BEFORE snapshot binary bytes"
                                 );
-                                sync_info = Some((start_offset, end_offset, already_attached));
+                                sync_info = Some((kind, start_offset, end_offset));
                             }
                         }
-                        TungsteniteMsg::Binary(bin)
-                            if bin.first() == Some(&FRAME_PTY_OUTPUT)
-                                && bin.len() >= 17
-                                && bin[1..17] == *sid_uuid.as_bytes() =>
+                        OpCode::Binary
+                            if msg.payload().first() == Some(&FRAME_PTY_OUTPUT)
+                                && msg.payload().len() >= 17
+                                && msg.payload()[1..17] == *sid_uuid.as_bytes() =>
                         {
-                            buf.extend_from_slice(&bin[17..]);
-                            if let Some((s, e, already)) = sync_info
+                            buf.extend_from_slice(&msg.payload()[17..]);
+                            if let Some((_kind, _s, e)) = sync_info
                                 && String::from_utf8_lossy(&buf).contains("HIST_LINE_1")
                             {
-                                assert_eq!(s, 0);
                                 assert!(
                                     e >= 12,
                                     "expected non-zero Node snapshot end_offset, got {e}"
                                 );
-                                assert!(!already);
                                 return (e, buf);
                             }
                         }
@@ -1649,24 +1656,37 @@ mod tests {
             .unwrap();
         assert!(!seen_hist_in_ws1.is_empty());
 
+        // Remote /api/sessions/{id}/history returns full plain-text history.
+        let hist_res: SessionHistoryResponse = reqwest::get(format!(
+            "http://{hub_addr}/api/sessions/{}/history",
+            created.id
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert!(hist_res.content.contains("HIST_LINE_1"));
+
         // Live bytes after snapshot succeed cleanly.
         let mut live_in = Vec::with_capacity(17 + 6);
         live_in.push(FRAME_PTY_INPUT);
         live_in.extend_from_slice(sid_uuid.as_bytes());
         live_in.extend_from_slice(b"ping1\n");
-        ws1.send(TungsteniteMsg::Binary(live_in.into()))
-            .await
-            .unwrap();
+        ws1.send(Frame::binary(live_in)).await.unwrap();
         let got_live1 = tokio::time::timeout(std::time::Duration::from_secs(4), async {
             let mut acc = Vec::new();
-            while let Some(Ok(TungsteniteMsg::Binary(bin))) = ws1.next().await {
-                if bin.first() == Some(&FRAME_PTY_OUTPUT)
-                    && bin.len() >= 17
-                    && bin[1..17] == *sid_uuid.as_bytes()
-                {
-                    acc.extend_from_slice(&bin[17..]);
-                    if String::from_utf8_lossy(&acc).contains("LIVE:ping1") {
-                        return true;
+            while let Some(msg) = ws1.next().await {
+                if msg.opcode() == OpCode::Binary {
+                    let bin = msg.payload();
+                    if bin.first() == Some(&FRAME_PTY_OUTPUT)
+                        && bin.len() >= 17
+                        && bin[1..17] == *sid_uuid.as_bytes()
+                    {
+                        acc.extend_from_slice(&bin[17..]);
+                        if String::from_utf8_lossy(&acc).contains("LIVE:ping1") {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1680,50 +1700,54 @@ mod tests {
         drop(ws1);
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
 
-        let (mut ws2, _) = connect_async(format!("ws://{hub_addr}/ws")).await.unwrap();
+        let mut ws2 = WebSocket::connect(format!("ws://{hub_addr}/ws").parse().unwrap())
+            .with_options(harbor_ws_options())
+            .await
+            .unwrap();
         let _ = ws2.next().await;
-        ws2.send(TungsteniteMsg::Text(
+        ws2.send(Frame::text(
             serde_json::to_string(&WsClientEvent::SubscribeSession {
                 session_id: created.id.clone(),
                 from_offset: None,
+                max_rows: None,
             })
-            .unwrap()
-            .into(),
+            .unwrap(),
         ))
         .await
         .unwrap();
 
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            let mut sync_info: Option<(u64, u64, bool)> = None;
+            let mut sync_info: Option<(PtySyncKind, u64, u64, bool)> = None;
             let mut buf = Vec::new();
-            while let Some(Ok(msg)) = ws2.next().await {
-                match msg {
-                    TungsteniteMsg::Text(txt) => {
+            while let Some(msg) = ws2.next().await {
+                match msg.opcode() {
+                    OpCode::Text => {
                         if let Ok(WsServerEvent::PtySync {
                             session_id,
+                            kind,
                             start_offset,
                             end_offset,
-                            already_attached,
+                            reset,
                             ..
-                        }) = serde_json::from_str::<WsServerEvent>(&txt)
+                        }) = serde_json::from_str::<WsServerEvent>(msg.as_str())
                             && session_id == created.id
                         {
                             assert!(buf.is_empty(), "second PtySync must arrive BEFORE snapshot");
-                            sync_info = Some((start_offset, end_offset, already_attached));
+                            sync_info = Some((kind, start_offset, end_offset, reset));
                         }
                     }
-                    TungsteniteMsg::Binary(bin)
-                        if bin.first() == Some(&FRAME_PTY_OUTPUT)
-                            && bin.len() >= 17
-                            && bin[1..17] == *sid_uuid.as_bytes() =>
+                    OpCode::Binary
+                        if msg.payload().first() == Some(&FRAME_PTY_OUTPUT)
+                            && msg.payload().len() >= 17
+                            && msg.payload()[1..17] == *sid_uuid.as_bytes() =>
                     {
-                        buf.extend_from_slice(&bin[17..]);
-                        if let Some((s, e, already)) = sync_info
+                        buf.extend_from_slice(&msg.payload()[17..]);
+                        if let Some((kind, _s, e, reset)) = sync_info
                             && String::from_utf8_lossy(&buf).contains("LIVE:ping1")
                         {
-                            assert_eq!(s, 0);
                             assert!(e > first_sync_end);
-                            assert!(already, "re-attach must mark already_attached = true");
+                            assert_eq!(kind, PtySyncKind::Snapshot);
+                            assert!(reset, "cold re-attach must deliver a VT snapshot reset");
                             return;
                         }
                     }

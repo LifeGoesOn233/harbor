@@ -239,13 +239,22 @@ export function WorkbenchStage() {
   }, [allLayouts]);
 
   useEffect(() => {
-    const aliveActiveIds = new Set(allSessions.filter((s) => !s.archived).map((s) => s.id));
+    const aliveActiveIds = new Set<string>();
+    const liveActiveIds = new Set<string>();
+    for (const s of allSessions) {
+      if (s.archived) continue;
+      aliveActiveIds.add(s.id);
+      if (isSessionLive(s)) {
+        liveActiveIds.add(s.id);
+      }
+    }
     setMountedSessionIds((prev) => {
       const next = computeMountedTerminalIds({
         prevOrder: prev,
         visibleIds: visibleSessionIds,
         openTabSessionIds,
         aliveActiveIds,
+        warmableHiddenIds: liveActiveIds,
       });
       if (next.length === prev.length && next.every((id, idx) => id === prev[idx])) {
         return prev;
@@ -446,6 +455,7 @@ export function WorkbenchStage() {
             onDelete={workbenchActions.deleteSession}
             onSplitWithDirection={handleTerminalSplit}
             onOpenFileLink={workbenchActions.openFileLink}
+            onOpenFullHistory={workbenchActions.openSessionHistory}
           />,
           getOrCreateHost(s.id),
           s.id,

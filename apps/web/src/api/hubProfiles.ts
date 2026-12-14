@@ -1,7 +1,7 @@
 import type { HealthResponse } from "../generated";
 import { getDesktopBridgeDaemonUrl, type NotificationTarget } from "./desktopBridge";
 
-export const SUPPORTED_PROTOCOL_VERSION = 4;
+export const SUPPORTED_PROTOCOL_VERSION = 5;
 
 export interface DaemonProfile {
   id: string;

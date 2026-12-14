@@ -1,4 +1,5 @@
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import { beginResizeDrag, endResizeDrag } from "../../utils/resizeDragState";
 import type { LayoutNode, PaneNode, SplitDirection } from "../../utils/workbenchLayout";
 
 interface SplitTreeProps {
@@ -33,7 +34,9 @@ export function SplitTree({
       const prevCursor = document.body.style.cursor;
       document.body.style.userSelect = "none";
       document.body.style.cursor = direction === "horizontal" ? "col-resize" : "row-resize";
+      beginResizeDrag();
 
+      let ended = false;
       const onMove = (ev: MouseEvent) => {
         const pos = direction === "horizontal" ? ev.clientX - rect.left : ev.clientY - rect.top;
         const ratio = Math.max(0.15, Math.min(0.85, pos / total));
@@ -45,18 +48,26 @@ export function SplitTree({
       };
 
       const onUp = () => {
+        if (ended) return;
+        ended = true;
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("blur", onUp);
         resizerEl.classList.remove("dragging");
         document.body.style.userSelect = prevSelect;
         document.body.style.cursor = prevCursor;
-        if (latestRatio !== null) {
-          onUpdateSplitRatio(splitId, latestRatio);
+        try {
+          if (latestRatio !== null) {
+            onUpdateSplitRatio(splitId, latestRatio);
+          }
+        } finally {
+          endResizeDrag();
         }
       };
 
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
+      window.addEventListener("blur", onUp);
     };
   };
 

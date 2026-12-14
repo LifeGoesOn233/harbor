@@ -30,6 +30,11 @@ contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
       ipcRenderer.on("harbor:win-maximized", handler);
       return () => ipcRenderer.removeListener("harbor:win-maximized", handler);
     },
+    onResizeStateChange: (cb) => {
+      const handler = (_event, resizing) => cb(Boolean(resizing));
+      ipcRenderer.on("harbor:win-resize-state", handler);
+      return () => ipcRenderer.removeListener("harbor:win-resize-state", handler);
+    },
   },
   zoom: {
     getFactor: () => webFrame.getZoomFactor(),

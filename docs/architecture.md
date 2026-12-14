@@ -12,7 +12,7 @@
 ### 1.2 六条核心原则
 1. **Agent-First（主角反转）**：TUI Agent 终端永远占据中心主舞台；文件树、代码预览、多仓 Diff 审阅围绕 Agent 形成反馈闭环，而非把 Agent 塞进编辑器的角落。
 2. **Layout-Agnostic（零约束项目目录）**：Project 是可为空的逻辑分组。Session 绑定节点与工作目录，支持任意目录结构——普通单仓、多仓目录、Bare Repo Pool Worktree 组合目录、甚至非 Git 目录全部开箱即用。
-3. **Daemon 与 UI 彻底解耦**：daemon 负责数据和操作，前端负责交互和呈现。daemon 持有 PTY 与共享状态，前端通过 6 个 Zustand Store 管理交互投影与本机外观/布局偏好。接口设计见 [ADR 0004](adr/0004-daemon-frontend-responsibilities.md) 与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
+3. **Daemon 与 UI 彻底解耦**：daemon 负责数据和操作，前端负责交互和呈现。daemon 持有 PTY 与共享状态，前端通过 6 个 Zustand Store 管理交互投影与本机外观/布局偏好。接口设计见 [ADR 0004](adr/0004-daemon-frontend-responsibilities.md)、[ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md) 与 [ADR 0006](adr/0006-shadow-vt-snapshot-and-compressed-ws-transport.md)。关闭、崩溃或热更新 UI 绝不中断任何运行中的 TUI Agent。
 4. **Remote 自动引导、零预装扩展**：标准 SSH 工作区通过本地 OpenSSH（直接复用 `~/.ssh/config` 与 SSH Agent）自动探测并在远端 `$HOME/.local/share/harbor/` 引导单二进制 `harbor-daemon --mode node`（经 `ssh -N -L` 控制隧道接入），使 SSH 与常驻 `RemoteDaemon` 共享完整能力；同时解耦 `forward_ssh_host` 支持 HTTP Node 经独立 SSH 宿主做端口转发。
 5. **统一 `NodeCore` 与 `SafePath` 边界**：本地与远端 Node 共享同一套 `NodeCore` 执行核心、`WorkspaceFs` Trait（含根目录句柄约束与 `SafePath`）与多仓 Git 引擎，保证文件预览、编辑、搜索与 Git 操作一致。
 6. **Review-to-Agent 闭环**：在代码预览、多仓 Diff 或远端日志中选定内容或写下行级批注，一键通过终端 **Bracketed Paste** 注入指定 TUI Agent，避免手工复制粘贴。
@@ -179,9 +179,9 @@ flowchart TB
         React --> PreviewUI
     end
 
-    subgraph IPC["本地解耦通信层 (PROTOCOL_VERSION = 4, ts-rs 导出)"]
-        RPC["HTTP / JSON REST (控制面: 项目/会话/文件/Git/转发)"]
-        WS["Binary WebSocket (PtyOutput/Input/Resize + Hello/PtySync/ResyncRequired)"]
+    subgraph IPC["本地解耦通信层 (PROTOCOL_VERSION = 5, ts-rs 导出)"]
+        RPC["HTTP / JSON REST (控制面: 项目/会话/文件/Git/转发/History)"]
+        WS["yawc Binary WS (permessage-deflate + 信用流控 + PtySync 快照)"]
         HookAPI["Local Hook Callback (接收 CLI Agent 状态事件)"]
     end
 
@@ -217,11 +217,11 @@ flowchart TB
 
 #### A. 独立常驻 Daemon 与 PTY 保活
 - 桌面端启动时检查本地 `harbor-daemon` 是否已在运行（通过 `daemon.json` 与 `/api/health` 健康检查）；若未运行则以 detached 子进程方式拉起。
-- `PtyManager` 为每个会话维护独立的 POSIX PTY（`portable-pty`）+ 内存滚动回放缓冲（当前为 2 MiB 原始 VT 输出）。
-- 客户端关闭重连或浏览器刷新时，订阅指定 `session_id` 的 Binary WebSocket 即可瞬间回放缓冲区并无缝接管交互。
+- `PtyManager` 为每个会话维护独立的 POSIX PTY（`portable-pty`）、单线程 `libghostty-vt` Shadow VT Actor（`10 MiB` 干净历史与 `?1049h`/`DECSCUSR`/`?2026` 状态跟踪）以及 `512 KiB` 有界增量环（`RawDeltaRing`）。
+- 客户端冷重连或页面刷新时，直接下发压缩后的紧凑 VT 状态快照（`≤ 1,000` 行，在线运行期间终端保留 `scrollback: 10000`）；同窗 WS 闪断通过 `from_offset` 增量续传；完整历史由 `/api/sessions/{id}/history` 配合终端右键 **`Open Full History`** 在只读 CodeMirror Tab 打开。
 - **二进制 WebSocket 帧约定**：详见 [protocol.md](protocol.md)（`0x01` PtyOutput、`0x02` PtyInput、`0x03` PtyResize；控制与状态事件走 Text JSON 帧）。
 
-#### B. 三层 TUI Agent 状态感知（`PROTOCOL_VERSION = 4`）
+#### B. 三层 TUI Agent 状态感知（`PROTOCOL_VERSION = 5`）
 为了在左侧边栏精准显示每个 Agent 的状态，采用三层递进策略并由执行拥有者维护强制 `SessionFacts`（含 `generation`、单调 `seq`、`ProcessState`、`TurnState`、`last_turn_outcome`）与 `TurnTransition` 事件流：
 1. **L1（最精准，原生 Hook）**：本地与 Harbor Node PTY 启动时注入 `HARBOR_SESSION_ID`、`HARBOR_GENERATION` 与 `HARBOR_HOOK_URL`，CLI 或 Wrapper 调用 `harbor hook` / `POST /api/hooks/agent`（强制校验当前 `generation`）精准上报 `working`、`approval`、`needs_input`、`blocked`、`idle`、`ended`。
 2. **L2（标准终端协议）**：在服务端通过 `vte::Parser` 旁路解析 PTY 输出流中的 `OSC` 序列（`OSC 9`、`OSC 777;notify` 与 `OSC 7501` 状态协议）。
@@ -242,14 +242,14 @@ flowchart TB
 
 | 层级 | 选型 | 理由 |
 | :--- | :--- | :--- |
-| **后端运行时** | Rust（Edition 2024）+ `tokio` + `axum` | 高并发、低内存、强类型、Linux/macOS 单二进制分发 |
-| **PTY & 终端解析** | `portable-pty` + `vte` | POSIX PTY 稳定控制、2 MiB 游标回放（`PtySync`）+ `vte` OSC/CSI 状态旁路解析 |
+| **后端运行时** | Rust（Edition 2024）+ `tokio` + `axum` + `yawc` | 高并发、低内存、强类型、`permessage-deflate` WS 压缩、Linux/macOS 单二进制分发 |
+| **PTY & 终端解析** | `portable-pty` + `ghostty-vt` (`libghostty-vt 1.0.1`) + `vte` | POSIX PTY 稳定控制、Shadow VT 原子快照（`PtySync`）+ `512 KiB` 游标续传 + `vte` OSC 7501 旁路解析 |
 | **零预装 SSH Node** | OpenSSH (`ControlMaster` + `ssh -N -L`) + `harbor-daemon --mode node` | 完整继承用户 `ProxyJump`/Agent/密钥配置，自动引导 `NodeCore` 获得完整文件/Git/Hook/保活能力 |
 | **本地存储与搜索** | `rusqlite`（Dedicated Worker + WAL + FK）+ `toml` + `rg` 回退搜索 | 本地优先、零外部数据库依赖、线程隔离防锁争用 |
 | **跨语言类型桥** | `ts-rs` | Rust `#[derive(TS)]` 自动生成 TS 类型，前后端零漂移 |
 | **桌面壳** | 极薄无边框 Electron（Chromium + V8） | Linux/Windows 无边框自绘标题栏 + macOS `hiddenInset` + `webFrame` 缩放，规避 Linux WebKitGTK 渲染短板（见 [ADR 0002](adr/0002-electron-desktop-shell.md) 与 [ADR 0003](adr/0003-warm-obsidian-islands-ui-and-desktop-rendering.md)） |
 | **前端框架** | React 19 + TypeScript + Vite + Zustand Stores + CSS `@layer` | 遵循 [DESIGN.md](DESIGN.md) 与 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)，首屏 JS `< 1.1 MB` |
-| **前端终端渲染** | `@xterm/xterm`（按需 `@xterm/addon-webgl` + DOM 降级 + 本机字体探测） | 按需加载 WebGL 并优先 Clear DOM 渲染；100ms 尾沿防抖 + `PtySync` 精准回放 |
+| **前端终端渲染** | `@xterm/xterm`（按需 `@xterm/addon-webgl` + DOM 降级 + 本机字体探测） | 拖动期冻结并松手 `0ms` 同步提交、OS 缩放 `150ms` 尾沿防抖、按会话 `PtyAck` 信用回执、`rAF` 合并写入与图集刷新 |
 | **代码与 Diff 预览** | 按需 `CodeMirror 6`（`@codemirror/merge`）+ `highlight.js/lib/core` | 首屏零负载，按视图动态分包 + `ChunkErrorBoundary` 局部恢复，承载结构化行内 Diff、轻编辑、隔离 Mermaid 时序图与富媒体预览 |
 
 ---
@@ -300,7 +300,7 @@ harbor/
 
 ### v0.2.0 / v0.2.1 与 Gate 4 架构重构（Waves 0–5）
 - **前端交互与预览/Bare Repo Pool（`v0.2.0`/`v0.2.1`）**：多预览 Tab、CodeMirror 6 编辑与 `@codemirror/merge` 结构化 Diff、Diff 行级批注 → Bracketed Paste、`grep-searcher` 跨仓搜索、Markdown/SVG/JSON/CSV/多媒体 Range 预览、Bare Repo Pool 与项目自定义图标；
-- **全项目架构精简与解耦（Gate 4 Waves 0–5，见 [ADR 0005](adr/0005-nodecore-ssh-bootstrap-and-frontend-store-architecture.md)）**：`PROTOCOL_VERSION = 4`、`NodeCore` + SSH 自动引导 `harbor-daemon --mode node`、解耦 `forward_ssh_host`、`WsRuntime` 传输层隔离、SQLite 独立 worker 与外键迁移、前端 6 Zustand Store + 首屏 JS `< 1.1 MB`、隔离 E2E 基线与静态 `musl` Node 发布链。
+- **Gate 4 终端冷重连与压缩传输加固（`PROTOCOL_VERSION = 5`，见 [ADR 0006](adr/0006-shadow-vt-snapshot-and-compressed-ws-transport.md)）**：`libghostty-vt` Shadow VT Actor、`yawc` `permessage-deflate` 与 3 通道优先级/信用流控、方案 2A（`1,000` 行冷重连快照 + `Open Full History`）、分屏拖拽冻结与零多余 `SIGWINCH`、macOS 链接提示与 CI/Release Zig `0.17.1` 工具链集成。
 
 ### Phase 2（`v0.3`）：零侵入 Daemon 调度中枢与协同编排
 - 注意力分配（States 跨项目联系人视图与快速只读预览）、跨文件任务草稿与文件批注汇总、预览文件自动刷新与 Git Diff 导航增强；

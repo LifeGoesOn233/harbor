@@ -123,6 +123,7 @@ export function acquireWebgl(
         const current = leases.get(sessionId);
         if (current && current.addon === addon) {
           disposeLease(sessionId, current);
+          refreshTerminalRenderer(term, true);
         } else {
           try {
             addon.dispose();
@@ -137,6 +138,7 @@ export function acquireWebgl(
         visible: true,
         lastUsed: Date.now(),
       });
+      refreshTerminalRenderer(term, true);
     })
     .catch(() => {
       if (pendingTokens.get(sessionId) === requestToken) {
@@ -152,6 +154,21 @@ export function markWebglHidden(sessionId: string): void {
   if (lease) {
     lease.visible = false;
     lease.lastUsed = Date.now();
+  }
+}
+
+export function refreshTerminalRenderer(term: Terminal, clearAtlas = false): void {
+  if (clearAtlas) {
+    try {
+      term.clearTextureAtlas();
+    } catch {
+      // ignore if renderer/atlas is not active
+    }
+  }
+  try {
+    term.refresh(0, Math.max(0, term.rows - 1));
+  } catch {
+    // ignore if terminal is disposed
   }
 }
 

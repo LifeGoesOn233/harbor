@@ -2,13 +2,15 @@ import type {
   FsReadResponse,
   GitDiffResponse,
   GitStructuredDiffResponse,
+  SessionHistoryResponse,
   SessionSummary,
 } from "../../generated";
 import type { PreviewAnnotation, PreviewViewMeta } from "../../utils/previewState";
 
 export type PreviewTarget =
   | { kind: "file"; data: FsReadResponse }
-  | { kind: "diff"; data: GitDiffResponse; structured?: GitStructuredDiffResponse | null };
+  | { kind: "diff"; data: GitDiffResponse; structured?: GitStructuredDiffResponse | null }
+  | { kind: "history"; data: SessionHistoryResponse; title: string };
 
 export interface PreviewStageProps {
   target: PreviewTarget | null;
