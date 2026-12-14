@@ -197,8 +197,10 @@ describe("hubStore", () => {
     });
 
     const { useHubStore } = await import("./hubStore");
+    const { useOverlayStore } = await import("./overlayStore");
     const { useWorkbenchStore } = await import("./workbenchStore");
     const { usePreviewStore } = await import("./previewStore");
+    useOverlayStore.getState().resetOverlays();
     useWorkbenchStore.getState().hydrateForScope("");
     usePreviewStore.getState().hydrateForScope("");
     useHubStore.getState().resetForTesting({ id: "default", name: "Local Hub", url: "" });
@@ -561,5 +563,40 @@ describe("hubStore", () => {
     await staleFull;
     expect(useHubStore.getState().sessions).toEqual([]);
     disconnect();
+  });
+
+  it("auto-opens daemon popover on initial failure, stays closed if dismissed, and auto-closes on recovery", async () => {
+    const { useHubStore } = await import("./hubStore");
+    const { useOverlayStore } = await import("./overlayStore");
+
+    mocks.harborApi.health.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await useHubStore.getState().refreshData();
+    expect(useHubStore.getState().daemonError).toContain("Unable to reach Harbor Hub");
+    expect(useOverlayStore.getState().activePopover).toBe("daemon");
+
+    // Dismissing manually must not re-open on repeated connection failure.
+    useOverlayStore.getState().closePopover();
+    mocks.harborApi.health.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await useHubStore.getState().handleRetryConnection();
+    expect(useOverlayStore.getState().activePopover).toBeNull();
+
+    // Manually re-opening the popover is preserved after connection succeeds.
+    useOverlayStore.getState().openPopover("daemon");
+    mocks.harborApi.health.mockResolvedValueOnce(makeHealth());
+    await useHubStore.getState().refreshData();
+    expect(useHubStore.getState().daemonError).toBeNull();
+    expect(useOverlayStore.getState().activePopover).toBe("daemon");
+
+    // Fresh workspace epoch: auto-opened popover auto-closes once connection succeeds.
+    useOverlayStore.getState().resetOverlays();
+    useHubStore.getState().resetForTesting({ id: "default", name: "Local Hub", url: "" });
+    mocks.harborApi.health.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await useHubStore.getState().refreshData();
+    expect(useOverlayStore.getState().activePopover).toBe("daemon");
+
+    mocks.harborApi.health.mockResolvedValueOnce(makeHealth());
+    await useHubStore.getState().handleRetryConnection();
+    expect(useHubStore.getState().daemonError).toBeNull();
+    expect(useOverlayStore.getState().activePopover).toBeNull();
   });
 });

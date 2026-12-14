@@ -5,7 +5,6 @@ import {
   harborApi,
   harborWs,
   hubScopeKey,
-  retryDesktopDaemon,
   sendDesktopNotification,
   selectNotificationHub,
   validateHubHealth,
@@ -120,6 +119,7 @@ let runtimeStatusReqSeq = 0;
 let sshHostsLoaded = false;
 let hadSynced = false;
 let hadDisconnect = false;
+let autoOpenedDaemonPopover = false;
 let fullSyncInFlight: Promise<void> | null = null;
 let fullSyncPending = false;
 let wsProtocolError: string | null = null;
@@ -222,6 +222,7 @@ function resetWorkspaceLifecycle(): number {
   sshHostsLoaded = false;
   hadSynced = false;
   hadDisconnect = false;
+  autoOpenedDaemonPopover = false;
   fullSyncInFlight = null;
   fullSyncPending = false;
   wsProtocolError = null;
@@ -229,6 +230,15 @@ function resetWorkspaceLifecycle(): number {
   deletedSessionWatermarks.clear();
   supersededGenerations.clear();
   return workspaceEpoch;
+}
+
+function autoOpenDaemonPopoverOnInitialFailure(): void {
+  if (hadSynced || autoOpenedDaemonPopover) return;
+  autoOpenedDaemonPopover = true;
+  const overlay = useOverlayStore.getState();
+  if (!overlay.activeModal) {
+    overlay.openPopover("daemon", { auto: true });
+  }
 }
 
 function tryConsumeNotification(
@@ -564,9 +574,15 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
             daemonError: checked.message,
           });
           harborWs.disconnect(true);
+          autoOpenDaemonPopoverOnInitialFailure();
           return;
         }
         wsProtocolError = null;
+        autoOpenedDaemonPopover = false;
+        const overlay = useOverlayStore.getState();
+        if (overlay.daemonPopoverAutoOpened && overlay.activePopover === "daemon") {
+          overlay.closePopover();
+        }
         set({
           health: checked.health,
           daemonError: null,
@@ -615,7 +631,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
         harborWs.discardAllOfflineInputs("Unable to verify terminal process after reconnect");
         harborWs.disconnect();
         let message =
-          err instanceof Error && err.message
+          err instanceof Error && err.message && err.message !== "Failed to fetch"
             ? err.message
             : `Unable to reach Harbor Hub at ${endpointLabel}`;
         if (ctx.profile.id === "default") {
@@ -630,6 +646,7 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
           runtimeStatus: null,
           daemonError: message,
         });
+        autoOpenDaemonPopoverOnInitialFailure();
       }
     };
 
@@ -650,15 +667,6 @@ export const useHubStore = create<HubStoreState>((set, get) => ({
   },
 
   handleRetryConnection: async () => {
-    const ctx = captureWorkspace(get().scope, get().activeProfile);
-    if (ctx.profile.id === "default") {
-      const restarted = await retryDesktopDaemon();
-      if (!isCurrentWorkspace(ctx, get().activeProfile)) return;
-      if (restarted && !restarted.ok && restarted.message) {
-        set({ daemonError: restarted.message });
-        return;
-      }
-    }
     await get().refreshData({ force: true });
   },
 

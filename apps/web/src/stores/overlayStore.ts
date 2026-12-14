@@ -25,6 +25,7 @@ export interface OverlayStoreState {
   quickOpenMode: QuickOpenMode;
   sessionModalTarget: SessionModalTarget | null;
   activePopover: ActivePopover;
+  daemonPopoverAutoOpened: boolean;
   dragPayload: WorkbenchDragPayload | null;
   contextMenuCount: number;
 
@@ -36,6 +37,7 @@ export interface OverlayStoreState {
   openCreateProject: () => void;
   openNewSession: (target: SessionModalTarget) => void;
   closeModal: (expected?: Exclude<ActiveModal, null>) => void;
+  openPopover: (popover: Exclude<ActivePopover, null>, opts?: { auto?: boolean }) => void;
   togglePopover: (popover: Exclude<ActivePopover, null>) => void;
   closePopover: () => void;
   setDragPayload: (payload: WorkbenchDragPayload | null) => void;
@@ -52,33 +54,44 @@ export const useOverlayStore = create<OverlayStoreState>((set) => ({
   quickOpenMode: "files",
   sessionModalTarget: null,
   activePopover: null,
+  daemonPopoverAutoOpened: false,
   dragPayload: null,
   contextMenuCount: 0,
 
   openSettings: (tab = "appearance") =>
-    set({ activeModal: "settings", settingsInitialTab: tab, activePopover: null }),
+    set({ activeModal: "settings", settingsInitialTab: tab, activePopover: null, daemonPopoverAutoOpened: false }),
   toggleSettings: () =>
     set((s) => ({
       activeModal: s.activeModal === "settings" ? null : "settings",
       settingsInitialTab: "appearance",
       activePopover: null,
+      daemonPopoverAutoOpened: false,
     })),
-  openCommandPalette: () => set({ activeModal: "cmdPalette", activePopover: null }),
+  openCommandPalette: () => set({ activeModal: "cmdPalette", activePopover: null, daemonPopoverAutoOpened: false }),
   toggleCommandPalette: () =>
     set((s) => ({
       activeModal: s.activeModal === "cmdPalette" ? null : "cmdPalette",
       activePopover: null,
+      daemonPopoverAutoOpened: false,
     })),
   openQuickOpen: (mode) =>
-    set({ activeModal: "quickOpen", quickOpenMode: mode, activePopover: null }),
-  openCreateProject: () => set({ activeModal: "createProject", activePopover: null }),
+    set({ activeModal: "quickOpen", quickOpenMode: mode, activePopover: null, daemonPopoverAutoOpened: false }),
+  openCreateProject: () => set({ activeModal: "createProject", activePopover: null, daemonPopoverAutoOpened: false }),
   openNewSession: (target) =>
-    set({ activeModal: "newSession", sessionModalTarget: target, activePopover: null }),
+    set({ activeModal: "newSession", sessionModalTarget: target, activePopover: null, daemonPopoverAutoOpened: false }),
   closeModal: (expected) =>
     set((s) => (!expected || s.activeModal === expected ? { activeModal: null } : s)),
+  openPopover: (popover, opts) =>
+    set({
+      activePopover: popover,
+      daemonPopoverAutoOpened: Boolean(opts?.auto && popover === "daemon"),
+    }),
   togglePopover: (popover) =>
-    set((s) => ({ activePopover: s.activePopover === popover ? null : popover })),
-  closePopover: () => set({ activePopover: null }),
+    set((s) => ({
+      activePopover: s.activePopover === popover ? null : popover,
+      daemonPopoverAutoOpened: false,
+    })),
+  closePopover: () => set({ activePopover: null, daemonPopoverAutoOpened: false }),
   setDragPayload: (dragPayload) => set({ dragPayload }),
   registerContextMenu: () => {
     let active = true;
@@ -94,6 +107,7 @@ export const useOverlayStore = create<OverlayStoreState>((set) => ({
       activeModal: null,
       sessionModalTarget: null,
       activePopover: null,
+      daemonPopoverAutoOpened: false,
       dragPayload: null,
       contextMenuCount: 0,
     }),

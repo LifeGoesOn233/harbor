@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld("__HARBOR_DESKTOP__", {
   daemon: {
     getStatus: () => ipcRenderer.invoke("harbor:get-daemon-status"),
     retry: () => ipcRenderer.invoke("harbor:retry-daemon"),
+    startLocal: () => ipcRenderer.invoke("harbor:start-local-daemon"),
   },
   notify: (payload) => {
     ipcRenderer.send("harbor:notify", payload);

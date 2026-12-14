@@ -324,7 +324,7 @@
   bottom: calc(100% + 6px);
   right: 0;
   width: 320px;
-  max-height: 360px;
+  max-height: min(460px, calc(100vh - 72px));
   overflow-y: auto;
   overscroll-behavior: contain;
   z-index: 60;

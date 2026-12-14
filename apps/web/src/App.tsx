@@ -44,7 +44,7 @@ function HubErrorBanner() {
         <button
           type="button"
           className="mini-btn"
-          onClick={() => useOverlayStore.getState().togglePopover("daemon")}
+          onClick={() => useOverlayStore.getState().openPopover("daemon")}
         >
           Switch Hub
         </button>

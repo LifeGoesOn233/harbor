@@ -1,11 +1,13 @@
-import { Check, Plus, RefreshCw, Server, Trash2, X } from "lucide-react";
+import { Check, Play, Plus, RefreshCw, Server, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   addDaemonProfile,
+  canStartLocalDesktopDaemon,
   listDaemonProfiles,
   probeDaemonHealth,
   removeDaemonProfile,
   setActiveDaemonProfile,
+  startLocalDesktopDaemon,
   type DaemonProfile,
 } from "../api/client";
 import type { HealthResponse } from "../generated";
@@ -34,6 +36,8 @@ export function DaemonSwitcherPopover({
   const [profiles, setProfiles] = useState<DaemonProfile[]>(() => listDaemonProfiles());
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("");
+  const [startingLocal, setStartingLocal] = useState(false);
+  const [localStartError, setLocalStartError] = useState<string | null>(null);
   const probeRequest = useRef(0);
   const [probeState, setProbeState] = useState<{
     kind: "idle" | "probing" | "ok" | "err";
@@ -44,6 +48,7 @@ export function DaemonSwitcherPopover({
     if (!open) return;
     setProfiles(listDaemonProfiles());
     setProbeState({ kind: "idle" });
+    setLocalStartError(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
@@ -127,6 +132,34 @@ export function DaemonSwitcherPopover({
     }
   };
 
+  const handleStartLocalDaemon = async () => {
+    if (startingLocal) return;
+    setStartingLocal(true);
+    setLocalStartError(null);
+    try {
+      const result = await startLocalDesktopDaemon();
+      if (!result || !result.ok) {
+        setLocalStartError(result?.message || "Failed to start local Harbor Hub daemon.");
+        return;
+      }
+      const defaultProfile = setActiveDaemonProfile("default");
+      setProfiles(listDaemonProfiles());
+      if (activeProfile.id === defaultProfile.id && activeProfile.url === defaultProfile.url) {
+        onReconnect();
+      } else {
+        onSelectProfile(defaultProfile);
+      }
+      onClose();
+    } catch (err) {
+      setLocalStartError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingLocal(false);
+    }
+  };
+
+  const showStartLocalButton =
+    canStartLocalDesktopDaemon() && !(activeProfile.id === "default" && health);
+
   return (
     <div
       className="status-popover status-popover-left"
@@ -172,6 +205,26 @@ export function DaemonSwitcherPopover({
         <div className="daemon-summary-url">{displayUrl}</div>
         {errorMessage && !health && (
           <div className="status-popover-hint err">{errorMessage}</div>
+        )}
+        {showStartLocalButton && (
+          <>
+            <button
+              type="button"
+              className="mini-btn primary"
+              data-testid="start-local-daemon-btn"
+              onClick={() => void handleStartLocalDaemon()}
+              disabled={startingLocal}
+              style={{ marginTop: 4, width: "100%" }}
+            >
+              <Play size={11} />
+              {startingLocal ? "Starting Local Daemon..." : "Start Local Daemon"}
+            </button>
+            {localStartError && (
+              <div className="status-popover-hint err" data-testid="start-local-daemon-error">
+                {localStartError}
+              </div>
+            )}
+          </>
         )}
       </div>
 

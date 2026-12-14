@@ -13,11 +13,16 @@ mod turn;
 mod vt;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use harbor_protocol::DEFAULT_DAEMON_PORT;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -25,6 +30,7 @@ use crate::lock::ManifestGuard;
 use crate::node::{NodeRuntime, NodeServerConfig, build_node_router};
 use crate::routes::build_router;
 use crate::state::{AppState, resolve_data_dir};
+use crate::transport::client_ip::{IpAllowlist, enforce_client_ip_middleware};
 
 const DEFAULT_DAEMON_HOST: &str = "127.0.0.1";
 
@@ -44,11 +50,20 @@ struct Args {
     #[arg(long, env = "HARBOR_MODE", value_enum, default_value_t = DaemonMode::Hub)]
     mode: DaemonMode,
 
-    #[arg(long, env = "HARBOR_HOST", default_value = DEFAULT_DAEMON_HOST)]
-    host: String,
+    #[arg(
+        long,
+        env = "HARBOR_HOST",
+        value_delimiter = ',',
+        default_value = DEFAULT_DAEMON_HOST
+    )]
+    host: Vec<String>,
 
     #[arg(long, env = "HARBOR_PORT", default_value_t = DEFAULT_DAEMON_PORT)]
     port: u16,
+
+    /// Comma-separated or repeatable client IPs/CIDRs permitted to connect (empty = no IP filter).
+    #[arg(long = "allow-ip", env = "HARBOR_ALLOW_IPS", value_delimiter = ',')]
+    allow_ips: Vec<String>,
 
     #[arg(long, env = "HARBOR_DATA_DIR")]
     data_dir: Option<PathBuf>,
@@ -264,6 +279,127 @@ fn format_host_for_url(host: &str) -> String {
     }
 }
 
+fn parse_bind_hosts(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(DEFAULT_DAEMON_HOST.to_string());
+    }
+    out
+}
+
+fn resolve_primary_host(hosts: &[String]) -> String {
+    if hosts
+        .iter()
+        .any(|h| h == "0.0.0.0" || h == "::" || h == "127.0.0.1")
+    {
+        "127.0.0.1".to_string()
+    } else if hosts.iter().any(|h| h == "::1" || h == "[::1]") {
+        "::1".to_string()
+    } else {
+        hosts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_DAEMON_HOST.to_string())
+    }
+}
+
+async fn bind_listeners(
+    hosts: &[String],
+    requested_port: u16,
+) -> Result<(Vec<TcpListener>, u16), Box<dyn std::error::Error>> {
+    let mut addrs = Vec::new();
+    for host in hosts {
+        let addr: SocketAddr = format!("{}:{}", format_host_for_url(host), requested_port).parse()?;
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    let mut iter = addrs.into_iter();
+    let first_addr = iter.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "no bind host provided")
+    })?;
+    let first = TcpListener::bind(first_addr).await?;
+    let actual_port = first.local_addr()?.port();
+    let mut listeners = vec![first];
+    for mut addr in iter {
+        addr.set_port(actual_port);
+        if listeners
+            .iter()
+            .all(|l| l.local_addr().ok().as_ref() != Some(&addr))
+        {
+            listeners.push(TcpListener::bind(addr).await?);
+        }
+    }
+    Ok((listeners, actual_port))
+}
+
+async fn serve_listeners<F>(
+    listeners: Vec<TcpListener>,
+    router: axum::Router,
+    shutdown: F,
+) -> Result<(), std::io::Error>
+where
+    F: Future<Output = ()>,
+{
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut tasks = JoinSet::new();
+    for listener in listeners {
+        let app = router.clone();
+        let mut rx = shutdown_rx.clone();
+        tasks.spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                while !*rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+        });
+    }
+
+    let mut first_err: Option<std::io::Error> = None;
+    tokio::pin!(shutdown);
+    tokio::select! {
+        _ = &mut shutdown => {}
+        joined = tasks.join_next() => {
+            match joined {
+                Some(Ok(Err(err))) => first_err = Some(err),
+                Some(Err(join_err)) => {
+                    first_err = Some(std::io::Error::other(join_err.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+    let _ = shutdown_tx.send(true);
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
+            Err(join_err) if first_err.is_none() => {
+                first_err = Some(std::io::Error::other(join_err.to_string()));
+            }
+            _ => {}
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -276,17 +412,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = args.data_dir.clone().unwrap_or_else(resolve_data_dir);
     std::fs::create_dir_all(&data_dir)?;
 
-    let hook_host = if args.host == "0.0.0.0" || args.host == "::" {
-        "127.0.0.1"
-    } else {
-        args.host.as_str()
-    };
-    let bind_addr: SocketAddr =
-        format!("{}:{}", format_host_for_url(&args.host), args.port).parse()?;
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    let actual_port = local_addr.port();
-    let daemon_url = format!("http://{}:{actual_port}", format_host_for_url(hook_host));
+    let hosts = parse_bind_hosts(&args.host);
+    let primary_host = resolve_primary_host(&hosts);
+    let allowlist = IpAllowlist::parse(&args.allow_ips)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+        .map(Arc::new);
+    let (listeners, actual_port) = bind_listeners(&hosts, args.port).await?;
+    let bound_addrs = listeners
+        .iter()
+        .filter_map(|l| l.local_addr().ok())
+        .map(|addr| format!("http://{addr}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let allow_desc = allowlist
+        .as_ref()
+        .map(|list| format!(" allow_ips=[{list}]"))
+        .unwrap_or_default();
+    let daemon_url = format!("http://{}:{actual_port}", format_host_for_url(&primary_host));
 
     match args.mode {
         DaemonMode::Hub => {
@@ -297,19 +439,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hub_endpoint_tokens,
                 hub_fallback_token,
             )?;
-            let _manifest_guard = ManifestGuard::write(&data_dir, &args.host, actual_port)?;
+            let _manifest_guard = ManifestGuard::write(&data_dir, &primary_host, actual_port)?;
             tracing::info!(
-                "harbor-daemon v{} (mode=hub) listening on http://{} (data_dir={})",
+                "harbor-daemon v{} (mode=hub) listening on [{}] (data_dir={}){}",
                 env!("CARGO_PKG_VERSION"),
-                local_addr,
-                data_dir.display()
+                bound_addrs,
+                data_dir.display(),
+                allow_desc
             );
 
             let shutdown_state = state.clone();
-            let router = build_router(state);
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            let mut router = build_router(state);
+            if let Some(list) = allowlist {
+                router = router.layer(axum::middleware::from_fn_with_state(
+                    list,
+                    enforce_client_ip_middleware,
+                ));
+            }
+            serve_listeners(listeners, router, shutdown_signal()).await?;
             shutdown_state.shutdown().await;
         }
         DaemonMode::Node => {
@@ -323,26 +470,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     orphan_timeout_secs: args.orphan_timeout_secs,
                 },
             );
-            let _manifest_guard = ManifestGuard::write(&data_dir, &args.host, actual_port)?;
+            let _manifest_guard = ManifestGuard::write(&data_dir, &primary_host, actual_port)?;
             node_state.spawn_idle_monitor();
             tracing::info!(
-                "harbor-daemon v{} (mode=node) listening on http://{} (data_dir={})",
+                "harbor-daemon v{} (mode=node) listening on [{}] (data_dir={}){}",
                 env!("CARGO_PKG_VERSION"),
-                local_addr,
-                data_dir.display()
+                bound_addrs,
+                data_dir.display(),
+                allow_desc
             );
 
             let shutdown_node = node_state.clone();
             let mut internal_shutdown = node_state.subscribe_shutdown();
-            let router = build_node_router(node_state);
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    tokio::select! {
-                        _ = shutdown_signal() => {},
-                        _ = internal_shutdown.recv() => {},
-                    }
-                })
-                .await?;
+            let mut router = build_node_router(node_state);
+            if let Some(list) = allowlist {
+                router = router.layer(axum::middleware::from_fn_with_state(
+                    list,
+                    enforce_client_ip_middleware,
+                ));
+            }
+            serve_listeners(listeners, router, async move {
+                tokio::select! {
+                    _ = shutdown_signal() => {},
+                    _ = internal_shutdown.recv() => {},
+                }
+            })
+            .await?;
             shutdown_node.shutdown();
         }
     }
@@ -463,5 +616,99 @@ mod tests {
             .parse()
             .unwrap();
         assert!(bind_addr.is_ipv6());
+    }
+
+    #[test]
+    fn default_cli_args_keep_local_host_and_port_4747_and_parse_multi_values() {
+        let defaults = Args::parse_from(["harbor-daemon"]);
+        assert_eq!(parse_bind_hosts(&defaults.host), vec!["127.0.0.1"]);
+        assert_eq!(defaults.port, 4747);
+        assert!(defaults.allow_ips.is_empty());
+
+        let multi = Args::parse_from([
+            "harbor-daemon",
+            "--host",
+            "127.0.0.1,100.115.16.112",
+            "--host",
+            "127.0.0.1",
+            "--allow-ip",
+            "127.0.0.1/8,::1",
+            "--allow-ip",
+            "100.64.0.0/10",
+        ]);
+        assert_eq!(
+            parse_bind_hosts(&multi.host),
+            vec!["127.0.0.1", "100.115.16.112"]
+        );
+        assert_eq!(
+            resolve_primary_host(&parse_bind_hosts(&multi.host)),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolve_primary_host(&["100.115.16.112".to_string()]),
+            "100.115.16.112"
+        );
+        assert_eq!(
+            resolve_primary_host(&["0.0.0.0".to_string()]),
+            "127.0.0.1"
+        );
+        let parsed = IpAllowlist::parse(&multi.allow_ips).unwrap().unwrap();
+        assert!(parsed.contains("100.99.220.76".parse().unwrap()));
+        assert!(!parsed.contains("192.168.1.10".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn serve_listeners_enforces_ip_allowlist_over_real_tcp() {
+        use axum::routing::get;
+
+        let hosts = vec!["127.0.0.1".to_string()];
+
+        // 1. Allowlist including 127.0.0.1/8 -> 200 OK
+        let (listeners, port) = bind_listeners(&hosts, 0).await.unwrap();
+        let allow_local = Arc::new(
+            IpAllowlist::parse(&["127.0.0.1/8,100.64.0.0/10".to_string()])
+                .unwrap()
+                .unwrap(),
+        );
+        let router = axum::Router::new()
+            .route("/api/health", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                allow_local,
+                enforce_client_ip_middleware,
+            ));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_listeners(listeners, router, async move {
+            let _ = rx.await;
+        }));
+        let res = reqwest::get(format!("http://127.0.0.1:{port}/api/health"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), reqwest::StatusCode::OK);
+        let _ = tx.send(());
+        server.await.unwrap().unwrap();
+
+        // 2. Allowlist excluding 127.0.0.1 -> 403 Forbidden
+        let (listeners2, port2) = bind_listeners(&hosts, 0).await.unwrap();
+        let deny_local = Arc::new(
+            IpAllowlist::parse(&["100.64.0.0/10".to_string()])
+                .unwrap()
+                .unwrap(),
+        );
+        let router2 = axum::Router::new()
+            .route("/api/health", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                deny_local,
+                enforce_client_ip_middleware,
+            ));
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        let server2 = tokio::spawn(serve_listeners(listeners2, router2, async move {
+            let _ = rx2.await;
+        }));
+        let res2 = reqwest::get(format!("http://127.0.0.1:{port2}/api/health"))
+            .await
+            .unwrap();
+        assert_eq!(res2.status(), reqwest::StatusCode::FORBIDDEN);
+        let _ = tx2.send(());
+        server2.await.unwrap().unwrap();
     }
 }

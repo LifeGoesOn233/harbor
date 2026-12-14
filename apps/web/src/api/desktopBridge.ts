@@ -26,6 +26,7 @@ interface HarborDesktopBridge {
   daemon?: {
     getStatus?: () => Promise<DesktopDaemonStatus | null>;
     retry?: () => Promise<DesktopDaemonStatus | null>;
+    startLocal?: () => Promise<DesktopDaemonStatus | null>;
   };
   notify?: (payload: DesktopNotificationPayload) => void;
   onNotificationClick?: (
@@ -80,6 +81,19 @@ export async function getDesktopDaemonStatus(): Promise<DesktopDaemonStatus | nu
 export async function retryDesktopDaemon(): Promise<DesktopDaemonStatus | null> {
   try {
     return (await getDesktopBridge()?.daemon?.retry?.()) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function canStartLocalDesktopDaemon(): boolean {
+  const bridge = getDesktopBridge();
+  return Boolean(bridge && !bridge.remoteHub && typeof bridge.daemon?.startLocal === "function");
+}
+
+export async function startLocalDesktopDaemon(): Promise<DesktopDaemonStatus | null> {
+  try {
+    return (await getDesktopBridge()?.daemon?.startLocal?.()) ?? null;
   } catch {
     return null;
   }

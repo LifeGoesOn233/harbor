@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, session, shell } from "electron";
-import { createDaemonBootstrapController } from "./daemonBootstrap.mjs";
+import { createDaemonBootstrapController, probeHubHealth } from "./daemonBootstrap.mjs";
 import {
   isAllowedMainWindowUrl,
   isAllowedPermissionCheck,
@@ -400,17 +400,16 @@ if (!gotLock) {
 
     ipcMain.handle("harbor:retry-daemon", async (event) => {
       if (!isMainFrameEvent(event)) return null;
+      return probeHubHealth(DAEMON_HOST, DAEMON_PORT, { timeoutMs: 1500 });
+    });
+
+    ipcMain.handle("harbor:start-local-daemon", async (event) => {
+      if (!isMainFrameEvent(event)) return null;
       return refreshDaemonBootstrap();
     });
 
     configureMenu();
-    if (process.env.HARBOR_REMOTE_HUB === "1") {
-      void refreshDaemonBootstrap();
-      createWindow();
-    } else {
-      await refreshDaemonBootstrap();
-      createWindow();
-    }
+    createWindow();
 
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) {
